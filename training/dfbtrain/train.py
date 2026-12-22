@@ -47,6 +47,12 @@ KINDS = {
     "both": Kind((2.0, 20.0), net=True, canceller=True, share=0.5),
     "normal": Kind((-12.0, -2.0), net=True, canceller=True, share=0.25),
 }
+#: The same without the canceller, for a network that has to do the work alone.
+ALONE = {
+    "bare": Kind((-8.0, 8.0), net=False, canceller=False, share=0.1),
+    "alone": Kind((0.0, 14.0), net=True, canceller=False, share=0.6),
+    "normal": Kind((-12.0, -2.0), net=True, canceller=False, share=0.3),
+}
 #: How far the canceller trusts the way to stay, from quick to slow.
 STAYS = (0.99, 0.9995)
 #: Loops made at once, and the steps between two refills. A step of 64 samples takes the GPU about
@@ -141,7 +147,9 @@ def main(argv=None):
     ap.add_argument("--loops", type=int, default=LOOPS, help="loops made at once")
     ap.add_argument("--every", type=int, default=1000, help="steps between checks and checkpoints")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--alone", action="store_true", help="no canceller in any loop")
     args = ap.parse_args(argv)
+    kinds = ALONE if args.alone else KINDS
 
     device = torch.device(args.device)
     out = HOME / "runs" / args.name
@@ -156,7 +164,7 @@ def main(argv=None):
         HOME / "voices" / "valid", [HOME / "rooms" / f"{b}valid.dfir" for b in args.rooms], device, 1
     )
     pool, held = Pool(args.pool), {}
-    for name, kind in KINDS.items():
+    for name, kind in kinds.items():
         held[name] = checks.batch(min(64, args.loops), kind.gain_db)
     net = export.unpack(args.init.read_bytes())[0] if args.init else VoiceNet(args.hidden)
     net.to(device)
@@ -166,7 +174,7 @@ def main(argv=None):
 
     started = time.time()
     while pool.filled < min(2 * args.loops, args.pool):
-        fill(pool, material, None, args.loops, KINDS["bare"])
+        fill(pool, material, None, args.loops, kinds["bare"])
     print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
     saved = out / "checkpoint.pt"
     if not args.init and not saved.exists():
@@ -194,9 +202,9 @@ def main(argv=None):
         print(f"goes on after step {done}", flush=True)
     for step in range(done + 1, args.steps + 1):
         if step % REFILL == 0:
-            names = list(KINDS) if step > args.inside else ["bare"]
-            name = rng.choices(names, [KINDS[n].share for n in names])[0]
-            fill(pool, material, steady, args.loops, KINDS[name])
+            names = list(kinds) if step > args.inside else ["bare"]
+            name = rng.choices(names, [kinds[n].share for n in names])[0]
+            fill(pool, material, steady, args.loops, kinds[name])
         mic, target = pool.draw(args.batch, device)
         loss = loss_of(net, mic, target, window, args.lost)
         for group in optimiser.param_groups:
@@ -217,7 +225,7 @@ def main(argv=None):
             }
             with torch.no_grad():
                 for name, b in held.items():
-                    parts = zip(heard(b, KINDS[name], steady).split(32), b.target.split(32))
+                    parts = zip(heard(b, kinds[name], steady).split(32), b.target.split(32))
                     values = [loss_of(steady, m, v, window, args.lost).item() for m, v in parts]
                     row[name] = round(sum(values) / len(values), 5)
             print(json.dumps(row), flush=True)
@@ -228,7 +236,7 @@ def main(argv=None):
                 "data": DATA,
             } | row
             (out / "last.dfnn").write_bytes(export.pack(steady, about))
-            score = sum(row[name] for name in KINDS)
+            score = sum(row[name] for name in kinds)
             if score < best:
                 best = score
                 (out / "best.dfnn").write_bytes(export.pack(steady, about))

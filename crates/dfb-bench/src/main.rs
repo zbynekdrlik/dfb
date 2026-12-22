@@ -79,6 +79,13 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         seconds: usize,
     },
+    /// Sends a recording through a processing, without any loop.
+    Process {
+        #[arg(long)]
+        processor: String,
+        source: PathBuf,
+        out: PathBuf,
+    },
     /// Runs one loop and writes what the microphone hears.
     Loop {
         #[arg(long)]
@@ -286,6 +293,25 @@ fn main() -> Result<(), Box<dyn Error>> {
                     at(1.0)
                 );
             }
+        }
+        Command::Process {
+            processor: name,
+            source,
+            out,
+        } => {
+            let (mut x, rate) = read_wav(&source)?;
+            if rate != RATE as u32 {
+                return Err(format!("{} has the rate {rate}", source.display()).into());
+            }
+            let (make, delay) = processor(&name)?;
+            let mut p = make();
+            let length = x.len();
+            x.resize((length + delay).next_multiple_of(HOP), 0.0);
+            for block in x.as_chunks_mut::<HOP>().0 {
+                p.process(block);
+            }
+            // In line with the source again.
+            write_wav(&out, &x[delay..delay + length], rate)?;
         }
         Command::Loop {
             rooms,
