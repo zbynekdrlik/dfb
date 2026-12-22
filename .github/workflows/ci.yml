@@ -17,6 +17,10 @@ env:
   CARGO_TERM_COLOR: always
   # The runner's service starts without the Rust tools in its path.
   RUSTUP_HOME: /opt/rust/rustup
+  # dev1 is shared and runs hot.
+  CARGO_BUILD_JOBS: 4
+  NEXTEST_TEST_THREADS: 4
+  OMP_NUM_THREADS: 4
 
 jobs:
   version:
@@ -45,8 +49,9 @@ jobs:
       - run: echo /opt/rust/cargo/bin >> "$GITHUB_PATH"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The coverage tools are installed for this toolchain, not for the newest one.
       - name: Tests with coverage
-        run: cargo llvm-cov nextest --workspace --locked --ignore-filename-regex 'main\.rs' --fail-under-lines 90
+        run: nice -n 10 cargo +1.99.1 llvm-cov nextest --workspace --locked --ignore-filename-regex 'main\.rs' --fail-under-lines 90
 
   python:
     runs-on: [self-hosted, dev1-dfb]
@@ -63,4 +68,4 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff format --check .
       - run: uv run ruff check .
-      - run: uv run pytest -q
+      - run: nice -n 10 uv run pytest -q
