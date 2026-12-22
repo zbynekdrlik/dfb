@@ -29,6 +29,8 @@ pub struct Case<'a> {
     /// Level of the voice at the microphone, dBFS.
     pub level_db: f32,
     pub moving: bool,
+    /// What else the loudspeaker plays, at its level; empty for nothing.
+    pub band: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -96,8 +98,9 @@ fn pass_late(
         chain: Chain::new(case.level_db),
         clean: Vec::with_capacity(source.len()),
     };
-    let run =
-        ClosedLoop::new(case.room, case.delay, gain_db, case.moving).run(source, &mut channel);
+    let run = ClosedLoop::new(case.room, case.delay, gain_db, case.moving)
+        .with_band(&case.band)
+        .run(source, &mut channel);
     (run, channel.clean)
 }
 
@@ -127,15 +130,17 @@ impl Open {
         let gain = from_db(gain_db);
         let mut fir = crate::fir::PartitionedFir::new(case.room.start(), HOP);
         let (mut played, mut back) = ([0.0; HOP], vec![0.0; self.out.len()]);
-        for (o, b) in self
+        for (k, (o, b)) in self
             .out
             .as_chunks::<HOP>()
             .0
             .iter()
             .zip(back.as_chunks_mut::<HOP>().0)
+            .enumerate()
         {
-            for (s, o) in played.iter_mut().zip(o) {
-                *s = (o * gain).tanh();
+            let band = case.band.get(k * HOP..(k + 1) * HOP).unwrap_or(&[0.0; HOP]);
+            for ((s, o), b) in played.iter_mut().zip(o).zip(band) {
+                *s = (o * gain + b).tanh();
             }
             fir.push(&played, b);
         }
@@ -250,6 +255,14 @@ pub fn voice_level_db(voice: &[f32], out: &[f32], delay: usize) -> f32 {
 fn source_of(case: &Case) -> Vec<f32> {
     let scale = from_db(case.level_db) / rms(case.voice).max(1e-9);
     case.voice.iter().map(|v| v * scale).collect()
+}
+
+/// Music at a level against the voice in the hall: `db` above the voice when
+/// today's channel works 6 dB below the calculated ringing point.
+pub fn band_for(room: &Room, delay: usize, level_db: f32, music: &[f32], db: f32) -> Vec<f32> {
+    let limit = crate::limit::critical_gain_db(room.start(), delay);
+    let scale = from_db(level_db + limit - MARGIN_DB + db) / rms(music).max(1e-9);
+    music.iter().map(|m| m * scale).collect()
 }
 
 /// Lowest gain at which today's channel rings.
@@ -377,6 +390,7 @@ mod tests {
                     delay: 300 + 100 * k as usize,
                     level_db: -44.0,
                     moving: false,
+                    band: Vec::new(),
                 };
                 score(&case, p, 0)
             })
@@ -423,6 +437,7 @@ mod tests {
             delay: 500,
             level_db: -44.0,
             moving: false,
+            band: Vec::new(),
         };
         let today = today_rings_at(&case);
         // In a pause near the end: silence below the point, sound above it.

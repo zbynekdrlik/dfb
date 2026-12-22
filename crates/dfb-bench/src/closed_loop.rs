@@ -41,6 +41,8 @@ pub struct ClosedLoop<'a> {
     next: Option<PartitionedFir>,
     delay: usize,
     gain: f32,
+    /// What the loudspeaker plays besides this microphone.
+    band: &'a [f32],
 }
 
 impl<'a> ClosedLoop<'a> {
@@ -56,7 +58,14 @@ impl<'a> ClosedLoop<'a> {
             way,
             delay,
             gain: from_db(gain_db),
+            band: &[],
         }
+    }
+
+    /// Other sound from the same loudspeaker, at the level it is given.
+    pub fn with_band(mut self, band: &'a [f32]) -> Self {
+        self.band = band;
+        self
     }
 
     pub fn run(&mut self, source: &[f32], processor: &mut dyn Processor) -> Run {
@@ -94,8 +103,9 @@ impl<'a> ClosedLoop<'a> {
             let out = &mut speaker[self.delay + at..self.delay + at + HOP];
             out.copy_from_slice(block);
             processor.process(out);
-            for s in out {
-                *s = (*s * self.gain).tanh();
+            let band = self.band.get(at..at + HOP).unwrap_or(&[0.0; HOP]);
+            for (s, b) in out.iter_mut().zip(band) {
+                *s = (*s * self.gain + b).tanh();
             }
         }
         speaker.drain(..self.delay);
@@ -170,6 +180,19 @@ mod tests {
                 .zip(&source)
                 .all(|(m, s)| (m - s).abs() < 1e-6)
         );
+    }
+
+    #[test]
+    fn the_band_comes_back_through_the_hall() {
+        let room = Room {
+            places: vec![std::iter::once(0.5).chain(vec![0.0; 63]).collect(); 2],
+        };
+        let (silence, band) = (vec![0.0; 6400], vec![0.01; 6400]);
+        let run = ClosedLoop::new(&room, 64, -200.0, false)
+            .with_band(&band)
+            .run(&silence, &mut Nothing);
+        assert!(run.mic[..64].iter().all(|m| *m == 0.0));
+        assert!(run.mic[128..].iter().all(|m| (m - 0.005).abs() < 1e-5));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use dfb_bench::{
     notch::NotchBank,
     rms,
     room::{Room, read_bank},
-    score::{Case, Report, hall_hears, quantile, report, today_rings_at},
+    score::{Case, Report, band_for, hall_hears, quantile, report, today_rings_at},
     voices::{read_wav, wav_files, write_wav},
 };
 use dfb_core::{Network, Stft};
@@ -41,6 +41,12 @@ enum Command {
         /// The microphone walks to its second place during each run.
         #[arg(long)]
         moving: bool,
+        /// A folder of music that the loudspeaker plays as well.
+        #[arg(long)]
+        band: Option<PathBuf>,
+        /// How loud the music is against the voice in the hall, dB.
+        #[arg(long, default_value_t = 3.0, allow_hyphen_values = true)]
+        band_db: f32,
         /// Only the first cases.
         #[arg(long)]
         limit: Option<usize>,
@@ -165,6 +171,7 @@ fn cases<'a>(bank: &'a [Room], clips: &'a [Vec<f32>], moving: bool) -> Vec<Case<
             delay: 192 + (k * 389) % 1009,
             level_db: [-50.0, -44.0, -38.0][(k * 7 + k / 3) % 3],
             moving,
+            band: Vec::new(),
         })
         .collect()
 }
@@ -205,12 +212,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             voices,
             processor: name,
             moving,
+            band,
+            band_db,
             limit,
             json,
         } => {
             let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
             let mut cases = cases(&bank, &clips, moving);
             cases.truncate(limit.unwrap_or(usize::MAX));
+            if let Some(folder) = band {
+                let music = read_clips(&folder)?;
+                for (case, music) in cases.iter_mut().zip(music.iter().cycle()) {
+                    case.band = band_for(case.room, case.delay, case.level_db, music, band_db);
+                }
+            }
             if cases.is_empty() {
                 return Err("no rooms or no voices".into());
             }
