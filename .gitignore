@@ -16,3 +16,4 @@ credentials.json
 *.parquet
 *.dfir
 mutants.out*/
+.playwright-mcp/
