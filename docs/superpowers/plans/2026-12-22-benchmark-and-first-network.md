@@ -18,7 +18,7 @@
 - Only CC BY data (VCTK, VocalSet). No audio and no dataset in git. No code from No-Feed.
 - Data lives in `~/data/dfb`, at most 30 GB.
 - Nothing in this plan touches the FOH PC.
-- The repository is private: CI runs only on our own runner, never on a GitHub machine.
+- CI runs on our own runner. The repository is public since 22.12.2026: runs from outside contributors need an approval.
 
 ## Review Focus
 

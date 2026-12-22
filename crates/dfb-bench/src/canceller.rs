@@ -20,6 +20,7 @@ const ORDER: usize = 32;
 /// Samples the prediction is made from.
 const LOOK: usize = 1024;
 
+#[derive(Clone, Copy)]
 pub struct Settings {
     /// Length of the learned way, samples.
     pub taps: usize,
@@ -174,7 +175,6 @@ fn whiten(x: &[f32], a: &[f32; ORDER + 1]) -> Vec<f32> {
 pub struct Canceller<P> {
     inner: P,
     learner: Learner,
-    make: fn() -> Settings,
     /// The learned way, ready to use, and what it is fed with.
     way: PartitionedFir,
     /// Histories, newest last: microphone, output, microphone without return.
@@ -188,12 +188,10 @@ pub struct Canceller<P> {
 }
 
 impl<P: Processor> Canceller<P> {
-    pub fn new(inner: P, make: fn() -> Settings) -> Self {
-        let s = make();
+    pub fn new(inner: P, s: Settings) -> Self {
         let taps = s.taps;
         Self {
             inner,
-            make,
             way: PartitionedFir::new(&vec![0.0; taps], HOP),
             mic: vec![0.0; BLOCK + ORDER],
             sent: vec![0.0; taps + SIZE + ORDER + HOP],
@@ -225,7 +223,7 @@ impl<P: Processor> Processor for Canceller<P> {
         self.after += 0.05 * (power(&taken) - self.after);
         if self.after > 2.0 * self.before {
             // The prediction makes it worse: the way has changed. Start again.
-            self.learner = Learner::new((self.make)());
+            self.learner = Learner::new(self.learner.s);
             self.way.replace(&self.learner.taps());
             self.after = self.before;
         } else {
@@ -248,7 +246,7 @@ impl<P: Processor> Processor for Canceller<P> {
 
     fn reset(&mut self) {
         self.inner.reset();
-        self.learner = Learner::new((self.make)());
+        self.learner = Learner::new(self.learner.s);
         self.way = PartitionedFir::new(&vec![0.0; self.learner.s.taps], HOP);
         for h in [&mut self.mic, &mut self.sent, &mut self.clean] {
             h.fill(0.0);
@@ -271,13 +269,13 @@ mod tests {
     fn learns_the_way_and_keeps_a_loop_quiet_that_would_howl() {
         let room = test_room(3);
         let source: Vec<f32> = noise(6 * 48_000, 9).iter().map(|v| v * 0.01).collect();
-        let gain = critical_gain_db(&room.a, 500) + 6.0;
+        let gain = critical_gain_db(room.start(), 500) + 6.0;
         let late = |p: &mut dyn Processor| {
             let run = ClosedLoop::new(&room, 500, gain, false).run(&source, p);
             rms(&run.mic[5 * 48_000..])
         };
         let howl = late(&mut Nothing);
-        let quiet = late(&mut Canceller::new(Nothing, Settings::default));
+        let quiet = late(&mut Canceller::new(Nothing, Settings::default()));
         assert!(howl > 0.1, "without it: {howl}");
         assert!(quiet < 0.03, "with it: {quiet}");
     }

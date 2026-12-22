@@ -122,8 +122,9 @@ def write_bank(path, made, count):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as f:
-        f.write(MAGIC + struct.pack("<4I", RATE, count, TAPS, 2))
-        for room in made:
+        for k, room in enumerate(made):
+            if k == 0:
+                f.write(MAGIC + struct.pack("<4I", RATE, count, TAPS, len(room)))
             f.write(room.astype("<f4").tobytes())
 
 

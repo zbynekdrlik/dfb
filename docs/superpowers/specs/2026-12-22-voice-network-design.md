@@ -25,13 +25,13 @@ The owner wants our own solution, not a purchased plug-in. It may stand on exist
 
 ## Anti-goals
 
-- A voice from our recordings leaves our machines: no cloud training, no public upload link, no audio in git. The trained weights are a filter of about 1 million numbers that cannot play a voice back; they go into this private repository.
+- A voice from our recordings leaves our machines: no cloud training, no public upload link, no audio in git. The repository is public since 22.12.2026, so weights trained on our people's voices stay out of it too, unless the owner says yes to that. Weights trained only on the public CC BY voices may be in it.
 - Code copied from No-Feed. It has no licence. Only its published method and results are used.
 - A result that is good only in simulation and is called done.
 
 ## Where it runs
 
-The PA path of Hand 1 (dasio#207): UHF receiver, Dante, Yamaha AIC128-D card, **master Live**, the same card, Dante, PA. Read on `win-ableton-foh` on 22.12.2026:
+The PA path of Hand 1 (dasio#207): UHF receiver, Dante, Yamaha AIC128-D card, **master Live**, the same card, Dante, PA. Read on the FOH PC on 22.12.2026:
 
 | | master Live | band Live |
 |---|---|---|
@@ -51,9 +51,9 @@ So the first live test is **Hand 1 in master Live**: one microphone, speech, the
 
 ## Data
 
-**Our recordings** on the FOH PC, `D:\Documents\Ableton\01 Podklady`:
-- `FOH\Samples\Recorded`: more than 600 GB of single vocal microphones, over ten singers, 2021 to today. Tracks `<NAME> repro#`, `<Name> REC INPUT`, `<Name> MIC INPUT`, and `Pastor MIC INPUT`.
-- `master\Samples\Recorded`: Hand1, Hand2 and Hand4 speech from 2026, about 19 GB, roughly 18 hours.
+**Our recordings** on the FOH PC, outside this repository:
+- More than 600 GB of single vocal microphones, over ten singers, 2021 to today.
+- About 19 GB of speech from the hand microphones in 2026, roughly 18 hours.
 - The six files checked are 96 kHz, 24-bit, mono, with content up to 20 kHz. Older files are not checked.
 
 What the samples showed (45 s of one song from five singers, 45 s of Hand 1):
@@ -101,7 +101,7 @@ training/           simulation of the loop, dataset, training, export (Python, P
 - Start: a causal recurrent network (two GRU layers, about 1 million weights) that gives one gain per band. No-Feed shows that this size works in simulation, with a coarser step.
 - Removing voice costs twice as much in training as leaving residue.
 - **Trained inside the loop.** After the first round the network runs inside simulated loops, and it is trained further on what it hears there. Without this, a canceller becomes unstable at high gain (arXiv 2606.03832, 2309.16048).
-- Weights live in the repository. Every weights file names the code version, the dataset list and its benchmark result.
+- Weights from public voices live in the repository, weights from our own voices only on our machines. Every weights file names the code version, the dataset list and its benchmark result.
 
 ### Plug-in
 

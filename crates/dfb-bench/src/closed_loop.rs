@@ -34,22 +34,26 @@ pub struct Run {
 
 /// microphone = source + room(loudspeaker, `delay` samples later);
 /// loudspeaker = limiter(gain * processing(microphone)).
-pub struct ClosedLoop {
+pub struct ClosedLoop<'a> {
+    /// The places the microphone passes: only the first one when it stays.
+    way: &'a [Vec<f32>],
     here: PartitionedFir,
-    there: Option<PartitionedFir>,
+    next: Option<PartitionedFir>,
     delay: usize,
     gain: f32,
 }
 
-impl ClosedLoop {
+impl<'a> ClosedLoop<'a> {
     /// `delay` is everything outside the processing and the room: converters,
-    /// Dante, Live's buffers. With `moving` the microphone goes from place `a`
-    /// to place `b` during the run.
-    pub fn new(room: &Room, delay: usize, gain_db: f32, moving: bool) -> Self {
+    /// Dante, Live's buffers. With `moving` the microphone walks through all
+    /// places of the room during the run, at an even pace.
+    pub fn new(room: &'a Room, delay: usize, gain_db: f32, moving: bool) -> Self {
         assert!(delay >= HOP, "a loop shorter than one step");
+        let way = &room.places[..if moving { room.places.len() } else { 1 }];
         Self {
-            here: PartitionedFir::new(&room.a, HOP),
-            there: moving.then(|| PartitionedFir::new(&room.b, HOP)),
+            here: PartitionedFir::new(&way[0], HOP),
+            next: way.get(1).map(|p| PartitionedFir::new(p, HOP)),
+            way,
             delay,
             gain: from_db(gain_db),
         }
@@ -63,15 +67,24 @@ impl ClosedLoop {
         // that its delayed version is a plain slice.
         let mut speaker = vec![0.0f32; self.delay + total];
         let (mut near, mut far) = ([0.0f32; HOP], [0.0f32; HOP]);
+        let mut passed = 0;
         for k in 0..steps {
             let at = k * HOP;
             let heard = &speaker[at..at + HOP];
             self.here.push(heard, &mut near);
-            if let Some(there) = &mut self.there {
-                there.push(heard, &mut far);
-                let t = k as f32 / steps as f32;
+            if let Some(next) = &mut self.next {
+                next.push(heard, &mut far);
+                let t = k as f32 / steps as f32 * (self.way.len() - 1) as f32;
                 for (n, f) in near.iter_mut().zip(&far) {
-                    *n += t * (f - *n);
+                    *n += (t - passed as f32) * (f - *n);
+                }
+                // The place ahead becomes the present one; the sound that is
+                // still on its way in the hall stays the same.
+                let ahead = (k + 1) as f32 / steps as f32 * (self.way.len() - 1) as f32;
+                if ahead >= (passed + 1) as f32 && passed + 2 < self.way.len() {
+                    passed += 1;
+                    std::mem::swap(&mut self.here, next);
+                    next.replace(&self.way[passed + 1]);
                 }
             }
             let block = &mut mic[at..at + HOP];
@@ -130,7 +143,7 @@ mod tests {
         for seed in 0..40 {
             let room = test_room(seed);
             let delay = 192 + 37 * seed as usize;
-            let limit = critical_gain_db(&room.a, delay);
+            let limit = critical_gain_db(room.start(), delay);
             let source = bursts(8, seed);
             let at = |gain| {
                 let run = ClosedLoop::new(&room, delay, gain, false).run(&source, &mut Nothing);
@@ -160,11 +173,41 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_passes_every_place_without_a_jump() {
+        // Five places, each louder than the one before.
+        let place = |size: f32| {
+            let mut p = vec![0.0; 300];
+            p[200] = size;
+            p
+        };
+        let room = Room {
+            places: (0..5).map(|k| place(k as f32)).collect(),
+        };
+        let source = vec![0.001; 48_000];
+        let run = ClosedLoop::new(&room, 64, -40.0, true).run(&source, &mut Nothing);
+        let back: Vec<f32> = run.mic.iter().map(|m| m - 0.001).collect();
+        for quarter in 1..=4 {
+            let want = quarter as f32 * 0.001 * 0.01;
+            let got = back[quarter * 12_000 - 64];
+            assert!(
+                (got / want - 1.0).abs() < 0.05,
+                "{quarter}: {got} for {want}"
+            );
+        }
+        assert!(
+            back.windows(2)
+                .all(|w| (w[1] - w[0]).abs() < 2e-6 || w[0] == 0.0)
+        );
+    }
+
+    #[test]
     fn a_moving_microphone_ends_at_the_other_place() {
         // Place `a` hears nothing, place `b` everything.
         let room = Room {
-            a: vec![0.0; 64],
-            b: std::iter::once(1.0).chain(vec![0.0; 63]).collect(),
+            places: vec![
+                vec![0.0; 64],
+                std::iter::once(1.0).chain(vec![0.0; 63]).collect(),
+            ],
         };
         let source = bursts(1, 5);
         let run = ClosedLoop::new(&room, 64, -6.0, true).run(&source, &mut Nothing);

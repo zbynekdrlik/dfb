@@ -104,55 +104,79 @@ fn pass_late(
 /// Length of one look at the returning sound.
 const LOOK: usize = (0.2 * crate::RATE) as usize;
 
+/// What a processing makes of the voice when nothing comes back from the hall.
+/// It does not depend on the gain, so one pass serves every gain.
+struct Open {
+    out: Vec<f32>,
+}
+
+impl Open {
+    fn new(case: &Case, source: &[f32], p: &mut dyn Processor) -> Self {
+        p.reset();
+        let mut chain = Chain::new(case.level_db);
+        let mut out = source[..source.len() / HOP * HOP].to_vec();
+        for block in out.as_chunks_mut::<HOP>().0 {
+            p.process(block);
+            chain.process(block);
+        }
+        Self { out }
+    }
+
+    /// Level of the sound that comes back once, without the loop.
+    fn back(&self, case: &Case, gain_db: f32) -> f32 {
+        let gain = from_db(gain_db);
+        let mut fir = crate::fir::PartitionedFir::new(case.room.start(), HOP);
+        let (mut played, mut back) = ([0.0; HOP], vec![0.0; self.out.len()]);
+        for (o, b) in self
+            .out
+            .as_chunks::<HOP>()
+            .0
+            .iter()
+            .zip(back.as_chunks_mut::<HOP>().0)
+        {
+            for (s, o) in played.iter_mut().zip(o) {
+                *s = (o * gain).tanh();
+            }
+            fir.push(&played, b);
+        }
+        rms(&back)
+    }
+}
+
 /// For each look of 200 ms: does more sound come back from the room than 6 dB
 /// above both the voice and what the loudspeaker would send back without the
 /// loop?
 fn howling(
     case: &Case,
     source: &[f32],
+    open: &Open,
     gain_db: f32,
     p: &mut dyn Processor,
     asleep: usize,
 ) -> Vec<bool> {
-    // The same gain in front of a dead room: the loudspeaker plays the voice,
-    // the microphone does not hear it.
-    let deaf = Room {
-        a: vec![0.0; HOP],
-        b: vec![0.0; HOP],
-    };
-    let open = Case {
-        room: &deaf,
-        ..*case
-    };
-    let (alone, _) = pass(&open, source, gain_db, p);
-    let mut fir = crate::fir::PartitionedFir::new(&case.room.a, HOP);
-    let mut back = vec![0.0; alone.speaker.len()];
-    for (s, b) in alone
-        .speaker
-        .as_chunks::<HOP>()
-        .0
-        .iter()
-        .zip(back.as_chunks_mut::<HOP>().0)
-    {
-        fir.push(s, b);
-    }
-    let limit = rms(source).max(rms(&back)) * from_db(6.0);
+    let limit = rms(source).max(open.back(case, gain_db)) * from_db(6.0);
     let (run, _) = pass_late(case, source, gain_db, p, asleep);
     let returned: Vec<f32> = run.mic.iter().zip(source).map(|(m, s)| m - s).collect();
     returned.chunks(LOOK).map(|w| rms(w) > limit).collect()
 }
 
 /// True when the loop feeds itself in the last two seconds.
-fn rings(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> bool {
-    let looks = howling(case, source, gain_db, p, 0);
+fn rings(case: &Case, source: &[f32], open: &Open, gain_db: f32, p: &mut dyn Processor) -> bool {
+    let looks = howling(case, source, open, gain_db, p, 0);
     looks[looks.len().saturating_sub(10)..].contains(&true)
 }
 
 /// Seconds from switching the processing on (two seconds into the voice) to
 /// the last look that still howls.
-fn stop_howl_s(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> Option<f32> {
+fn stop_howl_s(
+    case: &Case,
+    source: &[f32],
+    open: &Open,
+    gain_db: f32,
+    p: &mut dyn Processor,
+) -> Option<f32> {
     let start = 2 * crate::RATE as usize / HOP;
-    let looks = howling(case, source, gain_db, p, start);
+    let looks = howling(case, source, open, gain_db, p, start);
     let after = &looks[start * HOP / LOOK..];
     if after.last() == Some(&true) {
         return None;
@@ -163,12 +187,13 @@ fn stop_howl_s(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor)
 
 /// Lowest gain that rings: up in steps of 2 dB, then the half decibel.
 fn first_ring(case: &Case, source: &[f32], limit: f32, p: &mut dyn Processor) -> f32 {
-    let mut gain = limit - 8.0;
+    let open = Open::new(case, source, p);
+    let mut gain = limit - 4.0;
     while gain < limit + CEILING_DB {
-        if rings(case, source, gain + 2.0, p) {
+        if rings(case, source, &open, gain + 2.0, p) {
             return (1..4)
                 .map(|k| gain + 0.5 * k as f32)
-                .find(|g| rings(case, source, *g, p))
+                .find(|g| rings(case, source, &open, *g, p))
                 .unwrap_or(gain + 2.0);
         }
         gain += 2.0;
@@ -229,7 +254,7 @@ fn source_of(case: &Case) -> Vec<f32> {
 
 /// Lowest gain at which today's channel rings.
 pub fn today_rings_at(case: &Case) -> f32 {
-    let limit = crate::limit::critical_gain_db(&case.room.a, case.delay);
+    let limit = crate::limit::critical_gain_db(case.room.start(), case.delay);
     first_ring(case, &source_of(case), limit, &mut Nothing)
 }
 
@@ -240,7 +265,7 @@ pub fn hall_hears(case: &Case, gain_db: f32, p: &mut dyn Processor) -> Vec<f32> 
 
 pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
     let source = source_of(case);
-    let limit = crate::limit::critical_gain_db(&case.room.a, case.delay);
+    let limit = crate::limit::critical_gain_db(case.room.start(), case.delay);
     let gain_off = first_ring(case, &source, limit, &mut Nothing);
     let gain_on = first_ring(case, &source, limit, p);
     // Half a decibel below the ringing point, what does the hall hear?
@@ -262,7 +287,10 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
         voice_lost_db: lost(gain_on - 0.5),
         voice_lost_normal_db: lost(normal),
         voice_lost_louder_db: lost(normal + 6.0),
-        stop_howl_s: stop_howl_s(case, &source, gain_off + 4.0, p),
+        stop_howl_s: {
+            let open = Open::new(case, &source, p);
+            stop_howl_s(case, &source, &open, gain_off + 4.0, p)
+        },
     }
 }
 

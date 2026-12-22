@@ -29,7 +29,7 @@ def test_trim_puts_the_first_sound_one_millisecond_in():
 
 def test_no_hall_in_two_parts():
     assert not measured.HELD["valid"] & measured.HELD["test"]
-    assert [measured.part_of(h) for h in ("church", "aachen_chapel", "detmold_sommertheater")] == [
+    assert [measured.part_of(h) for h in ("church", "aachen_chapel", "arvedi")] == [
         "train",
         "valid",
         "test",
@@ -54,3 +54,16 @@ def test_the_held_out_hall_is_not_in_the_training_bank(tmp_path):
     except FileNotFoundError:
         return
     raise AssertionError("a held-out hall was used for training")
+
+
+def test_a_walk_goes_along_the_line_and_back(tmp_path):
+    rng = np.random.default_rng(0)
+    (tmp_path / "m").mkdir()
+    x = np.stack([measured.trim(response(rng)) for _ in range(8)])
+    speaker = np.array(["line01"] * 4 + ["line02"] * 4)
+    np.savez(tmp_path / "m" / "copenhagen_auditorium.npz", x=x, speaker=speaker, place=np.arange(8))
+    measured.walks(tmp_path / "m", tmp_path / "walk.dfir", 2, seed=1, back=True)
+    bank = rooms.read_bank(tmp_path / "walk.dfir")
+    assert bank.shape == (2, 7, rooms.TAPS)
+    np.testing.assert_allclose(bank[0, 0], bank[0, 6], atol=1e-6)
+    assert np.abs(bank[0, 0] - bank[0, 3]).max() > 0.001

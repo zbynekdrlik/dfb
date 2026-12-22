@@ -67,8 +67,7 @@ pub(crate) mod testing {
             ir
         };
         Room {
-            a: place(seed + 1),
-            b: place(seed + 500),
+            places: vec![place(seed + 1), place(seed + 500)],
         }
     }
 }

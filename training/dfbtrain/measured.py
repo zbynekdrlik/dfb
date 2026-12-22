@@ -24,8 +24,8 @@ HOME = Path.home() / "data" / "dfb"
 BEFORE = 48  # samples kept in front of the first sound
 #: Halls kept out of training.
 HELD = {
-    "valid": {"aachen_chapel", "ok5_jeti_lecture_hall", "ok5_kitchen_akulab"},
-    "test": {"copenhagen_auditorium", "detmold_sommertheater", "ok5_karjalainen_lecture_room"},
+    "valid": {"aachen_chapel", "copenhagen_auditorium", "ok5_jeti_lecture_hall", "ok5_kitchen_akulab"},
+    "test": {"arvedi", "detmold_sommertheater", "ok5_karjalainen_lecture_room"},
 }
 
 
@@ -79,7 +79,7 @@ def _sources(raw):
                         yield f"ok5_{Path(name).stem}", "S", k, x
     with h5py.File(raw / "niels_bohr_auditorium" / "rir_NBI_line.h5") as f:
         for line in ("line01", "line02", "line03"):
-            for k, x in enumerate(f[line]["impulse_response"][::4, : 2 * TAPS]):
+            for k, x in enumerate(f[line]["impulse_response"][:, : 2 * TAPS]):
                 yield "copenhagen_auditorium", line, k, x
 
 
@@ -100,8 +100,8 @@ def collect(raw, out):
     return {hall: len(rows) for hall, rows in halls.items()}
 
 
-def make_room(rng, a, b):
-    """Two responses of a bank from two measured ones."""
+def make_room(rng, *places):
+    """The responses of a bank from measured ones, in the order a performer would pass them."""
     pa = rooms.pa_colour(rng)
     behind = 10 ** (-rng.uniform(0, 15) / 20)
     faster = np.exp(-np.arange(TAPS) / RATE * rng.uniform(0, 4))
@@ -109,14 +109,15 @@ def make_room(rng, a, b):
     edge = signal.get_window("hann", 96)[48:]
     first = np.concatenate([np.ones(BEFORE + 72), edge, np.zeros(TAPS - BEFORE - 120)])
     dull = signal.butter(1, 1000, "low", fs=RATE, output="sos")
-    irs = np.zeros((2, TAPS))
-    for k, x in enumerate((a, b)):
+    irs = np.zeros((len(places), TAPS))
+    # From place to place the sound takes a moment longer or shorter: 2 ms for two far ones.
+    longer = np.cumsum(rng.uniform(-1, 1, len(places))) * 0.002 / len(places)
+    for k, x in enumerate(places):
         x = x * faster
         direct = x * first
         x = x - direct + behind * direct + (1 - behind) * signal.sosfilt(dull, direct)
         x = signal.sosfilt(pa, x)
-        # The step from one place to the other takes the sound a moment longer or shorter.
-        at = max(1, late + (int(rng.uniform(-0.002, 0.002) * RATE) if k else 0))
+        at = max(1, late + (int(longer[k] * RATE) if len(places) == 2 else 0))
         irs[k, at:] = x[: TAPS - at]
     return rooms.finish(irs)
 
@@ -144,8 +145,24 @@ def bank(measured, part, path, count, seed):
     rooms.write_bank(path, (one() for _ in range(count)), count)
 
 
+def walks(measured, path, count, seed, back):
+    """Walks along the measured lines of Copenhagen, one place per centimetre. In the eight seconds
+    of a benchmark voice that is 0.25 m/s one way, and 0.5 m/s there and `back`."""
+    rng = np.random.default_rng(seed)
+    h = np.load(measured / "copenhagen_auditorium.npz")
+    x, speaker = h["x"], h["speaker"]
+
+    def one(k):
+        line = x[speaker == ("line01", "line02")[k % 2]]
+        return make_room(rng, *(np.concatenate([line, line[-2::-1]]) if back else line))
+
+    rooms.write_bank(path, (one(k) for k in range(count)), count)
+
+
 if __name__ == "__main__":
     argparse.ArgumentParser(description=__doc__).parse_args()
     print(json.dumps(collect(HOME / "raw" / "rooms", HOME / "rooms" / "measured"), indent=1))
+    for name, back in (("slow", False), ("fast", True)):
+        walks(HOME / "rooms" / "measured", HOME / "rooms" / f"walk-{name}.dfir", 6, 24, back)
     for part, count, seed in (("train", 2000, 21), ("valid", 60, 22), ("test", 100, 23)):
         bank(HOME / "rooms" / "measured", part, HOME / "rooms" / f"measured-{part}.dfir", count, seed)

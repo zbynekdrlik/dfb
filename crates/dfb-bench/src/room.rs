@@ -6,11 +6,18 @@ use std::{fmt, fs, io, path::Path};
 const MAGIC: &[u8; 5] = b"DFIR1";
 const HEADER: usize = 5 + 4 * 4;
 
-/// One room with two microphone places; `b` is a step away from `a`.
+/// One room with at least two microphone places, in the order a performer
+/// would walk them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Room {
-    pub a: Vec<f32>,
-    pub b: Vec<f32>,
+    pub places: Vec<Vec<f32>>,
+}
+
+impl Room {
+    /// Where the microphone starts, or stays.
+    pub fn start(&self) -> &[f32] {
+        &self.places[0]
+    }
 }
 
 #[derive(Debug)]
@@ -43,7 +50,7 @@ pub fn parse_bank(bytes: &[u8]) -> Result<Vec<Room>, BankError> {
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
     };
     let (rate, count, taps, places) = (field(0), field(1), field(2), field(3));
-    if rate != crate::RATE as usize || places != 2 {
+    if rate != crate::RATE as usize || places < 2 {
         return Err(BankError::Format(format!("rate {rate}, {places} places")));
     }
     let wanted = count
@@ -61,19 +68,20 @@ pub fn parse_bank(bytes: &[u8]) -> Result<Vec<Room>, BankError> {
     Ok(samples
         .chunks_exact(taps * places)
         .map(|r| Room {
-            a: r[..taps].to_vec(),
-            b: r[taps..].to_vec(),
+            places: r.chunks_exact(taps).map(<[f32]>::to_vec).collect(),
         })
         .collect())
 }
 
 pub fn bank_bytes(rooms: &[Room]) -> Vec<u8> {
-    let taps = rooms.first().map_or(0, |r| r.a.len());
+    let (places, taps) = rooms
+        .first()
+        .map_or((2, 0), |r| (r.places.len(), r.start().len()));
     let mut out = MAGIC.to_vec();
-    for v in [crate::RATE as u32, rooms.len() as u32, taps as u32, 2] {
+    for v in [crate::RATE as usize, rooms.len(), taps, places].map(|v| v as u32) {
         out.extend(v.to_le_bytes());
     }
-    for s in rooms.iter().flat_map(|r| r.a.iter().chain(&r.b)) {
+    for s in rooms.iter().flat_map(|r| &r.places).flatten() {
         out.extend(s.to_le_bytes());
     }
     out
@@ -86,8 +94,7 @@ mod tests {
     fn rooms() -> Vec<Room> {
         vec![
             Room {
-                a: vec![0.5, -0.25, 0.0],
-                b: vec![1.0, 2.0, 3.0],
+                places: vec![vec![0.5, -0.25, 0.0], vec![1.0, 2.0, 3.0], vec![0.0; 3]],
             };
             2
         ]

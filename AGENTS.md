@@ -1,6 +1,6 @@
 # dfb
 
-A neural network on a microphone channel that lets only the voice through, so the voice can be louder before the PA rings. Private, for our own FOH.
+A neural network on a microphone channel that lets only the voice through, so the voice can be louder before the PA rings. Built for our own FOH; the repository is public since 22.12.2026.
 
 - Design (approved by the owner): `docs/superpowers/specs/2026-12-22-voice-network-design.md`
 - Plan of stages 1 and 2: `docs/superpowers/plans/2026-12-22-benchmark-and-first-network.md`
@@ -22,6 +22,7 @@ The Rust and the Python side compute the same thing. Three tests hold them toget
 cargo test --workspace                  # Rust
 cd training && uv run pytest            # Python; builds the benchmark too
 uv run python -m dfbtrain.voices fetch  # then prepare, then clips
+uv run python -m dfbtrain.fetch halls   # and singers; then dfbtrain.measured
 uv run python -m dfbtrain.rooms ~/data/dfb/rooms/test.dfir --count 100 --seed 900001
 uv run python -m dfbtrain.train <name>  # weights land in ~/data/dfb/runs/<name>
 cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
@@ -30,8 +31,9 @@ cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
 
 ## Rules
 
+- **This repository and its tickets are public.** Keep out of both: recordings and names of our people, paths and names of machines in the venue, and weights trained on our people's voices, unless the owner says yes to that.
 - Voices never go into git and never leave our machines. Data lives in `~/data/dfb`, at most 30 GB.
-- Training data: only licences that allow any use. No EARS, GTSinger or OpenSinger. No code from No-Feed, it has no licence.
+- Training data: only licences that allow any use. No EARS, GTSinger, OpenSinger or Vocal92, and no URSing (artificial reverb). No code from No-Feed, it has no licence.
 - Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.
 - `useful` in the score is what the hall hears: how much louder the voice comes out of the loudspeaker just before the ringing point. A processing that only turns down scores zero.
 - The FOH PC is only read until stage 4. Changes in a Live set go through fohmixer.
