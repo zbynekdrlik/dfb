@@ -33,16 +33,25 @@ def test_long_note_without_vibrato_is_in_the_material(monkeypatch, material):
     assert strong.max() > 3 * strong.min()
 
 
-def test_target_is_the_dry_voice(material):
-    b = material.batch(16, (-8, 8))
-    assert b.target.shape == b.source.shape == (16, mix.SAMPLES)
-    voiced = b.target.std(1) > 0
-    assert voiced.sum() >= 12
-    rest = b.source - b.target
-    distance = 20 * torch.log10(b.target.std(1) / rest.std(1))[voiced]
+def test_target_is_what_the_microphone_hears_without_the_pa(material, monkeypatch):
+    seen = {}
+    noise = material._noise
+    monkeypatch.setattr(material, "_noise", lambda n: seen.setdefault("noise", noise(n)))
+    b = material.batch(48, (-8, 8))
+    assert b.target.shape == b.source.shape == (48, mix.SAMPLES)
+    tones = seen["noise"][1]
+    assert 0 < tones.sum() < 24
+    # Stage and room stay in the target, a steady tone does not.
+    assert torch.equal(b.target[~tones], b.source[~tones])
+    left = (b.source - b.target)[tones]
+    assert (left.std(1) > 0).all()
+
+    voiced = b.voice.std(1) > 0
+    rest = b.source - b.voice
+    distance = 20 * torch.log10(b.voice.std(1) / rest.std(1))[voiced]
     assert (distance > 2).all() and (distance < 45).all()
     assert (b.setting.delay >= F.HOP).all() and (b.setting.gain_db.amax(1) <= 8).all()
-    level = 20 * torch.log10(b.target.std(1)[voiced])
+    level = 20 * torch.log10(b.voice.std(1)[voiced])
     assert (level > -56).all() and (level < -19).all()
 
 

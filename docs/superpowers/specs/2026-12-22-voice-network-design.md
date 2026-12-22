@@ -13,7 +13,7 @@ The owner wants our own solution, not a purchased plug-in. It may stand on exist
 1. **More gain before feedback.** At least 6 dB more on Hand 1 in our hall: the extra stable gain with the network on, minus whatever voice level the network takes away. Vendors of similar products claim about 10 dB; that is the later target.
 2. **Added delay of at most 3 ms** (target in the approach the owner chose). This design adds 1.33 ms when Live hands over whole blocks, and 2.67 ms at worst.
 3. **No clicks.** The owner's rule for the PA is zero (dasio#22). The plug-in never makes Live miss a block.
-4. **The voice stays natural,** also with the gain raised by 6 dB, because that is how it will be used. At normal gain the engineer cannot tell on from off, or prefers on.
+4. **The voice stays natural,** also with the gain raised by 6 dB, because that is how it will be used. At normal gain the engineer cannot tell on from off, or prefers on. The stage sound around the voice stays too: the network is no gate (**owner**, 22.12.2026).
 5. **Speech and singing** with one network. Speech is proven first.
 
 ## Non-goals
@@ -65,7 +65,7 @@ What the samples showed (45 s of one song from five singers, 45 s of Hand 1):
 **Public data**, only with a licence that allows any use: VCTK (speech), VocalSet, LM-SSD, Jingju a cappella, vocadito and EMVD (singing), all CC BY. EARS, GTSinger, OpenSinger and Vocal92 are non-commercial and are not used. URSing is not used either: artificial reverb was added to its voices.
 
 **How a training example is made:**
-1. **Dry voice, the target:** public data, and new recordings of our own people with the PA off (stage 3, about 10 minutes each, same microphones, Slovak speech and singing).
+1. **Dry voice** (since 22.12.2026 the target is the voice with its room and stage sound, as the microphone would hear it with the PA off; a dry target made the network work like a gate, which the owner did not want): public data, and new recordings of our own people with the PA off (stage 3, about 10 minutes each, same microphones, Slovak speech and singing).
 2. **Stage sound:** pauses cut from our existing recordings, mixed in at the measured distances and worse.
 3. **The feedback loop:** microphone, processing delay, gate, compressor, limiter, loudspeaker, room, back to the microphone. Rooms are simulated at first; loops measured in our hall are added in stage 4.
 

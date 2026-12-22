@@ -40,7 +40,8 @@ def steady_note(rng, samples):
 
 @dataclass
 class Batch:
-    target: torch.Tensor  # the dry voice at the microphone
+    target: torch.Tensor  # what the microphone would hear with the PA off
+    voice: torch.Tensor  # the dry voice alone
     source: torch.Tensor  # the voice in its room, and noise
     setting: loop.Setting
 
@@ -78,7 +79,7 @@ class Material:
         return low + (high - low) * torch.rand(n, device=self.device, generator=self.random)
 
     def _noise(self, n):
-        """Coloured noise, hum and steady tones, each at level 1."""
+        """Coloured noise, hum and steady tones, each at level 1, and which of them are tones."""
         t = torch.arange(SAMPLES, device=self.device) / F.RATE
         white = torch.randn(n, SAMPLES, device=self.device, generator=self.random)
         f = torch.fft.rfftfreq(SAMPLES, 1 / F.RATE).to(self.device).clamp(min=30)
@@ -102,7 +103,7 @@ class Material:
         kinds = torch.stack([hiss, hum + 0.05 * hiss, tones + 0.02 * hiss])
         kinds = kinds / kinds.std(-1, keepdim=True).clamp(min=1e-6)
         pick = torch.multinomial(torch.tensor([0.7, 0.12, 0.18]), n, replacement=True).to(self.device)
-        return kinds[pick, torch.arange(n, device=self.device)]
+        return kinds[pick, torch.arange(n, device=self.device)], pick == 2
 
     def _own_room(self, voice):
         """The voice's own room: a noise tail 6 to 22 dB below it."""
@@ -122,9 +123,11 @@ class Material:
         loud = (voice**2).mean(1).sqrt()
         level = self._uniform(n, -55, -20)
         voice = voice / loud.clamp(min=1e-6)[:, None] * 10 ** (level / 20)[:, None]
-        noise = self._noise(n) * 10 ** ((level - self._uniform(n, 5, 40)) / 20)[:, None]
+        noise, tones = self._noise(n)
+        noise = noise * 10 ** ((level - self._uniform(n, 5, 40)) / 20)[:, None]
         room = (self._uniform(n, 0, 1) < 0.6)[:, None]
-        source = voice + room * self._own_room(voice) + noise
+        natural = voice + room * self._own_room(voice)
+        source = natural + noise
 
         end = self._uniform(n, *gain_db)
         rise = (self._uniform(n, 0, 1) < 0.5) * self._uniform(n, 3, 10)
@@ -132,7 +135,10 @@ class Material:
         walk = (self._uniform(n, 0, 1) < 0.3) * self._uniform(n, 0.2, 1)
         chosen = self.rng.integers(0, len(self.rooms), n)
         return Batch(
-            target=voice,
+            # The stage and the room belong to the sound; taking them away in the pauses only would
+            # sound like a gate. A steady tone is the exception: that is how feedback begins.
+            target=torch.where(tones[:, None], natural, source),
+            voice=voice,
             source=source,
             setting=loop.Setting(
                 rooms=torch.tensor(self.rooms[chosen], device=self.device),
