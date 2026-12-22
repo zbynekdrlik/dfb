@@ -8,7 +8,9 @@ use crate::{
     HOP,
     chain::Chain,
     closed_loop::{ClosedLoop, Nothing, Processor, Run},
-    from_db, rms,
+    from_db,
+    quality::quality_db,
+    rms,
     room::Room,
 };
 use rayon::prelude::*;
@@ -50,7 +52,18 @@ pub struct Score {
     /// Seconds until a howl that already runs is gone, when the processing is
     /// switched on 4 dB above today's ringing point. `None`: it stays.
     pub stop_howl_s: Option<f32>,
+    /// Quality of the sound at today's working gain, today.
+    pub quality_today_db: f32,
+    /// Quality with the processing at today's working gain and above, one
+    /// value for each of [`LOUDER_DB`].
+    pub quality_db: Vec<f32>,
+    /// How much above today's working gain the sound is still at least as good
+    /// as today, without ringing.
+    pub clean_db: f32,
 }
+
+/// Gains above today's working gain at which the quality is measured, dB.
+pub const LOUDER_DB: [f32; 8] = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 15.0];
 
 /// The processing, then today's channel.
 struct Channel<'a> {
@@ -287,12 +300,30 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
         voice_level_db(&source, &run.speaker, delay)
     };
     let useful = hall(gain_on, p, delay) - hall(gain_off, &mut Nothing, 0);
+    let normal = gain_off - MARGIN_DB;
+    let (today, _) = pass(case, &source, normal, &mut Nothing);
+    let quality_today = quality_db(&source, &today.mic, 0);
+    let quality: Vec<f32> = LOUDER_DB
+        .iter()
+        .map(|louder| {
+            let (_, clean) = pass(case, &source, normal + louder, p);
+            quality_db(&source, &clean, delay)
+        })
+        .collect();
+    let clean = LOUDER_DB
+        .iter()
+        .zip(&quality)
+        .take_while(|(l, q)| **q >= quality_today && normal + **l < gain_on)
+        .last()
+        .map_or(0.0, |(l, _)| *l);
     let mut lost = |gain: f32| {
         let (_, clean) = pass(case, &source, gain, p);
         (-voice_level_db(&source, &clean, delay)).max(0.0)
     };
-    let normal = gain_off - MARGIN_DB;
     Score {
+        quality_today_db: quality_today,
+        quality_db: quality,
+        clean_db: clean,
         limit_db: limit,
         gain_off_db: gain_off,
         gain_on_db: gain_on,
@@ -319,6 +350,11 @@ pub struct Report {
     /// Median time to end a running howl; endless when more than half stay.
     pub stop_howl_s: f32,
     pub howls_that_stay: usize,
+    pub clean_db: f32,
+    pub clean_db_worst_tenth: f32,
+    pub quality_today_db: f32,
+    /// Medians at each of [`LOUDER_DB`].
+    pub quality_db: Vec<f32>,
     pub scores: Vec<Score>,
 }
 
@@ -351,6 +387,12 @@ where
         voice_lost_normal_db: mid(|s| s.voice_lost_normal_db),
         voice_lost_louder_db: mid(|s| s.voice_lost_louder_db),
         stop_howl_s: mid(|s| s.stop_howl_s.unwrap_or(f32::INFINITY)),
+        clean_db: mid(|s| s.clean_db),
+        clean_db_worst_tenth: quantile(scores.iter().map(|s| s.clean_db), 0.1),
+        quality_today_db: mid(|s| s.quality_today_db),
+        quality_db: (0..LOUDER_DB.len())
+            .map(|k| quantile(scores.iter().map(|s| s.quality_db[k]), 0.5))
+            .collect(),
         howls_that_stay: scores.iter().filter(|s| s.stop_howl_s.is_none()).count(),
         scores,
     }

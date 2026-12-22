@@ -8,6 +8,7 @@ pub mod filter;
 pub mod fir;
 pub mod limit;
 pub mod notch;
+pub mod quality;
 pub mod room;
 pub mod score;
 pub mod voices;

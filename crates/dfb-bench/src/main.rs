@@ -8,7 +8,7 @@ use dfb_bench::{
     notch::NotchBank,
     rms,
     room::{Room, read_bank},
-    score::{Case, Report, band_for, hall_hears, quantile, report, today_rings_at},
+    score::{Case, LOUDER_DB, Report, band_for, hall_hears, quantile, report, today_rings_at},
     voices::{read_wav, wav_files, write_wav},
 };
 use dfb_core::{Network, Stft};
@@ -150,6 +150,18 @@ fn print(name: &str, r: &Report) {
         r.voice_lost_louder_db,
         r.stop_howl_s,
         r.howls_that_stay
+    );
+    let curve: Vec<String> = LOUDER_DB
+        .iter()
+        .zip(&r.quality_db)
+        .map(|(l, q)| format!("{l:+.0}: {q:.1}"))
+        .collect();
+    println!(
+        "  as good as today up to {:+.1} dB (worst tenth {:+.1}) | quality today {:.1}, with it at {}",
+        r.clean_db,
+        r.clean_db_worst_tenth,
+        r.quality_today_db,
+        curve.join(", ")
     );
 }
 
