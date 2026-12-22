@@ -15,7 +15,7 @@ SAMPLES = SECONDS * F.RATE // F.HOP * F.HOP
 SILENT, STEADY, SPEECH = 0.05, 0.06, 0.6
 
 
-def steady_note(rng, samples=SAMPLES):
+def steady_note(rng, samples):
     """A sung vowel held without vibrato. Feedback is one tone; a voice has all its harmonics."""
     x = np.zeros(samples)
     vowels = [(730, 1090, 2440), (270, 2290, 3010), (530, 1840, 2480), (570, 840, 2410), (300, 870, 2240)]
@@ -62,7 +62,7 @@ class Material:
         if kind < SILENT:
             return np.zeros(SAMPLES, np.float32)
         if kind < SILENT + STEADY:
-            return steady_note(rng).astype(np.float32)
+            return steady_note(rng, SAMPLES).astype(np.float32)
         people = self.people["vctk" if rng.random() < SPEECH else "vocalset"]
         x = people[rng.integers(len(people))]
         at = rng.integers(0, len(x) - SAMPLES)

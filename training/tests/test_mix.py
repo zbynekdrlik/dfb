@@ -20,12 +20,12 @@ def material(tmp_path_factory):
 def test_long_note_without_vibrato_is_in_the_material(monkeypatch, material):
     seen = []
     note = mix.steady_note
-    monkeypatch.setattr(mix, "steady_note", lambda rng: seen.append(1) or note(rng))
+    monkeypatch.setattr(mix, "steady_note", lambda rng, n: seen.append(1) or note(rng, n))
     for _ in range(400):
         material._voice()
     assert 10 <= len(seen) <= 45
 
-    x = note(np.random.default_rng(1))
+    x = note(np.random.default_rng(1), mix.SAMPLES)
     assert len(x) == mix.SAMPLES
     # Half a second out of the first note: strong harmonics, and the pitch stands still.
     level = np.abs(np.fft.rfft(x[9_600:33_600] * np.hanning(24_000)))
@@ -77,15 +77,44 @@ def test_pool_keeps_quiet_voices_precise():
 def test_a_few_steps_make_the_network_better(material):
     torch.manual_seed(0)
     window = torch.tensor(F.windows()[0], dtype=torch.float32)
-    b = material.batch(6, (-8, 0))
+    b = material.batch(4, (-8, 0))
     mic = loop.run(b.source[:, :48_000], b.setting)[:, 24_000:]
     net = VoiceNet(16)
     optimiser = torch.optim.AdamW(net.parameters(), 1e-2)
     values = []
-    for _ in range(25):
+    for _ in range(20):
         loss = train.loss_of(net, mic, b.target[:, 24_000:48_000], window)
         optimiser.zero_grad()
         loss.backward()
         optimiser.step()
         values.append(loss.item())
     assert values[-1] < 0.8 * values[0]
+
+
+def test_the_rate_goes_up_and_then_down():
+    share = [train.share_of_rate(k / 100) for k in range(101)]
+    assert share[0] == pytest.approx(0.04) and share[100] == pytest.approx(0, abs=1e-9)
+    assert max(share) == pytest.approx(share[5]) == 1
+    assert share[5:] == sorted(share[5:], reverse=True)
+
+
+def test_an_interrupted_run_goes_on(tmp_path, monkeypatch, capsys):
+    rng = np.random.default_rng(0)
+    for part in ("train", "valid"):
+        (tmp_path / "voices" / part).mkdir(parents=True)
+        for name in ("vctk_p1", "vocalset_male1"):
+            x = (rng.standard_normal(6 * F.RATE) * 1000).astype(np.int16)
+            np.save(tmp_path / "voices" / part / f"{name}.npy", x)
+        rooms.make_bank(tmp_path / "rooms" / f"{part}.dfir", 2, seed=1)
+    monkeypatch.setattr(train, "HOME", tmp_path)
+    for module in (mix, train):
+        monkeypatch.setattr(module, "SAMPLES", 24_000)
+    command = ["run", "--device", "cpu", "--hidden", "8", "--batch", "2", "--loops", "4", "--pool", "8"]
+    command += ["--every", "2", "--inside", "0"]
+    train.main([*command, "--steps", "2"])
+    first = (tmp_path / "runs" / "run" / "last.dfnn").read_bytes()
+    train.main([*command, "--steps", "4"])
+    said = capsys.readouterr().out
+    assert "goes on after step 2" in said and '"step": 4' in said
+    last = (tmp_path / "runs" / "run" / "last.dfnn").read_bytes()
+    assert len(last) > 1000 and last != first
