@@ -48,7 +48,7 @@ def _tail(rng, rt60):
     return out
 
 
-def _loudspeaker(rng):
+def pa_colour(rng):
     """The colour of the PA: its band limits and a few broad peaks and dips."""
     sos = [
         signal.butter(4, rng.uniform(60, 120), "high", fs=RATE, output="sos"),
@@ -79,7 +79,7 @@ def make_room(rng):
     dull = signal.butter(1, 1000, "low", fs=RATE, output="sos")
     behind = 10 ** (-rng.uniform(6, 20) / 20)
     tail, level = _tail(rng, rt60), rng.uniform(0.25, 1.0)
-    colour = _loudspeaker(rng)
+    colour = pa_colour(rng)
     irs = np.zeros((2, TAPS))
     for k in range(2):
         whole = np.floor(delays[k]).astype(int)
@@ -101,21 +101,30 @@ def make_room(rng):
         late = np.roll(tail, start) * (np.arange(TAPS) >= start)
         ir += late * level * near / (np.std(tail[:960]) + 1e-9)
         irs[k] = signal.sosfilt(colour, ir)
+    return finish(irs)
+
+
+def finish(irs):
+    """Fades out at the end and scales the loudest frequency of the first place to 1."""
     fade = np.ones(TAPS)
     fade[-2400:] = np.linspace(1, 0, 2400)
-    irs *= fade
+    irs = irs * fade
     return irs / np.abs(np.fft.rfft(irs[0], 1 << 17)).max()
 
 
 def make_bank(path, count, seed):
     """Writes `count` rooms in the DFIR1 format that `dfb-bench` reads."""
     rng = np.random.default_rng(seed)
+    write_bank(path, (make_room(rng) for _ in range(count)), count)
+
+
+def write_bank(path, made, count):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as f:
         f.write(MAGIC + struct.pack("<4I", RATE, count, TAPS, 2))
-        for _ in range(count):
-            f.write(make_room(rng).astype("<f4").tobytes())
+        for room in made:
+            f.write(room.astype("<f4").tobytes())
 
 
 def read_bank(path):

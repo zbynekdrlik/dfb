@@ -62,7 +62,7 @@ What the samples showed (45 s of one song from five singers, 45 s of Hand 1):
 - **Level differs a lot.** The loud parts of Hand 1 sit near -48 dBFS, those of the singers near -26 dBFS. The network must not depend on absolute level.
 - **These files are no "correct output".** They already contain the PA's return of the singer's own voice, and nobody can hear that in the pauses. As targets they would teach the network to pass the very sound it should remove.
 
-**Public data**, only with a licence that allows any use: VCTK (speech), VocalSet and Vocal92 (singing), all CC BY. EARS, GTSinger and OpenSinger are non-commercial and are not used.
+**Public data**, only with a licence that allows any use: VCTK (speech), VocalSet, LM-SSD, Jingju a cappella, vocadito and EMVD (singing), all CC BY. EARS, GTSinger, OpenSinger and Vocal92 are non-commercial and are not used. URSing is not used either: artificial reverb was added to its voices.
 
 **How a training example is made:**
 1. **Dry voice, the target:** public data, and new recordings of our own people with the PA off (stage 3, about 10 minutes each, same microphones, Slovak speech and singing).

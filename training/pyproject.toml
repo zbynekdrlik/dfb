@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Rooms, voices and training for the dfb voice network"
 requires-python = ">=3.12"
 dependencies = [
+    "h5py>=3.12",
     "numpy>=2",
     "pyarrow>=17",
     "scipy>=1.14",
