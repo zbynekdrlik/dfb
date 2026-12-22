@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use dfb_bench::{
     HOP, RATE,
+    canceller::{Canceller, Settings},
     closed_loop::{ClosedLoop, Nothing, Processor},
     filter::VoiceFilter,
     from_db,
@@ -33,7 +34,8 @@ enum Command {
         rooms: PathBuf,
         #[arg(long)]
         voices: PathBuf,
-        /// `none`, `notch` or `net:<weights>`.
+        /// `none`, `notch` or `net:<weights>`; `cancel+` in front adds the
+        /// canceller.
         #[arg(long)]
         processor: String,
         /// The microphone walks to its second place during each run.
@@ -95,6 +97,13 @@ type Make = Box<dyn Fn() -> Box<dyn Processor> + Sync>;
 
 /// A maker of processors and the delay they add, in samples.
 fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
+    if let Some(inner) = name.strip_prefix("cancel+") {
+        let (make, delay) = processor(inner)?;
+        return Ok((
+            Box::new(move || Box::new(Canceller::new(make(), Settings::default))),
+            delay,
+        ));
+    }
     match name.split_once(':') {
         None if name == "none" => Ok((Box::new(|| Box::new(Nothing)), 0)),
         None if name == "notch" => Ok((Box::new(|| Box::<NotchBank>::default()), 0)),

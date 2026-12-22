@@ -1,4 +1,5 @@
-"""Dry voices: speech from VCTK and singing from VocalSet, both CC BY 4.0.
+"""Dry voices, all CC BY 4.0: speech from VCTK, singing from VocalSet, LM-SSD, vocadito, the Jingju
+a cappella collection and the clear voices of EMVD.
 
 `fetch` downloads them, `prepare` turns them into one file per person (48 kHz, 16-bit, equal level,
 long pauses shortened), `clips` cuts the eight-second pieces the benchmark uses. No person is in more
@@ -8,6 +9,7 @@ than one part, so a test always meets people the network has never heard.
 import argparse
 import io
 import json
+import re
 import shutil
 import urllib.request
 import zipfile
@@ -32,6 +34,14 @@ VOCALSET = {
     "source": "https://zenodo.org/records/1193957",
     "file": "https://zenodo.org/api/records/1193957/files/VocalSet.zip/content",
 }
+SINGING = {
+    "lmssd": "https://zenodo.org/records/20287765",
+    "vocadito": "https://zenodo.org/records/5578807",
+    "jingju": "https://zenodo.org/records/6536490",
+    "emvd": "https://zenodo.org/records/17813678",
+}
+#: Of the further singers of each collection, sorted by name: how many are for valid and for test.
+ASIDE = {"lmssd": (1, 0), "vocadito": (4, 4), "jingju": (1, 2), "emvd": (3, 3)}
 #: Singers kept out of training. The speakers follow the split of the VCTK mirror.
 SINGERS = {"test": {"female3", "female8", "male2", "male7"}, "valid": {"female5", "male5"}}
 
@@ -113,9 +123,51 @@ def _singers(path):
             yield part_of_singer(person), "vocalset_" + person, x, rate
 
 
-def prepare(raw, out):
+def split_singers(collection, singers):
+    """{singer: part} for one collection."""
+    valid, test = ASIDE[collection]
+    names = sorted(singers)
+    return {n: "valid" if k < valid else "test" if k < valid + test else "train" for k, n in enumerate(names)}
+
+
+def _more_singers(folder, collection):
+    """(part, person, samples, rate) of one of the smaller collections."""
+    files = []
+    if collection == "vocadito":
+        with zipfile.ZipFile(folder / "vocadito.zip") as z:
+            table = z.read("vocadito_metadata.csv").decode().splitlines()[1:]
+            for line in table:
+                track, singer = line.split(",")[:2]
+                files.append((singer, io.BytesIO(z.read(f"Audio/vocadito_{track}.wav"))))
+    elif collection == "jingju":
+        chosen = json.loads((folder / "chosen.json").read_text())
+        number = {name: f"j{k:02d}" for k, name in enumerate(sorted(set(chosen.values())))}
+        for path in sorted(folder.glob("*.wav")):
+            files.append((number[chosen[path.name.split("__")[-1]]], path))
+    else:
+        shape = {"lmssd": r"_CM_C0_(\d[MF])_", "emvd": r"Singer(\d+)_ClearVoice"}[collection]
+        for path in sorted(folder.rglob("*.wav")):
+            m = re.search(shape, path.name)
+            if m:
+                files.append((m[1], path))
+    part = split_singers(collection, {singer for singer, _ in files})
+    for singer, sound in files:
+        x, rate = sf.read(sound)
+        yield part[singer], f"{collection}_{singer}", x, rate
+
+
+def prepare(raw, out, only=None):
     """One person at a time in memory: all of VCTK would need more than 20 GB."""
-    for source, licence in ((_speakers(raw / "vctk"), VCTK), (_singers(raw / "VocalSet.zip"), VOCALSET)):
+    sources = {
+        "vctk": (_speakers(raw / "vctk"), VCTK),
+        "vocalset": (_singers(raw / "VocalSet.zip"), VOCALSET),
+    }
+    for name, record in SINGING.items():
+        book = {"licence": "CC-BY-4.0", "source": record}
+        sources[name] = (_more_singers(raw / "singing" / name, name), book)
+    for name, (source, licence) in sources.items():
+        if only and name not in only:
+            continue
         drafts = {}
         for part, person, x, rate in source:
             draft = out / part / f"{person}.draft"
@@ -146,13 +198,13 @@ def _finish(out, draft, part, person, licence):
     book.write_text(json.dumps(manifest, indent=1, sort_keys=True))
 
 
-def clips(voices, out, count, seed, seconds=8):
-    """`count` pieces for the benchmark, six of ten speech, the rest singing."""
+def clips(voices, out, count, seed, seconds=8, singers=("vocalset",), speech=6):
+    """`count` pieces for the benchmark, `speech` of ten spoken, the others sung."""
     rng = np.random.default_rng(seed)
     out.mkdir(parents=True, exist_ok=True)
-    kinds = {k: sorted(voices.glob(f"{k}_*.npy")) for k in ("vctk", "vocalset")}
+    kinds = {k: sorted(voices.glob(f"{k}_*.npy")) for k in ("vctk", "vocalset", *SINGING)}
     for i in range(count):
-        people = kinds["vctk" if i % 10 < 6 else "vocalset"]
+        people = kinds["vctk" if i % 10 < speech else singers[i % len(singers)]]
         person = people[rng.integers(len(people))]
         x = np.load(person, mmap_mode="r")
         n = seconds * RATE
@@ -168,11 +220,18 @@ def clips(voices, out, count, seed, seconds=8):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("step", choices=["fetch", "prepare", "clips"])
-    step = ap.parse_args().step
+    ap.add_argument("--only", nargs="*", help="collections to prepare, all without it")
+    args = ap.parse_args()
+    step = args.step
     if step == "fetch":
         fetch(HOME / "raw")
     elif step == "prepare":
-        prepare(HOME / "raw", HOME / "voices")
+        prepare(HOME / "raw", HOME / "voices", args.only)
     else:
         clips(HOME / "voices" / "valid", HOME / "bench" / "valid", 60, seed=11)
         clips(HOME / "voices" / "test", HOME / "bench" / "test", 100, seed=12)
+        # Only singers, from every collection that has some for the part.
+        many = {"singers": ("vocalset", *SINGING), "speech": 0}
+        clips(HOME / "voices" / "valid", HOME / "bench" / "valid-singers", 60, seed=13, **many)
+        many["singers"] = ("vocalset", "vocadito", "jingju", "emvd")
+        clips(HOME / "voices" / "test", HOME / "bench" / "test-singers", 60, seed=14, **many)

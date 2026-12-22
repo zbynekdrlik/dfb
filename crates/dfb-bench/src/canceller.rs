@@ -1,0 +1,291 @@
+//! Subtracts the loudspeaker's return before the voice filter. The plug-in
+//! knows its own output, so it needs no other signal: it learns the way
+//! output -> PA -> hall -> microphone and takes the predicted return away.
+//!
+//! A partitioned-block Kalman filter in the frequency domain (Enzner and Vary
+//! 2006; Kuech et al. 2014). The voice at the microphone looks like its own
+//! return, so a plain adaptive filter would cancel the voice; both signals are
+//! therefore whitened with a linear prediction of the voice before the filter
+//! learns from them (prediction error method, Spriet et al. 2005).
+
+use crate::{HOP, closed_loop::Processor, fir::PartitionedFir};
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
+use std::sync::Arc;
+
+/// Samples between two looks of the learning part.
+const BLOCK: usize = 256;
+const SIZE: usize = 2 * BLOCK;
+/// Order of the voice's linear prediction.
+const ORDER: usize = 32;
+/// Samples the prediction is made from.
+const LOOK: usize = 1024;
+
+pub struct Settings {
+    /// Length of the learned way, samples.
+    pub taps: usize,
+    /// How much of the way is trusted to stay the same from block to block.
+    pub stays: f32,
+    /// Uncertainty at the start.
+    pub open: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            taps: 6144,
+            stays: 0.9995,
+            open: 0.01,
+        }
+    }
+}
+
+struct Learner {
+    s: Settings,
+    forward: Arc<dyn RealToComplex<f32>>,
+    inverse: Arc<dyn ComplexToReal<f32>>,
+    /// The way, one spectrum per partition, and its uncertainty.
+    way: Vec<Vec<Complex32>>,
+    doubt: Vec<Vec<f32>>,
+    /// Smoothed power of what is left after the prediction.
+    rest: Vec<f32>,
+}
+
+impl Learner {
+    fn new(s: Settings) -> Self {
+        let mut planner = RealFftPlanner::<f32>::new();
+        let parts = s.taps / BLOCK;
+        Self {
+            forward: planner.plan_fft_forward(SIZE),
+            inverse: planner.plan_fft_inverse(SIZE),
+            way: vec![vec![Complex32::default(); BLOCK + 1]; parts],
+            doubt: vec![vec![s.open; BLOCK + 1]; parts],
+            rest: vec![0.0; BLOCK + 1],
+            s,
+        }
+    }
+
+    fn spectrum(&self, x: &[f32]) -> Vec<Complex32> {
+        let mut time = x.to_vec();
+        let mut out = self.forward.make_output_vec();
+        self.forward
+            .process(&mut time, &mut out)
+            .expect("buffer sizes come from the plan");
+        out
+    }
+
+    fn time(&self, mut x: Vec<Complex32>) -> Vec<f32> {
+        x[0].im = 0.0;
+        x[BLOCK].im = 0.0;
+        let mut out = self.inverse.make_output_vec();
+        self.inverse
+            .process(&mut x, &mut out)
+            .expect("buffer sizes come from the plan");
+        out.iter().map(|v| v / SIZE as f32).collect()
+    }
+
+    /// Learns from the newest block. `mic` holds the last `BLOCK` samples and
+    /// `sent` the output that could have reached them, both whitened.
+    fn learn(&mut self, mic: &[f32], sent: &[f32]) {
+        let end = sent.len();
+        let x: Vec<Vec<Complex32>> = (0..self.way.len())
+            .map(|p| self.spectrum(&sent[end - SIZE - p * BLOCK..end - p * BLOCK]))
+            .collect();
+        let mut sum = vec![Complex32::default(); BLOCK + 1];
+        for (w, x) in self.way.iter().zip(&x) {
+            for ((s, w), x) in sum.iter_mut().zip(w).zip(x) {
+                *s += w * x;
+            }
+        }
+        let expected = self.time(sum);
+        let mut left = vec![0.0; SIZE];
+        for (k, l) in left[BLOCK..].iter_mut().enumerate() {
+            *l = mic[k] - expected[BLOCK + k];
+        }
+        let left = self.spectrum(&left);
+        for (r, l) in self.rest.iter_mut().zip(&left) {
+            *r += 0.3 * (l.norm_sqr() - *r);
+        }
+        // Expected power of the error: what the doubt about the way makes of
+        // the sent sound, and the voice itself.
+        let mut noise: Vec<f32> = self.rest.iter().map(|r| 2.0 * r + 1e-9).collect();
+        for (d, x) in self.doubt.iter().zip(&x) {
+            for ((n, d), x) in noise.iter_mut().zip(d).zip(x) {
+                *n += 0.5 * d * x.norm_sqr();
+            }
+        }
+        let keep = self.s.stays * self.s.stays;
+        for (p, x) in x.iter().enumerate() {
+            let mut next = self.way[p].clone();
+            for k in 0..=BLOCK {
+                let step = self.doubt[p][k] / noise[k];
+                next[k] += step * x[k].conj() * left[k];
+                let d = (1.0 - 0.5 * step * x[k].norm_sqr()).max(0.0) * self.doubt[p][k];
+                self.doubt[p][k] = keep * d + (1.0 - keep) * (next[k].norm_sqr() + 1e-5);
+            }
+            // A partition is only `BLOCK` samples long.
+            let mut time = self.time(next);
+            time[BLOCK..].fill(0.0);
+            self.way[p] = self.spectrum(&time);
+        }
+    }
+
+    fn taps(&self) -> Vec<f32> {
+        self.way
+            .iter()
+            .flat_map(|w| self.time(w.clone()).into_iter().take(BLOCK))
+            .collect()
+    }
+}
+
+/// Coefficients that turn a voice into noise (Levinson and Durbin).
+fn whitener(x: &[f32]) -> [f32; ORDER + 1] {
+    let n = x.len() as f32;
+    let w: Vec<f32> = x
+        .iter()
+        .enumerate()
+        .map(|(k, v)| v * (0.5 - 0.5 * (std::f32::consts::TAU * k as f32 / n).cos()))
+        .collect();
+    let r: Vec<f32> = (0..=ORDER)
+        .map(|lag| w.iter().zip(&w[lag..]).map(|(a, b)| a * b).sum())
+        .collect();
+    let mut a = [0.0; ORDER + 1];
+    a[0] = 1.0;
+    let mut left = r[0] * 1.0001 + 1e-9;
+    for i in 1..=ORDER {
+        let k = -(0..i).map(|j| a[j] * r[i - j]).sum::<f32>() / left;
+        let old = a;
+        for j in 1..=i {
+            a[j] = old[j] + k * old[i - j];
+        }
+        left *= 1.0 - k * k;
+        if left <= 0.0 {
+            return old;
+        }
+    }
+    a
+}
+
+fn whiten(x: &[f32], a: &[f32; ORDER + 1]) -> Vec<f32> {
+    (ORDER..x.len())
+        .map(|n| a.iter().enumerate().map(|(k, c)| c * x[n - k]).sum())
+        .collect()
+}
+
+pub struct Canceller<P> {
+    inner: P,
+    learner: Learner,
+    make: fn() -> Settings,
+    /// The learned way, ready to use, and what it is fed with.
+    way: PartitionedFir,
+    /// Histories, newest last: microphone, output, microphone without return.
+    mic: Vec<f32>,
+    sent: Vec<f32>,
+    clean: Vec<f32>,
+    fresh: usize,
+    /// Smoothed power before and after the subtraction.
+    before: f32,
+    after: f32,
+}
+
+impl<P: Processor> Canceller<P> {
+    pub fn new(inner: P, make: fn() -> Settings) -> Self {
+        let s = make();
+        let taps = s.taps;
+        Self {
+            inner,
+            make,
+            way: PartitionedFir::new(&vec![0.0; taps], HOP),
+            mic: vec![0.0; BLOCK + ORDER],
+            sent: vec![0.0; taps + SIZE + ORDER + HOP],
+            clean: vec![0.0; LOOK],
+            fresh: 0,
+            before: 0.0,
+            after: 0.0,
+            learner: Learner::new(s),
+        }
+    }
+}
+
+fn push(history: &mut [f32], block: &[f32]) {
+    history.copy_within(block.len().., 0);
+    let at = history.len() - block.len();
+    history[at..].copy_from_slice(block);
+}
+
+impl<P: Processor> Processor for Canceller<P> {
+    fn process(&mut self, block: &mut [f32]) {
+        push(&mut self.mic, block);
+        // Nothing comes back sooner than one step after it was sent.
+        let mut back = vec![0.0; HOP];
+        let newest = self.sent.len() - HOP;
+        self.way.push(&self.sent[newest..], &mut back);
+        let power = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+        self.before += 0.05 * (power(block) - self.before);
+        let taken: Vec<f32> = block.iter().zip(&back).map(|(m, b)| m - b).collect();
+        self.after += 0.05 * (power(&taken) - self.after);
+        if self.after > 2.0 * self.before {
+            // The prediction makes it worse: the way has changed. Start again.
+            self.learner = Learner::new((self.make)());
+            self.way.replace(&self.learner.taps());
+            self.after = self.before;
+        } else {
+            block.copy_from_slice(&taken);
+        }
+        push(&mut self.clean, block);
+        self.inner.process(block);
+        self.fresh += HOP;
+        if self.fresh == BLOCK {
+            self.fresh = 0;
+            let a = whitener(&self.clean);
+            let mic = whiten(&self.mic, &a);
+            // `sent` still ends with the step before this one.
+            let sent = whiten(&self.sent, &a);
+            self.learner.learn(&mic, &sent);
+            self.way.replace(&self.learner.taps());
+        }
+        push(&mut self.sent, block);
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.learner = Learner::new((self.make)());
+        self.way = PartitionedFir::new(&vec![0.0; self.learner.s.taps], HOP);
+        for h in [&mut self.mic, &mut self.sent, &mut self.clean] {
+            h.fill(0.0);
+        }
+        (self.fresh, self.before, self.after) = (0, 0.0, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        closed_loop::{ClosedLoop, Nothing},
+        limit::critical_gain_db,
+        rms,
+        testing::{noise, test_room},
+    };
+
+    #[test]
+    fn learns_the_way_and_keeps_a_loop_quiet_that_would_howl() {
+        let room = test_room(3);
+        let source: Vec<f32> = noise(6 * 48_000, 9).iter().map(|v| v * 0.01).collect();
+        let gain = critical_gain_db(&room.a, 500) + 6.0;
+        let late = |p: &mut dyn Processor| {
+            let run = ClosedLoop::new(&room, 500, gain, false).run(&source, p);
+            rms(&run.mic[5 * 48_000..])
+        };
+        let howl = late(&mut Nothing);
+        let quiet = late(&mut Canceller::new(Nothing, Settings::default));
+        assert!(howl > 0.1, "without it: {howl}");
+        assert!(quiet < 0.03, "with it: {quiet}");
+    }
+
+    #[test]
+    fn a_whitened_tone_is_nearly_gone() {
+        let x: Vec<f32> = (0..2048).map(|n| (n as f32 * 0.07).sin()).collect();
+        let y = whiten(&x, &whitener(&x[..LOOK]));
+        assert!(rms(&y) < 0.05 * rms(&x));
+    }
+}

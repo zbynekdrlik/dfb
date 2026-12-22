@@ -9,6 +9,15 @@ pub trait Processor: Send {
     fn reset(&mut self);
 }
 
+impl<P: Processor + ?Sized> Processor for Box<P> {
+    fn process(&mut self, block: &mut [f32]) {
+        (**self).process(block);
+    }
+    fn reset(&mut self) {
+        (**self).reset();
+    }
+}
+
 /// The microphone goes straight to the loudspeaker.
 pub struct Nothing;
 

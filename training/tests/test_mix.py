@@ -110,7 +110,7 @@ def test_an_interrupted_run_goes_on(tmp_path, monkeypatch, capsys):
     for module in (mix, train):
         monkeypatch.setattr(module, "SAMPLES", 24_000)
     command = ["run", "--device", "cpu", "--hidden", "8", "--batch", "2", "--loops", "4", "--pool", "8"]
-    command += ["--every", "2", "--inside", "0"]
+    command += ["--every", "2", "--inside", "0", "--rooms", ""]
     train.main([*command, "--steps", "2"])
     first = (tmp_path / "runs" / "run" / "last.dfnn").read_bytes()
     train.main([*command, "--steps", "4"])

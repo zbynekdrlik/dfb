@@ -20,27 +20,33 @@ pub struct PartitionedFir {
     scratch_i: Vec<Complex32>,
 }
 
+/// The spectra of an impulse response, block by block, with the scale of the
+/// way there and back in them.
+fn split(ir: &[f32], block: usize, forward: &dyn RealToComplex<f32>) -> Vec<Vec<Complex32>> {
+    let scale = 1.0 / (2 * block) as f32;
+    let mut time = vec![0.0; 2 * block];
+    ir.chunks(block)
+        .map(|c| {
+            time.fill(0.0);
+            for (t, s) in time.iter_mut().zip(c) {
+                *t = s * scale;
+            }
+            let mut spectrum = forward.make_output_vec();
+            forward
+                .process(&mut time, &mut spectrum)
+                .expect("buffer sizes come from the plan");
+            spectrum
+        })
+        .collect()
+}
+
 impl PartitionedFir {
     pub fn new(ir: &[f32], block: usize) -> Self {
         assert!(block > 0 && !ir.is_empty(), "empty filter or block");
         let mut planner = RealFftPlanner::<f32>::new();
         let forward = planner.plan_fft_forward(2 * block);
         let inverse = planner.plan_fft_inverse(2 * block);
-        let scale = 1.0 / (2 * block) as f32;
-        let parts: Vec<_> = ir
-            .chunks(block)
-            .map(|c| {
-                let mut time = vec![0.0; 2 * block];
-                for (t, s) in time.iter_mut().zip(c) {
-                    *t = s * scale;
-                }
-                let mut spectrum = forward.make_output_vec();
-                forward
-                    .process(&mut time, &mut spectrum)
-                    .expect("buffer sizes come from the plan");
-                spectrum
-            })
-            .collect();
+        let parts = split(ir, block, forward.as_ref());
         Self {
             block,
             past: vec![forward.make_output_vec(); parts.len()],
@@ -54,6 +60,12 @@ impl PartitionedFir {
             forward,
             inverse,
         }
+    }
+
+    /// Another impulse response of the same length; the past input stays.
+    pub fn replace(&mut self, ir: &[f32]) {
+        assert_eq!(ir.len().div_ceil(self.block), self.parts.len());
+        self.parts = split(ir, self.block, self.forward.as_ref());
     }
 
     /// Takes one block of input and gives the filtered block of the same time.

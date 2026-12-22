@@ -100,6 +100,9 @@ def main(argv=None):
     ap.add_argument("--rate", type=float, default=1e-3)
     ap.add_argument("--init", type=Path, help="weights to start from")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--rooms", nargs="*", default=["", "measured-"], help="banks, by the start of their names"
+    )
     ap.add_argument("--loops", type=int, default=LOOPS, help="loops made at once")
     ap.add_argument("--every", type=int, default=1000, help="steps between checks and checkpoints")
     ap.add_argument("--device", default="cuda")
@@ -110,8 +113,12 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     window = torch.tensor(F.windows()[0], dtype=torch.float32, device=device)
-    material = Material(HOME / "voices" / "train", HOME / "rooms" / "train.dfir", device, args.seed)
-    checks = Material(HOME / "voices" / "valid", HOME / "rooms" / "valid.dfir", device, 1)
+    material = Material(
+        HOME / "voices" / "train", [HOME / "rooms" / f"{b}train.dfir" for b in args.rooms], device, args.seed
+    )
+    checks = Material(
+        HOME / "voices" / "valid", [HOME / "rooms" / f"{b}valid.dfir" for b in args.rooms], device, 1
+    )
     pool, held = Pool(args.pool), {}
     for inside in (False, True):
         held[inside] = [
@@ -145,7 +152,10 @@ def main(argv=None):
         done, best = state["step"], state["best"]
         # Other examples than the ones before the break.
         material = Material(
-            HOME / "voices" / "train", HOME / "rooms" / "train.dfir", device, args.seed + done
+            HOME / "voices" / "train",
+            [HOME / "rooms" / f"{b}train.dfir" for b in args.rooms],
+            device,
+            args.seed + done,
         )
         print(f"goes on after step {done}", flush=True)
     for step in range(done + 1, args.steps + 1):

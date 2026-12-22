@@ -12,7 +12,9 @@ from dfbtrain import loop, rooms
 SECONDS = 4
 SAMPLES = SECONDS * F.RATE // F.HOP * F.HOP
 #: Share of examples without any voice, and with a steady sung note instead of a recorded one.
-SILENT, STEADY, SPEECH = 0.05, 0.06, 0.6
+SILENT, STEADY = 0.05, 0.06
+#: How often a recorded voice comes from each collection; those that are missing are left out.
+SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadito": 0.06, "emvd": 0.06}
 
 
 def steady_note(rng, samples):
@@ -50,11 +52,15 @@ class Material:
         self.device = device
         self.people = {
             kind: [np.load(p, mmap_mode="r") for p in sorted(Path(voices).glob(f"{kind}_*.npy"))]
-            for kind in ("vctk", "vocalset")
+            for kind in SHARES
         }
-        if not all(self.people.values()):
+        if not self.people["vctk"] or not self.people["vocalset"]:
             raise FileNotFoundError(f"no speech or no singing in {voices}")
-        self.rooms = rooms.read_bank(bank)
+        self.kinds = [k for k in SHARES if self.people[k]]
+        share = np.array([SHARES[k] for k in self.kinds])
+        self.share = share / share.sum()
+        banks = [bank] if isinstance(bank, str | Path) else bank
+        self.rooms = np.concatenate([rooms.read_bank(b) for b in banks])
 
     def _voice(self):
         rng = self.rng
@@ -63,7 +69,7 @@ class Material:
             return np.zeros(SAMPLES, np.float32)
         if kind < SILENT + STEADY:
             return steady_note(rng, SAMPLES).astype(np.float32)
-        people = self.people["vctk" if rng.random() < SPEECH else "vocalset"]
+        people = self.people[self.kinds[rng.choice(len(self.kinds), p=self.share)]]
         x = people[rng.integers(len(people))]
         at = rng.integers(0, len(x) - SAMPLES)
         return np.asarray(x[at : at + SAMPLES], np.float32) / 32767

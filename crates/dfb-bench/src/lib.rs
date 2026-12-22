@@ -1,6 +1,7 @@
 //! The loop microphone -> processing -> loudspeaker -> room -> microphone, and
 //! the measurement of how loud it can go before it rings.
 
+pub mod canceller;
 pub mod chain;
 pub mod closed_loop;
 pub mod filter;
