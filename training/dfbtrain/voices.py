@@ -114,32 +114,35 @@ def _singers(path):
 
 
 def prepare(raw, out):
-    people = {}
+    """One person at a time in memory: all of VCTK would need more than 20 GB."""
     for source, licence in ((_speakers(raw / "vctk"), VCTK), (_singers(raw / "VocalSet.zip"), VOCALSET)):
+        drafts = {}
         for part, person, x, rate in source:
-            pieces = people.setdefault((part, person), (licence, []))[1]
-            pieces.append(tidy(x, rate).astype(np.float32))
-        _write(out, people)
-        people = {}
+            draft = out / part / f"{person}.draft"
+            if draft not in drafts:
+                draft.parent.mkdir(parents=True, exist_ok=True)
+                draft.unlink(missing_ok=True)
+                drafts[draft] = (part, person)
+            with draft.open("ab") as f:
+                f.write(tidy(x, rate).astype(np.float32).tobytes())
+        for draft, (part, person) in drafts.items():
+            _finish(out, draft, part, person, licence)
 
 
-def _write(out, people):
+def _finish(out, draft, part, person, licence):
+    """Turns a draft into the final file and writes the person into the manifest."""
+    x = np.fromfile(draft, np.float32)
+    x *= 10 ** (LEVEL_DB / 20) / np.sqrt(np.mean(x[np.abs(x) > 1e-3] ** 2))
+    np.save(out / part / f"{person}.npy", np.round(np.clip(x, -1, 1) * 32767).astype(np.int16))
+    draft.unlink()
     book = out / "manifest.json"
     manifest = json.loads(book.read_text()) if book.exists() else {}
-    for (part, person), (licence, pieces) in people.items():
-        x = np.concatenate(pieces)
-        loud = np.abs(x) > 1e-3
-        x *= 10 ** (LEVEL_DB / 20) / np.sqrt(np.mean(x[loud] ** 2))
-        path = out / part / f"{person}.npy"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        np.save(path, np.round(np.clip(x, -1, 1) * 32767).astype(np.int16))
-        manifest[person] = {
-            "part": part,
-            "seconds": round(len(x) / RATE),
-            "licence": licence["licence"],
-            "source": licence["source"],
-        }
-    book.parent.mkdir(parents=True, exist_ok=True)
+    manifest[person] = {
+        "part": part,
+        "seconds": round(len(x) / RATE),
+        "licence": licence["licence"],
+        "source": licence["source"],
+    }
     book.write_text(json.dumps(manifest, indent=1, sort_keys=True))
 
 

@@ -49,6 +49,7 @@ def prepared(tmp_path):
 def test_no_person_in_two_parts(prepared):
     people = [p.stem for p in prepared.glob("*/*.npy")]
     assert len(people) == len(set(people)) == 6
+    assert not list(prepared.glob("*/*.draft"))
     book = json.loads((prepared / "manifest.json").read_text())
     assert {k: v["part"] for k, v in book.items()} == {
         "vctk_p1": "train",
