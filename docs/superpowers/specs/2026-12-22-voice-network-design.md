@@ -114,7 +114,7 @@ training/           simulation of the loop, dataset, training, export (Python, P
 
 The same closed-loop benchmark judges every version, from the first day:
 
-1. **Useful extra gain:** a voice speaks or sings while the gain rises until the loop rings, without and with the processing. The result is the difference in dB **minus the voice level lost**. Otherwise a box that only turns everything down by 6 dB would score 6 dB.
+1. **Useful extra gain:** a voice speaks or sings while the gain rises until the loop rings, without and with the processing. The result is how much louder the hall hears the voice just below that point, read at the loudspeaker. A box that only turns everything down by 6 dB scores 0.
 2. **Voice damage:** level and spectrum of the voice against the dry voice, at normal gain and at 6 dB more, on people the network never heard.
 3. **CPU:** the longest and the 99.9th percentile time per step.
 

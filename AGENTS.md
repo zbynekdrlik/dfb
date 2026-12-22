@@ -1,0 +1,38 @@
+# dfb
+
+A neural network on a microphone channel that lets only the voice through, so the voice can be louder before the PA rings. Private, for our own FOH.
+
+- Design (approved by the owner): `docs/superpowers/specs/2026-12-22-voice-network-design.md`
+- Plan of stages 1 and 2: `docs/superpowers/plans/2026-12-22-benchmark-and-first-network.md`
+- Status, decisions and numbers: ticket #1
+
+## Parts
+
+| Path | What |
+|---|---|
+| `crates/dfb-core` | what will ship: windows, network, fault handling. No allocation while processing |
+| `crates/dfb-bench` | the loop microphone, processing, loudspeaker, room; the score every version is judged by |
+| `training/` | rooms, voices, training (Python, PyTorch, `uv`) |
+
+The Rust and the Python side compute the same thing. Three tests hold them together: `crates/dfb-core/tests/parity.rs`, `training/tests/test_loop.py`, `training/tests/test_model.py`. After a change of the network's input or shape, make the parity files again: `uv run python -m dfbtrain.export ../crates/dfb-core/tests/data`.
+
+## Commands
+
+```bash
+cargo test --workspace                  # Rust
+cd training && uv run pytest            # Python; builds the benchmark too
+uv run python -m dfbtrain.voices fetch  # then prepare, then clips
+uv run python -m dfbtrain.rooms ~/data/dfb/rooms/test.dfir --count 100 --seed 900001
+uv run python -m dfbtrain.train <name>  # weights land in ~/data/dfb/runs/<name>
+cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
+  --voices ~/data/dfb/bench/valid --processor net:<weights>
+```
+
+## Rules
+
+- Voices never go into git and never leave our machines. Data lives in `~/data/dfb`, at most 30 GB.
+- Training data: only licences that allow any use. No EARS, GTSinger or OpenSinger. No code from No-Feed, it has no licence.
+- Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.
+- `useful` in the score is what the hall hears: how much louder the voice comes out of the loudspeaker just before the ringing point. A processing that only turns down scores zero.
+- The FOH PC is only read until stage 4. Changes in a Live set go through fohmixer.
+- The version is in `Cargo.toml` (`workspace.package`) and `training/pyproject.toml`; both are the same.

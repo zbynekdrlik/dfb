@@ -21,6 +21,9 @@ from dfbtrain.model import VoiceNet
 
 HOME = Path.home() / "data" / "dfb"
 BESIDE_DB, INSIDE_DB = (-8.0, 8.0), (0.0, 14.0)
+#: Loops made at once, and the steps between two refills. A step of 64 samples takes the GPU about
+#: the same time for 64 loops and for 512.
+LOOPS, REFILL = 512, 64
 
 
 def loss_of(net, mic, target, window):
@@ -106,7 +109,7 @@ def main():
 
     started = time.time()
     while pool.filled < min(1024, args.pool):
-        fill(pool, material, None, 128, False)
+        fill(pool, material, None, LOOPS, False)
     print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
     if not args.init:
         input_statistics(net, pool, window, device)
@@ -119,9 +122,9 @@ def main():
     ).stdout.strip()
     best, total = float("inf"), 0.0
     for step in range(1, args.steps + 1):
-        if step % 16 == 0:
-            inside = step > args.inside and (step // 16) % 10 < 6
-            fill(pool, material, steady, 128, inside)
+        if step % REFILL == 0:
+            inside = step > args.inside and (step // REFILL) % 10 < 6
+            fill(pool, material, steady, LOOPS, inside)
         mic, target = pool.draw(args.batch, device)
         loss = loss_of(net, mic, target, window)
         optimiser.zero_grad(set_to_none=True)

@@ -85,16 +85,8 @@ def loudness(power):
 
 def next_level(level, now):
     """The running level after one step. Both are tensors of the same shape."""
-    first = level <= FLOOR_DB
-    speed = torch.where(
-        now > level,
-        torch.full_like(level, RISE),
-        torch.where(
-            now > level - PAUSE_DB, torch.full_like(level, FALL), torch.full_like(level, FALL_IN_PAUSE)
-        ),
-    )
-    moved = level + speed * (now - level)
-    return torch.clamp(torch.where(first, now, moved), min=FLOOR_DB)
+    speed = torch.where(now > level, RISE, torch.where(now > level - PAUSE_DB, FALL, FALL_IN_PAUSE))
+    return torch.where(level <= FLOOR_DB, now, level + speed * (now - level)).clamp(min=FLOOR_DB)
 
 
 def running_level(now):

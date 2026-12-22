@@ -4,6 +4,7 @@ The same loop as `crates/dfb-bench/src/closed_loop.rs`, one step of 64 samples a
 and the compressor work per step here, not per sample; the benchmark in Rust has the exact ones.
 """
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -44,6 +45,19 @@ class Streaming:
         return out
 
 
+def _share(seconds):
+    """How much of the way to its goal a smoothed value goes in one step."""
+    return 1 - math.exp(-F.STEP_S / seconds)
+
+
+HOLD = 1 - _share(0.02)
+OPEN, CLOSE, ATTACK, RELEASE = _share(0.005), _share(0.15), _share(0.01), _share(0.12)
+
+
+def _toward(now, goal, up, down):
+    return now + torch.where(goal > now, up, down) * (goal - now)
+
+
 class Channel:
     """Gate (15 dB below the voice, 12 dB deep) and compressor (3:1 above the voice)."""
 
@@ -54,20 +68,12 @@ class Channel:
         self.gate = torch.full_like(voice_db, 0.25)
         self.squeeze = torch.ones_like(voice_db)
 
-    @staticmethod
-    def _toward(now, goal, up_s, down_s):
-        def share(seconds):
-            return 1 - torch.exp(torch.tensor(-F.STEP_S / seconds)).item()
-
-        return now + torch.where(goal > now, share(up_s), share(down_s)) * (goal - now)
-
     def __call__(self, block):
-        fall = torch.exp(torch.tensor(-F.STEP_S / 0.02)).item()
-        self.envelope = torch.maximum(block.abs().amax(1), self.envelope * fall)
+        self.envelope = torch.maximum(block.abs().amax(1), self.envelope * HOLD)
         level = self.envelope * 0.5 / self.voice
-        self.gate = self._toward(self.gate, torch.where(level > 0.18, 1.0, 0.25), 0.005, 0.15)
+        self.gate = _toward(self.gate, torch.where(level > 0.18, 1.0, 0.25), OPEN, CLOSE)
         goal = torch.where(level > 1, level.clamp(min=1e-6) ** (-2 / 3), 1.0)
-        self.squeeze = self._toward(self.squeeze, goal, 0.12, 0.01)
+        self.squeeze = _toward(self.squeeze, goal, RELEASE, ATTACK)
         gain = torch.where(self.off, 1.0, self.gate * self.squeeze)
         return block * gain[:, None]
 

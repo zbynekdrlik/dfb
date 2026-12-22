@@ -1,0 +1,61 @@
+name: CI
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: /home/dfb/actions-runner/_work/_target
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: [self-hosted, dev1-dfb]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Rust and Python have the same version, higher than main
+        run: |
+          set -euo pipefail
+          rust=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          python=$(sed -n 's/^version = "\(.*\)"/\1/p' training/pyproject.toml | head -1)
+          main=$(git show origin/main:Cargo.toml 2>/dev/null | sed -n 's/^version = "\(.*\)"/\1/p' | head -1 || true)
+          echo "rust $rust, python $python, main ${main:-none}"
+          test "$rust" = "$python"
+          highest=$(printf '%s\n%s\n' "${main:-0.0.0}" "$rust" | sort -V | tail -1)
+          test "$highest" = "$rust" && test "$rust" != "${main:-0.0.0}"
+
+  rust:
+    runs-on: [self-hosted, dev1-dfb]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests with coverage
+        run: cargo llvm-cov nextest --workspace --locked --ignore-filename-regex 'main\.rs' --fail-under-lines 90
+
+  python:
+    runs-on: [self-hosted, dev1-dfb]
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: training
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@v5
+      - run: uv sync --locked
+      - run: uv run ruff format --check .
+      - run: uv run ruff check .
+      - run: uv run pytest -q
