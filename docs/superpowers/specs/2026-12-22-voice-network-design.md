@@ -1,6 +1,6 @@
 # dfb: a neural network that lets only the voice through
 
-Status: draft for the owner's approval, 2026-12-22. Ticket: #1. Decisions marked **owner** are the owner's; everything else is Claude's call and can be changed.
+Status: approved by the owner on 2026-12-22 (#1). Decisions marked **owner** are the owner's; everything else is Claude's call and can be changed.
 
 ## Intent
 
