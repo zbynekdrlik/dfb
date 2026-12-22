@@ -45,11 +45,16 @@ pub struct Score {
     /// Voice level lost at today's working gain, and 6 dB above it.
     pub voice_lost_normal_db: f32,
     pub voice_lost_louder_db: f32,
+    /// Seconds until a howl that already runs is gone, when the processing is
+    /// switched on 4 dB above today's ringing point. `None`: it stays.
+    pub stop_howl_s: Option<f32>,
 }
 
 /// The processing, then today's channel.
 struct Channel<'a> {
     first: &'a mut dyn Processor,
+    /// Steps before the processing is switched on.
+    asleep: usize,
     chain: Chain,
     /// What came out of the processing, for the look at the voice.
     clean: Vec<f32>,
@@ -57,7 +62,11 @@ struct Channel<'a> {
 
 impl Processor for Channel<'_> {
     fn process(&mut self, block: &mut [f32]) {
-        self.first.process(block);
+        if self.asleep > 0 {
+            self.asleep -= 1;
+        } else {
+            self.first.process(block);
+        }
         self.clean.extend_from_slice(block);
         self.chain.process(block);
     }
@@ -69,9 +78,21 @@ impl Processor for Channel<'_> {
 }
 
 fn pass(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> (Run, Vec<f32>) {
+    pass_late(case, source, gain_db, p, 0)
+}
+
+/// The processing starts `asleep` steps after the voice.
+fn pass_late(
+    case: &Case,
+    source: &[f32],
+    gain_db: f32,
+    p: &mut dyn Processor,
+    asleep: usize,
+) -> (Run, Vec<f32>) {
     p.reset();
     let mut channel = Channel {
         first: p,
+        asleep,
         chain: Chain::new(case.level_db),
         clean: Vec::with_capacity(source.len()),
     };
@@ -80,10 +101,19 @@ fn pass(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> (Ru
     (run, channel.clean)
 }
 
-/// True when the sound that comes back from the room is more than 6 dB above
-/// both the voice and what the loudspeaker would send back without the loop.
-fn rings(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> bool {
-    let (run, _) = pass(case, source, gain_db, p);
+/// Length of one look at the returning sound.
+const LOOK: usize = (0.2 * crate::RATE) as usize;
+
+/// For each look of 200 ms: does more sound come back from the room than 6 dB
+/// above both the voice and what the loudspeaker would send back without the
+/// loop?
+fn howling(
+    case: &Case,
+    source: &[f32],
+    gain_db: f32,
+    p: &mut dyn Processor,
+    asleep: usize,
+) -> Vec<bool> {
     // The same gain in front of a dead room: the loudspeaker plays the voice,
     // the microphone does not hear it.
     let deaf = Room {
@@ -106,12 +136,29 @@ fn rings(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> bo
     {
         fir.push(s, b);
     }
-    let expected = rms(source).max(rms(&back));
+    let limit = rms(source).max(rms(&back)) * from_db(6.0);
+    let (run, _) = pass_late(case, source, gain_db, p, asleep);
     let returned: Vec<f32> = run.mic.iter().zip(source).map(|(m, s)| m - s).collect();
-    let tail = returned.len().saturating_sub((2.0 * crate::RATE) as usize);
-    returned[tail..]
-        .chunks((0.2 * crate::RATE) as usize)
-        .any(|w| rms(w) > expected * from_db(6.0))
+    returned.chunks(LOOK).map(|w| rms(w) > limit).collect()
+}
+
+/// True when the loop feeds itself in the last two seconds.
+fn rings(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> bool {
+    let looks = howling(case, source, gain_db, p, 0);
+    looks[looks.len().saturating_sub(10)..].contains(&true)
+}
+
+/// Seconds from switching the processing on (two seconds into the voice) to
+/// the last look that still howls.
+fn stop_howl_s(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> Option<f32> {
+    let start = 2 * crate::RATE as usize / HOP;
+    let looks = howling(case, source, gain_db, p, start);
+    let after = &looks[start * HOP / LOOK..];
+    if after.last() == Some(&true) {
+        return None;
+    }
+    let steps = after.iter().rposition(|h| *h).map_or(0, |k| k + 1);
+    Some(steps as f32 * LOOK as f32 / crate::RATE)
 }
 
 /// Lowest gain that rings: up in steps of 2 dB, then the half decibel.
@@ -199,6 +246,7 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
         voice_lost_db: lost(gain_on - 0.5),
         voice_lost_normal_db: lost(normal),
         voice_lost_louder_db: lost(normal + 6.0),
+        stop_howl_s: stop_howl_s(case, &source, gain_off + 4.0, p),
     }
 }
 
@@ -211,6 +259,9 @@ pub struct Report {
     pub voice_lost_db: f32,
     pub voice_lost_normal_db: f32,
     pub voice_lost_louder_db: f32,
+    /// Median time to end a running howl; endless when more than half stay.
+    pub stop_howl_s: f32,
+    pub howls_that_stay: usize,
     pub scores: Vec<Score>,
 }
 
@@ -242,6 +293,8 @@ where
         voice_lost_db: mid(|s| s.voice_lost_db),
         voice_lost_normal_db: mid(|s| s.voice_lost_normal_db),
         voice_lost_louder_db: mid(|s| s.voice_lost_louder_db),
+        stop_howl_s: mid(|s| s.stop_howl_s.unwrap_or(f32::INFINITY)),
+        howls_that_stay: scores.iter().filter(|s| s.stop_howl_s.is_none()).count(),
         scores,
     }
 }
@@ -315,6 +368,17 @@ mod tests {
         let covered: Vec<f32> = half.iter().zip(&hum).map(|(v, n)| v + 0.5 * n).collect();
         assert!((voice_level_db(&voice, &covered, 0) + 6.0).abs() < 0.5);
         assert!(voice_level_db(&voice, &voice, 0).abs() < 0.01);
+    }
+
+    #[test]
+    fn reports_time_to_stop_a_running_howl() {
+        // Silence ends every howl at once; doing nothing ends none.
+        for s in scores(&mut Quieter(0.0)) {
+            assert!(s.stop_howl_s.unwrap() <= 0.8, "{s:?}");
+        }
+        for s in scores(&mut Nothing) {
+            assert_eq!(s.stop_howl_s, None);
+        }
     }
 
     #[test]
