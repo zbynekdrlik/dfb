@@ -4,7 +4,7 @@ use dfb_core::{FrameGain, Stft};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 thread_local! {
@@ -58,26 +58,41 @@ fn no_allocation_while_processing() {
     assert_eq!(CALLS.with(Cell::get), before);
 }
 
+/// Processor time of this thread. The clock on the wall also counts the time
+/// that other programs take on a busy machine.
+fn own_time() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `t` is a valid place for the result.
+    let code = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    assert_eq!(code, 0);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 #[test]
 fn silence_stays_fast() {
-    let mut stft = filter();
-    // The best of the last ten rounds: what counts is the state after a while.
-    let mut settled = |fill: fn(usize) -> f32, rounds: usize| {
-        let mut best = Duration::MAX;
-        for round in 0..rounds {
-            let start = Instant::now();
-            for _ in 0..500 {
-                let mut block: [f32; 64] = std::array::from_fn(fill);
-                stft.process_hop(&mut block);
-            }
-            if round + 10 >= rounds {
-                best = best.min(start.elapsed());
-            }
+    fn run(stft: &mut Stft<Leaky>, sample: fn(usize) -> f32) -> Duration {
+        let start = own_time();
+        for _ in 0..500 {
+            let mut block: [f32; 64] = std::array::from_fn(sample);
+            stft.process_hop(&mut block);
         }
-        best
-    };
-    let sound = settled(|n| (n as f32 * 0.3).sin() * 0.1, 20);
-    let silence = settled(|_| 0.0, 90);
+        own_time() - start
+    }
+    let (mut loud, mut quiet) = (filter(), filter());
+    // A minute of silence: a memory that dies away would have reached the
+    // smallest numbers a processor knows, which are slow to work with.
+    for _ in 0..90 {
+        run(&mut quiet, |_| 0.0);
+    }
+    // In turns, so that both meet the same machine; the best of twenty counts.
+    let (mut sound, mut silence) = (Duration::MAX, Duration::MAX);
+    for _ in 0..20 {
+        sound = sound.min(run(&mut loud, |n| (n as f32 * 0.3).sin() * 0.1));
+        silence = silence.min(run(&mut quiet, |_| 0.0));
+    }
     println!("500 steps: sound {sound:?}, silence {silence:?}");
     assert!(silence < sound * 2, "silence {silence:?}, sound {sound:?}");
 }
