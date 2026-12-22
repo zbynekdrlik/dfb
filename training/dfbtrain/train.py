@@ -1,9 +1,10 @@
-"""Trains the network, first beside the loop and then inside it.
+"""Trains the network inside the loop it will work in.
 
-A pool of examples is refilled all the time. At the start every microphone signal comes from a loop
-without processing. After `--inside` steps most of them come from loops that the present network
-itself works in, at gains where only a working network keeps the loop quiet. A network that never
-heard its own mistakes come back would fail there.
+A pool of examples is refilled all the time from four kinds of loops (`KINDS`). At the start every
+microphone signal comes from a loop without processing. After `--inside` steps most come from loops
+that hold the present network itself, behind the canceller, at gains where only a working pair keeps
+the loop quiet. A network that never heard its own mistakes come back would fail there. A quarter is
+made at today's working gain, where the right thing to do is to leave the voice alone.
 
 A run that was interrupted goes on from its last checkpoint when it is started again.
 """
@@ -12,8 +13,10 @@ import argparse
 import json
 import math
 import os
+import random
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -23,21 +26,42 @@ from dfbtrain import features as F
 from dfbtrain.mix import SAMPLES, Material
 from dfbtrain.model import VoiceNet
 
+DATA = (
+    "voices: VCTK, VocalSet, LM-SSD, vocadito, Jingju a cappella, EMVD; halls: ChurchIR, Detmold, "
+    "OK5 (all CC BY 4.0); simulated rooms"
+)
 HOME = Path(os.environ.get("DFB_HOME", Path.home() / "data" / "dfb"))
-BESIDE_DB, INSIDE_DB = (-8.0, 8.0), (0.0, 14.0)
+
+
+@dataclass(frozen=True)
+class Kind:
+    gain_db: tuple[float, float]  # loop gain at the end of the example, against the ringing point
+    net: bool  # the present network is in the loop
+    canceller: bool
+    share: float  # of the examples, once the network is in the loop
+
+
+KINDS = {
+    "bare": Kind((-8.0, 8.0), net=False, canceller=False, share=0.1),
+    "alone": Kind((0.0, 14.0), net=True, canceller=False, share=0.15),
+    "both": Kind((2.0, 20.0), net=True, canceller=True, share=0.5),
+    "normal": Kind((-12.0, -2.0), net=True, canceller=True, share=0.25),
+}
+#: How far the canceller trusts the way to stay, from quick to slow.
+STAYS = (0.99, 0.9995)
 #: Loops made at once, and the steps between two refills. A step of 64 samples takes the GPU about
 #: the same time for 64 loops and for 512.
 LOOPS, REFILL = 512, 64
 
 
-def loss_of(net, mic, target, window):
-    """Difference of the compressed magnitudes. Lost voice counts double."""
+def loss_of(net, mic, target, window, lost=2.0):
+    """Difference of the compressed magnitudes. Lost voice counts `lost` times as much."""
     scale = 1 / target.std(1).clamp(min=1e-4)[:, None]
     heard, voice = F.spectra(mic, window), F.spectra(target * scale, window).abs()
     gains = net(F.power_of(heard, window))
     size = heard.abs() * scale[..., None]
     got, want = (gains * size + 1e-6) ** 0.3, (voice + 1e-6) ** 0.3
-    weight = torch.where(got < want, 2.0, 1.0)
+    weight = torch.where(got < want, lost, 1.0)
     return (weight * (got - want) ** 2).mean()
 
 
@@ -66,9 +90,19 @@ class Pool:
         return both[0] * level, both[1] * level
 
 
-def fill(pool, material, net, n, inside):
-    b = material.batch(n, INSIDE_DB if inside else BESIDE_DB)
-    pool.add(loop.run(b.source, b.setting, net if inside else None), b.target)
+def heard(batch, kind, net):
+    """What the network hears in the loops of a batch."""
+    stays = None
+    if kind.canceller:
+        # Even steps on a logarithmic scale of 1 - stays.
+        slow, quick = math.log(1 - STAYS[1]), math.log(1 - STAYS[0])
+        stays = 1 - torch.exp(torch.linspace(slow, quick, len(batch.target), device=batch.target.device))
+    return loop.run(batch.source, batch.setting, net if kind.net else None, stays)
+
+
+def fill(pool, material, net, n, kind):
+    b = material.batch(n, kind.gain_db)
+    pool.add(heard(b, kind, net), b.target)
 
 
 @torch.no_grad()
@@ -103,6 +137,7 @@ def main(argv=None):
     ap.add_argument(
         "--rooms", nargs="*", default=["", "measured-"], help="banks, by the start of their names"
     )
+    ap.add_argument("--lost", type=float, default=3.0, help="how much more lost voice costs than left noise")
     ap.add_argument("--loops", type=int, default=LOOPS, help="loops made at once")
     ap.add_argument("--every", type=int, default=1000, help="steps between checks and checkpoints")
     ap.add_argument("--device", default="cuda")
@@ -112,6 +147,7 @@ def main(argv=None):
     out = HOME / "runs" / args.name
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
     window = torch.tensor(F.windows()[0], dtype=torch.float32, device=device)
     material = Material(
         HOME / "voices" / "train", [HOME / "rooms" / f"{b}train.dfir" for b in args.rooms], device, args.seed
@@ -120,10 +156,8 @@ def main(argv=None):
         HOME / "voices" / "valid", [HOME / "rooms" / f"{b}valid.dfir" for b in args.rooms], device, 1
     )
     pool, held = Pool(args.pool), {}
-    for inside in (False, True):
-        held[inside] = [
-            checks.batch(min(64, args.loops), INSIDE_DB if inside else BESIDE_DB) for _ in range(2)
-        ]
+    for name, kind in KINDS.items():
+        held[name] = checks.batch(min(64, args.loops), kind.gain_db)
     net = export.unpack(args.init.read_bytes())[0] if args.init else VoiceNet(args.hidden)
     net.to(device)
     # A slow average of the weights is steadier than the weights themselves.
@@ -132,7 +166,7 @@ def main(argv=None):
 
     started = time.time()
     while pool.filled < min(2 * args.loops, args.pool):
-        fill(pool, material, None, args.loops, False)
+        fill(pool, material, None, args.loops, KINDS["bare"])
     print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
     saved = out / "checkpoint.pt"
     if not args.init and not saved.exists():
@@ -160,10 +194,11 @@ def main(argv=None):
         print(f"goes on after step {done}", flush=True)
     for step in range(done + 1, args.steps + 1):
         if step % REFILL == 0:
-            inside = step > args.inside and (step // REFILL) % 10 < 6
-            fill(pool, material, steady, args.loops, inside)
+            names = list(KINDS) if step > args.inside else ["bare"]
+            name = rng.choices(names, [KINDS[n].share for n in names])[0]
+            fill(pool, material, steady, args.loops, KINDS[name])
         mic, target = pool.draw(args.batch, device)
-        loss = loss_of(net, mic, target, window)
+        loss = loss_of(net, mic, target, window, args.lost)
         for group in optimiser.param_groups:
             group["lr"] = args.rate * share_of_rate(step / args.steps)
         optimiser.zero_grad(set_to_none=True)
@@ -181,24 +216,19 @@ def main(argv=None):
                 "hours": round((time.time() - started) / 3600, 2),
             }
             with torch.no_grad():
-                for inside, batches in held.items():
-                    values = []
-                    for b in batches:
-                        heard = loop.run(b.source, b.setting, steady if inside else None)
-                        values += [
-                            loss_of(steady, m, t, window).item()
-                            for m, t in zip(heard.split(32), b.target.split(32))
-                        ]
-                    row["valid_inside" if inside else "valid_beside"] = round(sum(values) / len(values), 5)
+                for name, b in held.items():
+                    parts = zip(heard(b, KINDS[name], steady).split(32), b.target.split(32))
+                    values = [loss_of(steady, m, v, window, args.lost).item() for m, v in parts]
+                    row[name] = round(sum(values) / len(values), 5)
             print(json.dumps(row), flush=True)
             total, count = 0.0, 0
             about = {
                 "run": args.name,
                 "code": code,
-                "data": "VCTK, VocalSet (CC BY 4.0), simulated rooms",
+                "data": DATA,
             } | row
             (out / "last.dfnn").write_bytes(export.pack(steady, about))
-            score = row["valid_beside"] + row["valid_inside"]
+            score = sum(row[name] for name in KINDS)
             if score < best:
                 best = score
                 (out / "best.dfnn").write_bytes(export.pack(steady, about))

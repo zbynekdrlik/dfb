@@ -85,9 +85,9 @@ enum Command {
         gain: f32,
         #[arg(long)]
         moving: bool,
-        /// Weights of a network to put into the loop.
-        #[arg(long)]
-        net: Option<PathBuf>,
+        /// What to put into the channel, as in the score.
+        #[arg(long, default_value = "none")]
+        processor: String,
         source: PathBuf,
         out: PathBuf,
     },
@@ -278,17 +278,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             delay,
             gain,
             moving,
-            net,
+            processor: name,
             source,
             out,
         } => {
             let bank = read_bank(&rooms)?;
             let room = bank.get(room).ok_or("no such room")?;
             let (x, rate) = read_wav(&source)?;
-            let mut p: Box<dyn Processor> = match net {
-                Some(path) => Box::new(VoiceFilter::new(&std::fs::read(path)?)?),
-                None => Box::new(Nothing),
-            };
+            let mut p = processor(&name)?.0();
             let run = ClosedLoop::new(room, delay, gain, moving).run(&x, p.as_mut());
             write_wav(&out, &run.mic, rate)?;
         }

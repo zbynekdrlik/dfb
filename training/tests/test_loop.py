@@ -31,8 +31,10 @@ def setting(bank, gain, delay, walk=0.0):
     )
 
 
-@pytest.mark.parametrize("with_net,walk", [(False, 0.0), (False, 1.0), (True, 0.0)])
-def test_gpu_loop_equals_rust_loop(bench, tmp_path, with_net, walk):
+@pytest.mark.parametrize("walk", [0.0, 1.0])
+@pytest.mark.parametrize("with_net", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_gpu_loop_equals_rust_loop(bench, tmp_path, with_net, walk, cancel):
     rooms.make_bank(tmp_path / "bank.dfir", 2, seed=8)
     bank = rooms.read_bank(tmp_path / "bank.dfir")
     n = 48_000
@@ -41,17 +43,20 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, with_net, walk):
     gain, delay = [-4.0, -9.0], [200, 1111]
     torch.manual_seed(2)
     net = VoiceNet(16) if with_net else None
-    extra = []
+    inner = "none"
     if net:
         # Gains near one, so that the loop is felt.
         torch.nn.init.constant_(net.out.bias, 3.0)
         (tmp_path / "net.dfnn").write_bytes(export.pack(net, {}))
-        extra = ["--net", tmp_path / "net.dfnn"]
-    got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net).numpy()
+        inner = f"net:{tmp_path / 'net.dfnn'}"
+    stays = torch.full((2,), 0.99) if cancel else None
+    got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net, stays, raw=True).numpy()
+    if cancel:
+        inner = f"cancel=6144,0.99+{inner}"
     for k in range(2):
         sf.write(tmp_path / "in.wav", x[k], 48_000, subtype="FLOAT")
         command = [bench, "loop", "--rooms", tmp_path / "bank.dfir", "--room", k, "--delay", delay[k]]
-        command += ["--gain", gain[k], *(["--moving"] if walk else []), *extra]
+        command += ["--gain", gain[k], *(["--moving"] if walk else []), "--processor", inner]
         subprocess.run([str(c) for c in [*command, tmp_path / "in.wav", tmp_path / "out.wav"]], check=True)
         want, _ = sf.read(tmp_path / "out.wav", dtype="float32")
         assert np.abs(want - x[k]).max() > 0.002, "the loop is not felt"

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import torch
 
 from dfbtrain import features as F
+from dfbtrain.canceller import Canceller
 
 
 @dataclass
@@ -79,8 +80,9 @@ class Channel:
 
 
 @torch.no_grad()
-def run(source, setting, net=None):
-    """What the microphones hear, (batch, samples), with `net` or nothing in the channel."""
+def run(source, setting, net=None, stays=None, raw=False):
+    """What the network hears, (batch, samples), with `net` or nothing in the channel. With `stays`,
+    one value for each loop, a canceller comes first; `raw` gives the microphone before it."""
     batch, samples = source.shape
     hop, device = F.HOP, source.device
     steps = samples // hop
@@ -99,6 +101,8 @@ def run(source, setting, net=None):
     rows = torch.arange(batch, device=device)[:, None]
     reach = torch.arange(-hop, hop, device=device)[None] + longest - setting.delay[:, None]
     process = Streaming(net, batch, device) if net is not None else lambda x: x
+    canceller = Canceller(process, stays) if stays is not None else None
+    process = canceller or process
     channel = Channel(setting.channel_db)
     ramp = torch.linspace(0, 1, steps, device=device)[:, None]
     gains = 10 ** ((setting.gain_db[:, 0] + ramp * (setting.gain_db[:, 1] - setting.gain_db[:, 0])) / 20)
@@ -114,7 +118,7 @@ def run(source, setting, net=None):
         back = (past[:, slot + 1 : slot + 1 + parts] * filters).sum(1)
         back = torch.fft.irfft(back, 2 * hop)[:, hop:]
         block = (source[:, at : at + hop] + back).clamp(-1, 1)
-        mic[:, at : at + hop] = block
         out = channel(process(block))
+        mic[:, at : at + hop] = block if canceller is None or raw else canceller.clean[:, -hop:]
         speaker[:, longest + at : longest + at + hop] = torch.tanh(out * gains[k, :, None])
     return mic
