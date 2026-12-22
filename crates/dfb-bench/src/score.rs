@@ -8,7 +8,7 @@ use crate::{
     HOP,
     chain::Chain,
     closed_loop::{ClosedLoop, Nothing, Processor, Run},
-    db, from_db, rms,
+    from_db, rms,
     room::Room,
 };
 use rayon::prelude::*;
@@ -249,6 +249,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db;
     use crate::testing::{noise, test_room};
 
     /// Turns everything down.

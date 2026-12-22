@@ -1,0 +1,75 @@
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+import torch
+
+from dfbtrain import export, loop, rooms
+from dfbtrain.model import VoiceNet
+
+ROOT = Path(__file__).parents[2]
+
+
+@pytest.fixture(scope="module")
+def bench():
+    """The benchmark program in Rust."""
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "dfb-bench"], cwd=ROOT, check=True)
+    return ROOT / "target" / "release" / "dfb-bench"
+
+
+def setting(bank, gain, delay, walk=0.0):
+    n = len(bank)
+    return loop.Setting(
+        rooms=torch.tensor(np.array(bank)),
+        delay=torch.tensor(delay),
+        gain_db=torch.tensor([[g, g] for g in gain]),
+        walk=torch.full((n,), walk),
+        channel_db=torch.full((n,), float("nan")),
+    )
+
+
+@pytest.mark.parametrize("with_net,walk", [(False, 0.0), (False, 1.0), (True, 0.0)])
+def test_gpu_loop_equals_rust_loop(bench, tmp_path, with_net, walk):
+    rooms.make_bank(tmp_path / "bank.dfir", 2, seed=8)
+    bank = rooms.read_bank(tmp_path / "bank.dfir")
+    n = 48_000
+    x = np.random.default_rng(0).standard_normal((2, n)).astype(np.float32) * 0.01
+    x[:, 20_000:30_000] = 0
+    gain, delay = [-4.0, -9.0], [200, 1111]
+    torch.manual_seed(2)
+    net = VoiceNet(16) if with_net else None
+    extra = []
+    if net:
+        # Gains near one, so that the loop is felt.
+        torch.nn.init.constant_(net.out.bias, 3.0)
+        (tmp_path / "net.dfnn").write_bytes(export.pack(net, {}))
+        extra = ["--net", tmp_path / "net.dfnn"]
+    got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net).numpy()
+    for k in range(2):
+        sf.write(tmp_path / "in.wav", x[k], 48_000, subtype="FLOAT")
+        command = [bench, "loop", "--rooms", tmp_path / "bank.dfir", "--room", k, "--delay", delay[k]]
+        command += ["--gain", gain[k], *(["--moving"] if walk else []), *extra]
+        subprocess.run([str(c) for c in [*command, tmp_path / "in.wav", tmp_path / "out.wav"]], check=True)
+        want, _ = sf.read(tmp_path / "out.wav", dtype="float32")
+        assert np.abs(want - x[k]).max() > 0.002, "the loop is not felt"
+        assert np.abs(got[k] - want).max() < 1e-4
+
+
+def test_a_loop_above_the_limit_howls_and_one_below_does_not():
+    bank = np.stack([rooms.make_room(np.random.default_rng(4))] * 2).astype(np.float32)
+    x = torch.randn(2, 96_000) * 1e-3
+    mic = loop.run(x, setting(bank, [-3.0, 4.0], [500, 500]))
+    late = mic[:, -9600:].std(1)
+    assert late[0] < 0.01 and late[1] > 0.1
+
+
+def test_channel_closes_in_pauses():
+    voice = torch.sin(torch.arange(48_000) * 0.1)[None] * 0.01 * 2**0.5
+    x = torch.cat([voice, voice * 0.01], 1)
+    channel = loop.Channel(torch.tensor([-40.0]))
+    y = torch.cat([channel(b) for b in x.split(64, 1)], 1)
+    gain = y.std(1) / x.std(1)
+    assert 0.85 < gain < 1.01
+    assert abs(20 * torch.log10(y[0, -9600:].std() / x[0, -9600:].std()) + 12) < 0.5

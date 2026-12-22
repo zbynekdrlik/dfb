@@ -16,7 +16,6 @@ const LIFE: u32 = 470;
 
 #[derive(Clone, Copy)]
 struct Notch {
-    bin: usize,
     age: u32,
     /// b0, b1, b2, a1, a2
     c: [f32; 5],
@@ -24,13 +23,12 @@ struct Notch {
 }
 
 impl Notch {
-    fn new(bin: usize, hz: f32) -> Self {
+    fn new(hz: f32) -> Self {
         let w = std::f32::consts::TAU * hz / RATE;
         let alpha = w.sin() / (2.0 * 30.0);
         let a0 = 1.0 + alpha;
         let c = -2.0 * w.cos() / a0;
         Self {
-            bin,
             age: 0,
             c: [1.0 / a0, c, 1.0 / a0, c, (1.0 - alpha) / a0],
             z: [0.0; 2],
@@ -120,7 +118,7 @@ impl NotchBank {
                 if self.notches.len() == NOTCHES {
                     self.notches.remove(0);
                 }
-                self.notches.push(Notch::new(k, hz));
+                self.notches.push(Notch::new(hz));
             } else {
                 self.suspects.push((k, looks, level[k]));
             }

@@ -3,6 +3,7 @@
 
 pub mod chain;
 pub mod closed_loop;
+pub mod filter;
 pub mod fir;
 pub mod limit;
 pub mod notch;

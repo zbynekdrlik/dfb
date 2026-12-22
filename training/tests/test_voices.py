@@ -32,8 +32,8 @@ def prepared(tmp_path):
     for part, person in (("train", "p1"), ("val", "p2"), ("test", "p3")):
         rows = [
             {
-                "audio": {"bytes": as_bytes(talk(12, 48_000, k), 48_000, tmp_path)},
-                "name": f"{person}_{k}_mic1",
+                "audio": as_bytes(talk(12, 48_000, k), 48_000, tmp_path),
+                "name": f"{person}/{person}_{k}_mic1.ogg",
             }
             for k in range(3)
         ]

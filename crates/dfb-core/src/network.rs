@@ -1,0 +1,334 @@
+//! The network: a gain for each band from the present and the past only.
+//! `training/dfbtrain/{features,model}.py` is the same thing for training.
+
+use crate::FrameGain;
+use serde::Deserialize;
+use std::fmt;
+
+const MAGIC: &[u8; 5] = b"DFNN1";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoadError(String);
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "weights: {}", self.0)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+fn bad(what: impl Into<String>) -> LoadError {
+    LoadError(what.into())
+}
+
+#[derive(Deserialize)]
+struct Head {
+    about: serde_json::Value,
+    hidden: usize,
+    setup: Setup,
+    edges: Vec<usize>,
+    tensors: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    name: String,
+    shape: Vec<usize>,
+    at: usize,
+}
+
+/// How the input is made. It travels with the weights, because weights trained
+/// on one input are useless on another.
+#[derive(Clone, Deserialize)]
+struct Setup {
+    window: usize,
+    hop: usize,
+    bands: usize,
+    floor_db: f32,
+    rise: f32,
+    fall: f32,
+    fall_in_pause: f32,
+    pause_db: f32,
+    voice_bins: [usize; 2],
+    range_db: [f32; 2],
+}
+
+/// A matrix stored by input: the product is a sum of whole columns, which the
+/// compiler turns into vector instructions.
+struct Matrix {
+    out: usize,
+    by_input: Vec<f32>,
+}
+
+impl Matrix {
+    fn new(rows: &[f32], out: usize, input: usize) -> Self {
+        let mut by_input = vec![0.0; rows.len()];
+        for (o, row) in rows.chunks_exact(input).enumerate() {
+            for (i, w) in row.iter().enumerate() {
+                by_input[i * out + o] = *w;
+            }
+        }
+        Self { out, by_input }
+    }
+
+    /// `y += self * x`
+    fn add(&self, x: &[f32], y: &mut [f32]) {
+        let y = &mut y[..self.out];
+        for (column, x) in self.by_input.chunks_exact(self.out).zip(x) {
+            for (y, w) in y.iter_mut().zip(column) {
+                *y = w.mul_add(*x, *y);
+            }
+        }
+    }
+}
+
+struct Dense {
+    w: Matrix,
+    b: Vec<f32>,
+}
+
+impl Dense {
+    fn run(&self, x: &[f32], y: &mut [f32]) {
+        y.copy_from_slice(&self.b);
+        self.w.add(x, y);
+    }
+}
+
+struct Gru {
+    input: Matrix,
+    state: Matrix,
+    input_b: Vec<f32>,
+    state_b: Vec<f32>,
+    from_input: Vec<f32>,
+    from_state: Vec<f32>,
+    h: Vec<f32>,
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+impl Gru {
+    fn step(&mut self, x: &[f32]) {
+        let n = self.h.len();
+        self.from_input.copy_from_slice(&self.input_b);
+        self.input.add(x, &mut self.from_input);
+        self.from_state.copy_from_slice(&self.state_b);
+        self.state.add(&self.h, &mut self.from_state);
+        for k in 0..n {
+            let reset = sigmoid(self.from_input[k] + self.from_state[k]);
+            let keep = sigmoid(self.from_input[n + k] + self.from_state[n + k]);
+            let new = (self.from_input[2 * n + k] + reset * self.from_state[2 * n + k]).tanh();
+            self.h[k] = (1.0 - keep) * new + keep * self.h[k];
+        }
+    }
+}
+
+pub struct Network {
+    about: serde_json::Value,
+    setup: Setup,
+    edges: Vec<usize>,
+    /// For each bin: its lower band and the share of the next one.
+    spread: Vec<(usize, f32)>,
+    mean: Vec<f32>,
+    scale: Vec<f32>,
+    into: Dense,
+    first: Gru,
+    second: Gru,
+    out: Dense,
+    level: f32,
+    seen: Vec<f32>,
+    x: Vec<f32>,
+    both: Vec<f32>,
+    bands: Vec<f32>,
+}
+
+impl Network {
+    pub fn load(bytes: &[u8]) -> Result<Self, LoadError> {
+        let rest = bytes
+            .strip_prefix(MAGIC)
+            .ok_or_else(|| bad("not a DFNN1 file"))?;
+        let (length, rest) = rest
+            .split_first_chunk::<4>()
+            .ok_or_else(|| bad("the file ends in its head"))?;
+        let length = u32::from_le_bytes(*length) as usize;
+        let text = rest
+            .get(..length)
+            .ok_or_else(|| bad("the file ends in its head"))?;
+        let head: Head = serde_json::from_slice(text).map_err(|e| bad(e.to_string()))?;
+        let (words, left) = rest[length..].as_chunks::<4>();
+        if !left.is_empty() {
+            return Err(bad("the numbers end in the middle of one"));
+        }
+        let numbers: Vec<f32> = words.iter().map(|w| f32::from_le_bytes(*w)).collect();
+        if numbers.iter().any(|v| !v.is_finite()) {
+            return Err(bad("a weight is not a number"));
+        }
+        let tensor = |name: &str, shape: &[usize]| -> Result<Vec<f32>, LoadError> {
+            let entry = head
+                .tensors
+                .iter()
+                .find(|t| t.name == name)
+                .ok_or_else(|| bad(format!("`{name}` is missing")))?;
+            if entry.shape != shape {
+                return Err(bad(format!(
+                    "`{name}` has the shape {:?}, not {shape:?}",
+                    entry.shape
+                )));
+            }
+            let size: usize = shape.iter().product();
+            entry
+                .at
+                .checked_add(size)
+                .and_then(|end| numbers.get(entry.at..end))
+                .map(<[f32]>::to_vec)
+                .ok_or_else(|| bad(format!("`{name}` ends outside the file")))
+        };
+        let (n, setup) = (head.hidden, head.setup.clone());
+        let (bands, bins) = (setup.bands, setup.window / 2 + 1);
+        let edges = head.edges.clone();
+        if n == 0
+            || edges.len() != bands + 1
+            || edges.first() != Some(&0)
+            || edges.last() != Some(&bins)
+            || edges.windows(2).any(|w| w[0] >= w[1])
+            || setup.voice_bins[0] >= setup.voice_bins[1]
+            || setup.voice_bins[1] > bins
+        {
+            return Err(bad("the bands do not fit the window"));
+        }
+        let dense = |name: &str, out: usize, input: usize| -> Result<Dense, LoadError> {
+            Ok(Dense {
+                w: Matrix::new(
+                    &tensor(&format!("{name}.weight"), &[out, input])?,
+                    out,
+                    input,
+                ),
+                b: tensor(&format!("{name}.bias"), &[out])?,
+            })
+        };
+        let gru = |name: &str| -> Result<Gru, LoadError> {
+            let part = |p: &str, shape: &[usize]| tensor(&format!("{name}.{p}_l0"), shape);
+            Ok(Gru {
+                input: Matrix::new(&part("weight_ih", &[3 * n, n])?, 3 * n, n),
+                state: Matrix::new(&part("weight_hh", &[3 * n, n])?, 3 * n, n),
+                input_b: part("bias_ih", &[3 * n])?,
+                state_b: part("bias_hh", &[3 * n])?,
+                from_input: vec![0.0; 3 * n],
+                from_state: vec![0.0; 3 * n],
+                h: vec![0.0; n],
+            })
+        };
+        Ok(Self {
+            about: head.about.clone(),
+            spread: spread(&edges, bins),
+            mean: tensor("mean", &[bands])?,
+            scale: tensor("scale", &[bands])?,
+            into: dense("into", n, bands)?,
+            first: gru("first")?,
+            second: gru("second")?,
+            out: dense("out", bands, 2 * n)?,
+            level: setup.floor_db,
+            seen: vec![0.0; bands],
+            x: vec![0.0; n],
+            both: vec![0.0; 2 * n],
+            bands: vec![0.0; bands],
+            edges,
+            setup,
+        })
+    }
+
+    /// Where the weights come from: code version, data, score.
+    pub fn about(&self) -> &serde_json::Value {
+        &self.about
+    }
+
+    /// Window and step the network was trained with, at 48 kHz.
+    pub fn window(&self) -> (usize, usize) {
+        (self.setup.window, self.setup.hop)
+    }
+
+    /// The running level of the microphone. Fast up, slow down, and nearly
+    /// still in a pause.
+    fn follow(&mut self, now: f32) {
+        let s = &self.setup;
+        self.level = if self.level <= s.floor_db {
+            now
+        } else {
+            let speed = if now > self.level {
+                s.rise
+            } else if now > self.level - s.pause_db {
+                s.fall
+            } else {
+                s.fall_in_pause
+            };
+            self.level + speed * (now - self.level)
+        }
+        .max(s.floor_db);
+    }
+}
+
+fn spread(edges: &[usize], bins: usize) -> Vec<(usize, f32)> {
+    let centre: Vec<f32> = edges
+        .windows(2)
+        .map(|w| (w[0] + w[1] - 1) as f32 / 2.0)
+        .collect();
+    let last = centre.len() - 1;
+    (0..bins)
+        .map(|k| {
+            let k = k as f32;
+            let b = centre.partition_point(|c| *c <= k).saturating_sub(1);
+            if b == last || k <= centre[0] {
+                (b, 0.0)
+            } else {
+                (b, (k - centre[b]) / (centre[b + 1] - centre[b]))
+            }
+        })
+        .collect()
+}
+
+impl FrameGain for Network {
+    /// `power` may have more bins than the network knows (a higher sample rate
+    /// with a longer window); those get the gain of the highest band.
+    fn gains(&mut self, power: &[f32], out: &mut [f32]) {
+        let [low, high] = self.setup.voice_bins;
+        let loud: f32 = power[low..high].iter().sum();
+        self.follow(10.0 * (loud + 1e-12).log10());
+        let [least, most] = self.setup.range_db;
+        for (b, w) in self.edges.windows(2).enumerate() {
+            let mean = power[w[0]..w[1]].iter().sum::<f32>() / (w[1] - w[0]) as f32;
+            let level = (10.0 * (mean + 1e-20).log10() - self.level).clamp(least, most);
+            self.seen[b] = (level - self.mean[b]) * self.scale[b];
+        }
+        self.into.run(&self.seen, &mut self.x);
+        for x in &mut self.x {
+            *x = x.max(0.0);
+        }
+        self.first.step(&self.x);
+        self.second.step(&self.first.h);
+        let n = self.first.h.len();
+        self.both[..n].copy_from_slice(&self.first.h);
+        self.both[n..].copy_from_slice(&self.second.h);
+        self.out.run(&self.both, &mut self.bands);
+        for b in &mut self.bands {
+            *b = sigmoid(*b);
+        }
+        for (o, (b, t)) in out.iter_mut().zip(&self.spread) {
+            *o = if *t > 0.0 {
+                self.bands[*b] + t * (self.bands[b + 1] - self.bands[*b])
+            } else {
+                self.bands[*b]
+            };
+        }
+        if out.len() > self.spread.len() {
+            out[self.spread.len()..].fill(self.bands[self.bands.len() - 1]);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.level = self.setup.floor_db;
+        self.first.h.fill(0.0);
+        self.second.h.fill(0.0);
+    }
+}

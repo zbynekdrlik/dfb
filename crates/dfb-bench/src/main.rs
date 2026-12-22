@@ -1,10 +1,12 @@
 use clap::{Parser, Subcommand};
 use dfb_bench::{
-    closed_loop::{Nothing, Processor},
+    HOP,
+    closed_loop::{ClosedLoop, Nothing, Processor},
+    filter::VoiceFilter,
     notch::NotchBank,
     room::read_bank,
     score::{Case, Report, report},
-    voices::{read_wav, wav_files},
+    voices::{read_wav, wav_files, write_wav},
 };
 use std::{error::Error, path::PathBuf};
 
@@ -24,7 +26,7 @@ enum Command {
         rooms: PathBuf,
         #[arg(long)]
         voices: PathBuf,
-        /// `none` or `notch`.
+        /// `none`, `notch` or `net:<weights>`.
         #[arg(long)]
         processor: String,
         /// The microphone walks to its second place during each run.
@@ -37,16 +39,42 @@ enum Command {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Runs one loop and writes what the microphone hears.
+    Loop {
+        #[arg(long)]
+        rooms: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        room: usize,
+        #[arg(long)]
+        delay: usize,
+        #[arg(long, allow_hyphen_values = true)]
+        gain: f32,
+        #[arg(long)]
+        moving: bool,
+        /// Weights of a network to put into the loop.
+        #[arg(long)]
+        net: Option<PathBuf>,
+        source: PathBuf,
+        out: PathBuf,
+    },
 }
 
 type Make = Box<dyn Fn() -> Box<dyn Processor> + Sync>;
 
 /// A maker of processors and the delay they add, in samples.
 fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
-    match name {
-        "none" => Ok((Box::new(|| Box::new(Nothing)), 0)),
-        "notch" => Ok((Box::new(|| Box::<NotchBank>::default()), 0)),
-        other => Err(format!("unknown processor `{other}`").into()),
+    match name.split_once(':') {
+        None if name == "none" => Ok((Box::new(|| Box::new(Nothing)), 0)),
+        None if name == "notch" => Ok((Box::new(|| Box::<NotchBank>::default()), 0)),
+        Some(("net", path)) => {
+            let weights = std::fs::read(path)?;
+            VoiceFilter::new(&weights)?;
+            let make = move || -> Box<dyn Processor> {
+                Box::new(VoiceFilter::new(&weights).expect("the same weights loaded before"))
+            };
+            Ok((Box::new(make), HOP))
+        }
+        _ => Err(format!("unknown processor `{name}`").into()),
     }
 }
 
@@ -104,6 +132,26 @@ fn main() -> Result<(), Box<dyn Error>> {
             if let Some(path) = json {
                 std::fs::write(path, serde_json::to_string_pretty(&result)?)?;
             }
+        }
+        Command::Loop {
+            rooms,
+            room,
+            delay,
+            gain,
+            moving,
+            net,
+            source,
+            out,
+        } => {
+            let bank = read_bank(&rooms)?;
+            let room = bank.get(room).ok_or("no such room")?;
+            let (x, rate) = read_wav(&source)?;
+            let mut p: Box<dyn Processor> = match net {
+                Some(path) => Box::new(VoiceFilter::new(&std::fs::read(path)?)?),
+                None => Box::new(Nothing),
+            };
+            let run = ClosedLoop::new(room, delay, gain, moving).run(&x, p.as_mut());
+            write_wav(&out, &run.mic, rate)?;
         }
     }
     Ok(())

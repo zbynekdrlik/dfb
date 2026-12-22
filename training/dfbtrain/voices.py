@@ -98,8 +98,8 @@ def _speakers(folder):
         part = names[path.name.split("-")[0]]
         for batch in pq.ParquetFile(path).iter_batches(256):
             for row in batch.to_pylist():
-                x, rate = sf.read(io.BytesIO(row["audio"]["bytes"]))
-                yield part, "vctk_" + row["name"].split("_")[0], x, rate
+                x, rate = sf.read(io.BytesIO(row["audio"]))
+                yield part, "vctk_" + row["name"].split("/")[0], x, rate
 
 
 def _singers(path):
