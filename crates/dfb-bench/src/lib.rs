@@ -1,10 +1,14 @@
 //! The loop microphone -> processing -> loudspeaker -> room -> microphone, and
 //! the measurement of how loud it can go before it rings.
 
+pub mod chain;
 pub mod closed_loop;
 pub mod fir;
 pub mod limit;
+pub mod notch;
 pub mod room;
+pub mod score;
+pub mod voices;
 
 /// Sample rate of every simulation.
 pub const RATE: f32 = 48_000.0;

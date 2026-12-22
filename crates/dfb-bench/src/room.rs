@@ -56,10 +56,8 @@ pub fn parse_bank(bytes: &[u8]) -> Result<Vec<Room>, BankError> {
             bytes.len()
         )));
     }
-    let samples: Vec<f32> = bytes[HEADER..]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+    let (words, _) = bytes[HEADER..].as_chunks::<4>();
+    let samples: Vec<f32> = words.iter().map(|c| f32::from_le_bytes(*c)).collect();
     Ok(samples
         .chunks_exact(taps * places)
         .map(|r| Room {

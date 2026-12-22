@@ -1,0 +1,329 @@
+//! The one number: how many dB louder the voice comes out of the loudspeaker,
+//! just before the loop rings, with the processing than without it.
+//!
+//! It is read at the loudspeaker because the compressor behind the processing
+//! gives back part of what the processing took.
+
+use crate::{
+    HOP,
+    chain::Chain,
+    closed_loop::{ClosedLoop, Nothing, Processor, Run},
+    db, from_db, rms,
+    room::Room,
+};
+use rayon::prelude::*;
+use realfft::{RealFftPlanner, num_complex::Complex32};
+use serde::Serialize;
+
+/// Highest gain tried above the calculated limit, dB.
+const CEILING_DB: f32 = 24.0;
+/// What the engineer leaves free below the point where it rings, dB.
+const MARGIN_DB: f32 = 6.0;
+
+/// One microphone on one stage.
+pub struct Case<'a> {
+    pub room: &'a Room,
+    pub voice: &'a [f32],
+    /// Everything outside processing and room, samples.
+    pub delay: usize,
+    /// Level of the voice at the microphone, dBFS.
+    pub level_db: f32,
+    pub moving: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Score {
+    pub limit_db: f32,
+    /// Lowest gain that rings with today's channel alone.
+    pub gain_off_db: f32,
+    /// Lowest gain that rings with the processing in front of it.
+    pub gain_on_db: f32,
+    /// How much louder the voice is in the hall just below those two gains.
+    pub useful_db: f32,
+    /// Voice level the processing takes away just below `gain_on`.
+    pub voice_lost_db: f32,
+    /// Voice level lost at today's working gain, and 6 dB above it.
+    pub voice_lost_normal_db: f32,
+    pub voice_lost_louder_db: f32,
+}
+
+/// The processing, then today's channel.
+struct Channel<'a> {
+    first: &'a mut dyn Processor,
+    chain: Chain,
+    /// What came out of the processing, for the look at the voice.
+    clean: Vec<f32>,
+}
+
+impl Processor for Channel<'_> {
+    fn process(&mut self, block: &mut [f32]) {
+        self.first.process(block);
+        self.clean.extend_from_slice(block);
+        self.chain.process(block);
+    }
+    fn reset(&mut self) {
+        self.first.reset();
+        self.chain.reset();
+        self.clean.clear();
+    }
+}
+
+fn pass(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> (Run, Vec<f32>) {
+    p.reset();
+    let mut channel = Channel {
+        first: p,
+        chain: Chain::new(case.level_db),
+        clean: Vec::with_capacity(source.len()),
+    };
+    let run =
+        ClosedLoop::new(case.room, case.delay, gain_db, case.moving).run(source, &mut channel);
+    (run, channel.clean)
+}
+
+/// True when the sound that comes back from the room is more than 6 dB above
+/// both the voice and what the loudspeaker would send back without the loop.
+fn rings(case: &Case, source: &[f32], gain_db: f32, p: &mut dyn Processor) -> bool {
+    let (run, _) = pass(case, source, gain_db, p);
+    // The same gain in front of a dead room: the loudspeaker plays the voice,
+    // the microphone does not hear it.
+    let deaf = Room {
+        a: vec![0.0; HOP],
+        b: vec![0.0; HOP],
+    };
+    let open = Case {
+        room: &deaf,
+        ..*case
+    };
+    let (alone, _) = pass(&open, source, gain_db, p);
+    let mut fir = crate::fir::PartitionedFir::new(&case.room.a, HOP);
+    let mut back = vec![0.0; alone.speaker.len()];
+    for (s, b) in alone
+        .speaker
+        .as_chunks::<HOP>()
+        .0
+        .iter()
+        .zip(back.as_chunks_mut::<HOP>().0)
+    {
+        fir.push(s, b);
+    }
+    let expected = rms(source).max(rms(&back));
+    let returned: Vec<f32> = run.mic.iter().zip(source).map(|(m, s)| m - s).collect();
+    let tail = returned.len().saturating_sub((2.0 * crate::RATE) as usize);
+    returned[tail..]
+        .chunks((0.2 * crate::RATE) as usize)
+        .any(|w| rms(w) > expected * from_db(6.0))
+}
+
+/// Lowest gain that rings: up in steps of 2 dB, then the half decibel.
+fn first_ring(case: &Case, source: &[f32], limit: f32, p: &mut dyn Processor) -> f32 {
+    let mut gain = limit - 8.0;
+    while gain < limit + CEILING_DB {
+        if rings(case, source, gain + 2.0, p) {
+            return (1..4)
+                .map(|k| gain + 0.5 * k as f32)
+                .find(|g| rings(case, source, *g, p))
+                .unwrap_or(gain + 2.0);
+        }
+        gain += 2.0;
+    }
+    limit + CEILING_DB
+}
+
+/// Level of the voice inside `out` against the dry `voice`, dB. Only what
+/// still follows the voice counts, so noise or feedback cannot pose as voice.
+pub fn voice_level_db(voice: &[f32], out: &[f32], delay: usize) -> f32 {
+    const SIZE: usize = 1024;
+    const BANDS: usize = 24;
+    let fft = RealFftPlanner::<f32>::new().plan_fft_forward(SIZE);
+    let window: Vec<f32> = (0..SIZE)
+        .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / SIZE as f32).cos())
+        .collect();
+    let spectrum = |x: &[f32]| {
+        let mut t: Vec<f32> = x.iter().zip(&window).map(|(a, w)| a * w).collect();
+        let mut s = fft.make_output_vec();
+        fft.process(&mut t, &mut s)
+            .expect("buffer sizes come from the plan");
+        s
+    };
+    // Bands of equal width on a scale that is fine at low frequencies.
+    let band = |k: usize| {
+        let hz = k as f32 * crate::RATE / SIZE as f32;
+        let erb = 21.4 * (1.0 + 0.00437 * hz).log10();
+        ((erb / 42.0 * BANDS as f32) as usize).min(BANDS - 1)
+    };
+    let (mut cross, mut own) = ([Complex32::default(); BANDS], [0.0f32; BANDS]);
+    let len = voice.len().min(out.len().saturating_sub(delay));
+    for at in (0..len.saturating_sub(SIZE)).step_by(SIZE / 2) {
+        let v = spectrum(&voice[at..at + SIZE]);
+        let o = spectrum(&out[at + delay..at + delay + SIZE]);
+        for k in 1..v.len() {
+            cross[band(k)] += o[k] * v[k].conj();
+            own[band(k)] += v[k].norm_sqr();
+        }
+    }
+    let kept: f32 = cross
+        .iter()
+        .zip(&own)
+        .filter(|(_, e)| **e > 0.0)
+        .map(|(c, e)| c.norm_sqr() / e)
+        .sum();
+    let all: f32 = own.iter().sum();
+    if all <= 0.0 {
+        return 0.0;
+    }
+    10.0 * (kept / all).max(1e-6).log10()
+}
+
+pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
+    let scale = from_db(case.level_db) / rms(case.voice).max(1e-9);
+    let source: Vec<f32> = case.voice.iter().map(|v| v * scale).collect();
+    let limit = crate::limit::critical_gain_db(&case.room.a, case.delay);
+    let gain_off = first_ring(case, &source, limit, &mut Nothing);
+    let gain_on = first_ring(case, &source, limit, p);
+    // Half a decibel below the ringing point, what does the hall hear?
+    let hall = |gain: f32, p: &mut dyn Processor, delay: usize| {
+        let (run, _) = pass(case, &source, gain - 0.5, p);
+        voice_level_db(&source, &run.speaker, delay)
+    };
+    let useful = hall(gain_on, p, delay) - hall(gain_off, &mut Nothing, 0);
+    let mut lost = |gain: f32| {
+        let (_, clean) = pass(case, &source, gain, p);
+        (-voice_level_db(&source, &clean, delay)).max(0.0)
+    };
+    let normal = gain_off - MARGIN_DB;
+    Score {
+        limit_db: limit,
+        gain_off_db: gain_off,
+        gain_on_db: gain_on,
+        useful_db: useful,
+        voice_lost_db: lost(gain_on - 0.5),
+        voice_lost_normal_db: lost(normal),
+        voice_lost_louder_db: lost(normal + 6.0),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub cases: usize,
+    pub useful_db: f32,
+    pub useful_db_worst_tenth: f32,
+    pub gain_db: f32,
+    pub voice_lost_db: f32,
+    pub voice_lost_normal_db: f32,
+    pub voice_lost_louder_db: f32,
+    pub scores: Vec<Score>,
+}
+
+/// The value below which `share` of all values lie.
+pub fn quantile(values: impl Iterator<Item = f32>, share: f32) -> f32 {
+    let mut v: Vec<f32> = values.collect();
+    v.sort_by(f32::total_cmp);
+    if v.is_empty() {
+        return f32::NAN;
+    }
+    v[((v.len() - 1) as f32 * share).round() as usize]
+}
+
+/// Scores every case, each with its own processor, on all cores.
+pub fn report<F>(cases: &[Case], make: F, delay: usize) -> Report
+where
+    F: Fn() -> Box<dyn Processor> + Sync,
+{
+    let scores: Vec<Score> = cases
+        .par_iter()
+        .map(|c| score(c, make().as_mut(), delay))
+        .collect();
+    let mid = |f: fn(&Score) -> f32| quantile(scores.iter().map(f), 0.5);
+    Report {
+        cases: scores.len(),
+        useful_db: mid(|s| s.useful_db),
+        useful_db_worst_tenth: quantile(scores.iter().map(|s| s.useful_db), 0.1),
+        gain_db: mid(|s| s.gain_on_db - s.gain_off_db),
+        voice_lost_db: mid(|s| s.voice_lost_db),
+        voice_lost_normal_db: mid(|s| s.voice_lost_normal_db),
+        voice_lost_louder_db: mid(|s| s.voice_lost_louder_db),
+        scores,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{noise, test_room};
+
+    /// Turns everything down.
+    struct Quieter(f32);
+    impl Processor for Quieter {
+        fn process(&mut self, block: &mut [f32]) {
+            block.iter_mut().for_each(|s| *s *= self.0);
+        }
+        fn reset(&mut self) {}
+    }
+
+    /// Syllables of noise: 150 ms on, 100 ms off.
+    fn syllables(seed: u64) -> Vec<f32> {
+        noise(6 * 48_000, seed)
+            .iter()
+            .enumerate()
+            .map(|(n, x)| if n % 12_000 < 7_200 { *x } else { 0.0 })
+            .collect()
+    }
+
+    fn scores(p: &mut dyn Processor) -> Vec<Score> {
+        (0..6)
+            .map(|k| {
+                let (room, voice) = (test_room(k), syllables(k));
+                let case = Case {
+                    room: &room,
+                    voice: &voice,
+                    delay: 300 + 100 * k as usize,
+                    level_db: -44.0,
+                    moving: false,
+                };
+                score(&case, p, 0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nothing_scores_zero() {
+        for s in scores(&mut Nothing) {
+            assert_eq!(s.gain_on_db, s.gain_off_db);
+            assert!(s.useful_db.abs() < 0.1, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn turning_down_by_6_db_scores_zero() {
+        let useful = quantile(
+            scores(&mut Quieter(from_db(-6.0)))
+                .iter()
+                .map(|s| s.useful_db),
+            0.5,
+        );
+        assert!(useful.abs() <= 1.0, "{useful} dB");
+    }
+
+    #[test]
+    fn voice_lost_of_a_half_gain_is_6_db() {
+        let voice = syllables(1);
+        let half: Vec<f32> = voice.iter().map(|v| v * 0.5).collect();
+        assert!((voice_level_db(&voice, &half, 0) + 6.02).abs() < 0.05);
+        // Foreign noise on top does not hide the loss.
+        let hum = noise(voice.len(), 77);
+        let covered: Vec<f32> = half.iter().zip(&hum).map(|(v, n)| v + 0.5 * n).collect();
+        assert!((voice_level_db(&voice, &covered, 0) + 6.0).abs() < 0.5);
+        assert!(voice_level_db(&voice, &voice, 0).abs() < 0.01);
+    }
+
+    #[test]
+    fn quantiles() {
+        assert_eq!(quantile([3.0, 1.0, 2.0].into_iter(), 0.5), 2.0);
+        assert!(quantile(std::iter::empty(), 0.5).is_nan());
+    }
+
+    #[test]
+    fn db_and_back() {
+        assert!((db(from_db(-13.0)) + 13.0).abs() < 1e-4);
+    }
+}
