@@ -1,15 +1,21 @@
 use clap::{Parser, Subcommand};
 use dfb_bench::{
-    HOP,
+    HOP, RATE,
     closed_loop::{ClosedLoop, Nothing, Processor},
     filter::VoiceFilter,
+    from_db,
     notch::NotchBank,
-    room::read_bank,
-    score::{Case, Report, quantile, report},
+    rms,
+    room::{Room, read_bank},
+    score::{Case, Report, hall_hears, quantile, report, today_rings_at},
     voices::{read_wav, wav_files, write_wav},
 };
 use dfb_core::{Network, Stft};
-use std::{error::Error, path::PathBuf, time::Instant};
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 /// How many dB louder a microphone can go before it rings.
 #[derive(Parser)]
@@ -39,6 +45,23 @@ enum Command {
         /// Where every single score goes.
         #[arg(long)]
         json: Option<PathBuf>,
+    },
+    /// Writes what the hall hears without and with a processing: at today's
+    /// working gain, and some decibels above the point where it rings today.
+    Listen {
+        #[arg(long)]
+        rooms: PathBuf,
+        #[arg(long)]
+        voices: PathBuf,
+        #[arg(long)]
+        processor: String,
+        /// Numbers of the cases, as in the score.
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<usize>,
+        /// Decibels above today's ringing point.
+        #[arg(long, default_value_t = 3.0)]
+        louder: f32,
+        out: PathBuf,
     },
     /// Time of one step of 1.33 ms, for the 48 kHz and the 96 kHz version.
     Cpu {
@@ -104,6 +127,35 @@ fn print(name: &str, r: &Report) {
     );
 }
 
+fn read_clips(folder: &Path) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+    wav_files(folder)?
+        .iter()
+        .map(|f| {
+            let (x, rate) = read_wav(f)?;
+            if rate != RATE as u32 {
+                return Err(format!("{} has the rate {rate}", f.display()).into());
+            }
+            Ok(x)
+        })
+        .collect()
+}
+
+/// Room k with voice k. Delays of 4 to 25 ms and three voice levels, mixed so
+/// that no two properties go together.
+fn cases<'a>(bank: &'a [Room], clips: &'a [Vec<f32>], moving: bool) -> Vec<Case<'a>> {
+    bank.iter()
+        .zip(clips)
+        .enumerate()
+        .map(|(k, (room, voice))| Case {
+            room,
+            voice,
+            delay: 192 + (k * 389) % 1009,
+            level_db: [-50.0, -44.0, -38.0][(k * 7 + k / 3) % 3],
+            moving,
+        })
+        .collect()
+}
+
 /// Milliseconds of each step on noise bursts, as in a real pause and song.
 fn step_times(
     weights: &[u8],
@@ -143,35 +195,55 @@ fn main() -> Result<(), Box<dyn Error>> {
             limit,
             json,
         } => {
-            let bank = read_bank(&rooms)?;
-            let mut clips = Vec::new();
-            for f in wav_files(&voices)? {
-                let (x, rate) = read_wav(&f)?;
-                if rate != dfb_bench::RATE as u32 {
-                    return Err(format!("{} has the rate {rate}", f.display()).into());
-                }
-                clips.push(x);
-            }
-            let count = bank.len().min(clips.len()).min(limit.unwrap_or(usize::MAX));
-            if count == 0 {
+            let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
+            let mut cases = cases(&bank, &clips, moving);
+            cases.truncate(limit.unwrap_or(usize::MAX));
+            if cases.is_empty() {
                 return Err("no rooms or no voices".into());
             }
-            // Delays of 4 to 25 ms and three voice levels, mixed so that no two
-            // properties go together.
-            let cases: Vec<Case> = (0..count)
-                .map(|k| Case {
-                    room: &bank[k],
-                    voice: &clips[k],
-                    delay: 192 + (k * 389) % 1009,
-                    level_db: [-50.0, -44.0, -38.0][(k * 7 + k / 3) % 3],
-                    moving,
-                })
-                .collect();
             let (make, delay) = processor(&name)?;
             let result = report(&cases, make, delay);
             print(&name, &result);
             if let Some(path) = json {
                 std::fs::write(path, serde_json::to_string_pretty(&result)?)?;
+            }
+        }
+        Command::Listen {
+            rooms,
+            voices,
+            processor: name,
+            cases: chosen,
+            louder,
+            out,
+        } => {
+            let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
+            let cases = cases(&bank, &clips, false);
+            let make = processor(&name)?.0;
+            std::fs::create_dir_all(&out)?;
+            for k in chosen {
+                let case = cases.get(k).ok_or("no such case")?;
+                let today = today_rings_at(case);
+                let normal = hall_hears(case, today - 6.0, &mut Nothing);
+                // One factor for all four, so that they compare honestly. The
+                // howl stays 10 dB below full scale, for the listener's ears.
+                let factor = from_db(-26.0) / rms(&normal).max(1e-9);
+                let write = |what: &str, x: Vec<f32>| {
+                    let x: Vec<f32> = x.iter().map(|s| (s * factor * 3.0).tanh() / 3.0).collect();
+                    write_wav(&out.join(format!("{k:03}-{what}.wav")), &x, RATE as u32)
+                };
+                write("1-normal-today", normal)?;
+                write(
+                    "2-normal-dfb",
+                    hall_hears(case, today - 6.0, make().as_mut()),
+                )?;
+                write(
+                    "3-louder-today",
+                    hall_hears(case, today + louder, &mut Nothing),
+                )?;
+                write(
+                    "4-louder-dfb",
+                    hall_hears(case, today + louder, make().as_mut()),
+                )?;
             }
         }
         Command::Cpu { net, seconds } => {

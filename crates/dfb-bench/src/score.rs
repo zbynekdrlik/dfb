@@ -221,9 +221,25 @@ pub fn voice_level_db(voice: &[f32], out: &[f32], delay: usize) -> f32 {
     10.0 * (kept / all).max(1e-6).log10()
 }
 
-pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
+/// The voice at the level of the case.
+fn source_of(case: &Case) -> Vec<f32> {
     let scale = from_db(case.level_db) / rms(case.voice).max(1e-9);
-    let source: Vec<f32> = case.voice.iter().map(|v| v * scale).collect();
+    case.voice.iter().map(|v| v * scale).collect()
+}
+
+/// Lowest gain at which today's channel rings.
+pub fn today_rings_at(case: &Case) -> f32 {
+    let limit = crate::limit::critical_gain_db(&case.room.a, case.delay);
+    first_ring(case, &source_of(case), limit, &mut Nothing)
+}
+
+/// What the loudspeaker plays at a gain, for listening.
+pub fn hall_hears(case: &Case, gain_db: f32, p: &mut dyn Processor) -> Vec<f32> {
+    pass(case, &source_of(case), gain_db, p).0.speaker
+}
+
+pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
+    let source = source_of(case);
     let limit = crate::limit::critical_gain_db(&case.room.a, case.delay);
     let gain_off = first_ring(case, &source, limit, &mut Nothing);
     let gain_on = first_ring(case, &source, limit, p);
@@ -368,6 +384,27 @@ mod tests {
         let covered: Vec<f32> = half.iter().zip(&hum).map(|(v, n)| v + 0.5 * n).collect();
         assert!((voice_level_db(&voice, &covered, 0) + 6.0).abs() < 0.5);
         assert!(voice_level_db(&voice, &voice, 0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_hall_hears_a_voice_below_the_ringing_point_and_a_howl_above_it() {
+        let (room, voice) = (test_room(2), syllables(2));
+        let case = Case {
+            room: &room,
+            voice: &voice,
+            delay: 500,
+            level_db: -44.0,
+            moving: false,
+        };
+        let today = today_rings_at(&case);
+        // In a pause near the end: silence below the point, sound above it.
+        let pause = 5 * 48_000 + 48_000 - 3_000..6 * 48_000 - 500;
+        let level = |over: f32| {
+            let heard = hall_hears(&case, today + over, &mut Nothing);
+            db(rms(&heard[pause.clone()]) / rms(&heard[..48_000]))
+        };
+        assert!(level(-6.0) < -8.0, "{} dB", level(-6.0));
+        assert!(level(5.0) > 0.0, "{} dB", level(5.0));
     }
 
     #[test]
