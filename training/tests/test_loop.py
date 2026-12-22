@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 
@@ -16,7 +17,7 @@ ROOT = Path(__file__).parents[2]
 def bench():
     """The benchmark program in Rust."""
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "dfb-bench"], cwd=ROOT, check=True)
-    return ROOT / "target" / "release" / "dfb-bench"
+    return Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release" / "dfb-bench"
 
 
 def setting(bank, gain, delay, walk=0.0):
