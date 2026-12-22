@@ -251,14 +251,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             for k in chosen {
                 let case = cases.get(k).ok_or("no such case")?;
                 let today = today_rings_at(case);
-                let normal = hall_hears(case, today - 6.0, &mut Nothing);
-                // One factor for all four, so that they compare honestly. The
-                // howl stays 10 dB below full scale, for the listener's ears.
-                let factor = from_db(-26.0) / rms(&normal).max(1e-9);
+                // Every file at the same loudness and never limited: the point
+                // is how the voice sounds. The names say how loud it was.
                 let write = |what: &str, x: Vec<f32>| {
-                    let x: Vec<f32> = x.iter().map(|s| (s * factor * 3.0).tanh() / 3.0).collect();
+                    let factor = from_db(-26.0) / rms(&x).max(1e-9);
+                    let x: Vec<f32> = x.iter().map(|s| s * factor).collect();
                     write_wav(&out.join(format!("{k:03}-{what}.wav")), &x, RATE as u32)
                 };
+                let normal = hall_hears(case, today - 6.0, &mut Nothing);
                 write("1-normal-today", normal)?;
                 write(
                     "2-normal-dfb",
