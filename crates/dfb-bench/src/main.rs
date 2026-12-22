@@ -110,12 +110,19 @@ type Make = Box<dyn Fn() -> Box<dyn Processor> + Sync>;
 
 /// A maker of processors and the delay they add, in samples.
 fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
-    if let Some((front, inner)) = name.split_once('+')
-        && let Some(values) = front.strip_prefix("cancel")
-    {
-        // `cancel=<taps>,<stays>` for experiments.
-        let mut s = Settings::default();
-        if let Some((taps, stays)) = values.strip_prefix('=').and_then(|v| v.split_once(',')) {
+    if let Some((front, inner)) = name.split_once('+') {
+        // `cancel` or `guided`, with `=<taps>,<stays>` for experiments.
+        let (kind, values) = front.split_once('=').unwrap_or((front, ""));
+        let guided = match kind {
+            "cancel" => false,
+            "guided" => true,
+            _ => return Err(format!("unknown processor `{name}`").into()),
+        };
+        let mut s = Settings {
+            guided,
+            ..Settings::default()
+        };
+        if let Some((taps, stays)) = values.split_once(',') {
             (s.taps, s.stays) = (taps.parse()?, stays.parse()?);
         }
         let (make, delay) = processor(inner)?;
