@@ -668,6 +668,44 @@ mod tests {
         assert!(learned > 12.0, "{learned} dB");
     }
 
+    /// Lets everything through and takes the whole prediction away.
+    struct Trusting;
+    impl FrameGain for Trusting {
+        fn gains(&mut self, _: &[f32], _: &mut [f32]) {}
+        fn reset(&mut self) {}
+    }
+    impl PairGain for Trusting {
+        fn gains_and_shares(&mut self, _: &[f32], _: &[f32], g: &mut [f32], s: &mut [f32]) {
+            g.fill(1.0);
+            s.fill(1.0);
+        }
+    }
+
+    #[test]
+    fn a_muted_microphone_sends_nothing() {
+        let mut c = Canceller::new(1024, 64, Trusting);
+        // A way that gives back twice what was sent, as above the ringing point.
+        for way in c.convolver.way.chunks_exact_mut(65).take(20) {
+            way.fill(Complex32::new(0.1 / 128.0, 0.0));
+        }
+        let sound = noise(64 * 6, 7);
+        for block in sound.chunks_exact(64) {
+            c.process_hop(&mut block.to_vec());
+        }
+        assert!(power(&c.back) > 0.01, "nothing was expected");
+        // The answer comes one step late.
+        c.process_hop(&mut [0.0; 64]);
+        for k in 0..400 {
+            let mut block = [0.0; 64];
+            c.process_hop(&mut block);
+            assert!(
+                power(&block).sqrt() < 1e-4,
+                "step {k}: {}",
+                power(&block).sqrt()
+            );
+        }
+    }
+
     /// Switched on again, the microphone hears the same hall as before.
     #[test]
     fn a_muted_microphone_teaches_nothing() {
