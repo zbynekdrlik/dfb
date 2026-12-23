@@ -40,5 +40,6 @@ cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/ow
 - Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.
 - The network is no gate: stage sound and pauses stay as they are (owner, 22.12.2026). Limits of `harm`: voice 0.5 dB, pauses 1 dB. `~/data/dfb/own` holds passages of our own microphones and never leaves this machine.
 - `useful` in the score is what the hall hears: how much louder the voice comes out of the loudspeaker just before the ringing point. A processing that only turns down scores zero.
+- **No training on dev1**, not even a short one (owner, 23.12.2026). Twice within a day its graphics card fell off the bus during our training and the whole machine had to be restarted, with everybody's work on it. Tests and the benchmark on the processor may run there.
 - The FOH PC is only read until stage 4. Changes in a Live set go through fohmixer.
 - The version is in `Cargo.toml` (`workspace.package`) and `training/pyproject.toml`; both are the same.
