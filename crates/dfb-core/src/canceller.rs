@@ -29,6 +29,11 @@ const OPEN: f32 = 0.01;
 /// the microphone's power. Else a pause, when the network takes nothing away,
 /// makes every prediction look wrong.
 const AUDIBLE: f32 = 0.01;
+/// A microphone is switched off when it is quieter than -100 dBFS and 20 dB
+/// below what must come back from the PA. A live one gets as quiet as -95 dBFS.
+/// The training and the benchmark know no microphone that is switched off.
+const OFF: f32 = 1e-10;
+const FAR_BELOW: f32 = 0.01;
 /// Numbers below this are nothing. Without it silence would end in the
 /// smallest numbers a processor knows, which are slow to work with.
 const NOTHING: f32 = 1e-25;
@@ -360,6 +365,8 @@ pub struct Canceller<G> {
     without: Vec<f32>,
     /// Steps since the last look.
     fresh: usize,
+    /// Steps until the microphone's silence is out of sight.
+    off: usize,
     /// The prediction of the step before.
     back_before: Vec<f32>,
     /// Smoothed power of the microphone, of what the network took away, and of
@@ -382,6 +389,7 @@ impl<G: PairGain> Canceller<G> {
             back: vec![0.0; hop],
             without: vec![0.0; hop],
             fresh: 0,
+            off: 0,
             back_before: vec![0.0; hop],
             heard: 0.0,
             taken: 0.0,
@@ -416,6 +424,13 @@ impl<G: PairGain> Canceller<G> {
         // Nothing comes back sooner than one step after it was sent.
         let newest = self.sent.len() - block.len();
         self.convolver.push(&self.sent[newest..], &mut self.back);
+        let heard = dot(block, block);
+        if heard < OFF * block.len() as f32 && heard < FAR_BELOW * dot(&self.back, &self.back) {
+            // Nothing can be taken away from nothing: it would go to the PA.
+            self.back.fill(0.0);
+            // A look goes this many steps back.
+            self.off = STEPS + 2;
+        }
         for ((o, m), b) in self.without.iter_mut().zip(block).zip(&self.back) {
             *o = m - b;
         }
@@ -448,8 +463,12 @@ impl<G: PairGain> Canceller<G> {
         self.fresh += 1;
         if self.fresh == STEPS {
             self.fresh = 0;
-            self.look();
+            // It would learn that the hall has gone silent.
+            if self.off == 0 {
+                self.look();
+            }
         }
+        self.off = self.off.saturating_sub(1);
         self.learner.work();
     }
 
@@ -488,7 +507,8 @@ impl<G: PairGain> Canceller<G> {
             h.fill(0.0);
         }
         self.back_before.fill(0.0);
-        (self.fresh, self.heard, self.taken, self.wrong) = (0, 0.0, 0.0, 0.0);
+        (self.fresh, self.off) = (0, 0);
+        (self.heard, self.taken, self.wrong) = (0.0, 0.0, 0.0);
     }
 }
 
@@ -553,6 +573,16 @@ mod tests {
                 (tones * loud + 0.05 * hiss[n]) * 0.05
             })
             .collect()
+    }
+
+    /// In the pauses the noise of the stage is all that is left.
+    fn voice_with_pauses(len: usize) -> Vec<f32> {
+        let mut voice = voice(len);
+        for part in voice.chunks_mut(36_000) {
+            let pause = part.len().min(18_000);
+            part[..pause].iter_mut().for_each(|v| *v *= 1e-2);
+        }
+        voice
     }
 
     /// How far below the return the error of the prediction ends up, dB, when
@@ -655,11 +685,7 @@ mod tests {
     /// little more than nothing, which is no mistake.
     #[test]
     fn a_pause_is_no_reason_to_start_again() {
-        let mut voice = voice(6 * 48_000);
-        for part in voice.chunks_mut(36_000) {
-            // The noise of the stage is all that is left.
-            part[..18_000].iter_mut().for_each(|v| *v *= 1e-3);
-        }
+        let voice = voice_with_pauses(6 * 48_000);
         // The loudspeaker is 14 m away.
         let mut far = vec![0.0; 2_000];
         far.extend(room());
@@ -688,7 +714,8 @@ mod tests {
         for way in c.convolver.way.chunks_exact_mut(65).take(20) {
             way.fill(Complex32::new(0.1 / 128.0, 0.0));
         }
-        let sound = noise(64 * 6, 7);
+        // Before the first look, which would replace that way.
+        let sound = noise(64 * (STEPS - 1), 7);
         for block in sound.chunks_exact(64) {
             c.process_hop(&mut block.to_vec());
         }
@@ -709,9 +736,9 @@ mod tests {
     /// Switched on again, the microphone hears the same hall as before.
     #[test]
     fn a_muted_microphone_teaches_nothing() {
-        // Read in the first 0.3 s after it.
-        let (from, end) = (4 * 48_000, 5 * 48_000);
-        let voice = voice(end + 14_400);
+        // Read in the first 0.3 s after it, which are no pause.
+        let (from, end) = (201_600, 249_600);
+        let voice = voice_with_pauses(end + 14_400);
         let on = learned_from_db(&voice, &[&room()], 64, 0..0, end);
         let off = learned_from_db(&voice, &[&room()], 64, from..end, end);
         println!("never muted {on:.1} dB, just switched on again {off:.1} dB");
