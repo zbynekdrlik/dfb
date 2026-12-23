@@ -58,9 +58,10 @@ ALONE = {
 }
 #: How far the canceller trusts the way to stay, from quick to slow.
 STAYS = (0.99, 0.9995)
-#: Loops made at once, and the steps between two refills. A step of 64 samples takes the GPU about
-#: the same time for 64 loops and for 512.
-LOOPS, REFILL = 512, 64
+#: Loops made at once, and new examples for each step of learning. A step of 64 samples takes the GPU
+#: about the same time for 64 loops and for 512, so more at once are faster, but every loop needs
+#: about 9 MB of its memory.
+LOOPS, NEW = 128, 8
 
 
 def loss_of(net, mic, target, window, lost=2.0, back=None):
@@ -79,6 +80,17 @@ def loss_of(net, mic, target, window, lost=2.0, back=None):
     got, want = (gains * size + 1e-6) ** 0.3, (voice + 1e-6) ** 0.3
     weight = torch.where(got < want, lost, 1.0)
     return (weight * (got - want) ** 2).mean()
+
+
+def learn(net, examples, window, lost, pieces):
+    """The slopes of the loss, taken in `pieces` one after the other: the same result with less memory."""
+    count, total = len(examples[0]), 0.0
+    for mic, target, back in zip(*(x.tensor_split(pieces) for x in examples)):
+        loss = loss_of(net, mic, target, window, lost, back if net.inputs == 2 else None)
+        loss = loss * (len(mic) / count)
+        loss.backward()
+        total += loss.item()
+    return total
 
 
 class Pool:
@@ -166,6 +178,7 @@ def main(argv=None):
     )
     ap.add_argument("--lost", type=float, default=3.0, help="how much more lost voice costs than left noise")
     ap.add_argument("--loops", type=int, default=LOOPS, help="loops made at once")
+    ap.add_argument("--pieces", type=int, default=2, help="parts a batch is learned in, to save memory")
     ap.add_argument("--every", type=int, default=1000, help="steps between checks and checkpoints")
     ap.add_argument("--device", default="cuda")
     only = ap.add_mutually_exclusive_group()
@@ -211,6 +224,7 @@ def main(argv=None):
         ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
     done, best, total, count = 0, float("inf"), 0.0, 0
+    refill = max(1, args.loops // NEW)
     if saved.exists():
         state = torch.load(saved, map_location=device, weights_only=True)
         net.load_state_dict(state["net"])
@@ -226,22 +240,21 @@ def main(argv=None):
         )
         print(f"goes on after step {done}", flush=True)
     for step in range(done + 1, args.steps + 1):
-        if step % REFILL == 0:
+        if step % refill == 0:
             names = list(kinds) if step > args.inside else ["bare"]
             name = rng.choices(names, [kinds[n].share for n in names])[0]
             fill(pool, material, steady, args.loops, kinds[name])
-        mic, target, back = pool.draw(args.batch, device)
-        loss = loss_of(net, mic, target, window, args.lost, back if args.pair else None)
+        examples = pool.draw(args.batch, device)
         for group in optimiser.param_groups:
             group["lr"] = args.rate * share_of_rate(step / args.steps)
         optimiser.zero_grad(set_to_none=True)
-        loss.backward()
+        loss = learn(net, examples, window, args.lost, args.pieces)
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         optimiser.step()
         with torch.no_grad():
             for s, n in zip(steady.parameters(), net.parameters()):
                 s.lerp_(n, min(0.002, 10 / (10 + step)) if step > 100 else 1.0)
-        total, count = total + loss.item(), count + 1
+        total, count = total + loss, count + 1
         if step % args.every == 0 or step == args.steps:
             row = {
                 "step": step,
@@ -253,7 +266,7 @@ def main(argv=None):
                     mic, back = heard(b, kinds[name], steady)
                     parts = zip(mic.split(32), b.target.split(32), back.split(32))
                     values = [
-                        loss_of(steady, m, v, window, args.lost, r if args.pair else None).item()
+                        loss_of(steady, m, v, window, args.lost, r if steady.inputs == 2 else None).item()
                         for m, v, r in parts
                     ]
                     row[name] = round(sum(values) / len(values), 5)
