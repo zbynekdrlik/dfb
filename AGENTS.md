@@ -27,6 +27,8 @@ uv run python -m dfbtrain.rooms ~/data/dfb/rooms/test.dfir --count 100 --seed 90
 uv run python -m dfbtrain.train <name>  # weights land in ~/data/dfb/runs/<name>
 cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
   --voices ~/data/dfb/bench/valid --processor net:<weights>
+# also `judged+net:<weights>` (canceller); `harm` must pass before any gain counts
+cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
 ```
 
 ## Rules
@@ -35,6 +37,7 @@ cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
 - Voices never go into git and never leave our machines. Data lives in `~/data/dfb`, at most 30 GB.
 - Training data: only licences that allow any use. No EARS, GTSinger, OpenSinger or Vocal92, and no URSing (artificial reverb). No code from No-Feed, it has no licence.
 - Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.
+- The network is no gate: stage sound and pauses stay as they are (owner, 22.12.2026). Limits of `harm`: voice 0.5 dB, pauses 1 dB. `~/data/dfb/own` holds passages of our own microphones and never leaves this machine.
 - `useful` in the score is what the hall hears: how much louder the voice comes out of the loudspeaker just before the ringing point. A processing that only turns down scores zero.
 - The FOH PC is only read until stage 4. Changes in a Live set go through fohmixer.
 - The version is in `Cargo.toml` (`workspace.package`) and `training/pyproject.toml`; both are the same.

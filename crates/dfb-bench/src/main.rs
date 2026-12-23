@@ -6,6 +6,7 @@ use dfb_bench::{
     filter::VoiceFilter,
     from_db,
     notch::NotchBank,
+    quality::harm,
     rms,
     room::{Room, read_bank},
     score::{Case, LOUDER_DB, Report, band_for, hall_hears, quantile, report, today_rings_at},
@@ -86,6 +87,13 @@ enum Command {
         processor: String,
         source: PathBuf,
         out: PathBuf,
+    },
+    /// What a processing does to recordings that need none. Fails when one of
+    /// them is changed by more than the ear lets pass.
+    Harm {
+        #[arg(long)]
+        processor: String,
+        folder: PathBuf,
     },
     /// Runs one loop and writes what the microphone hears.
     Loop {
@@ -232,6 +240,24 @@ fn step_times(hop: usize, seconds: usize, mut step: impl FnMut(&mut [f32])) -> V
     times
 }
 
+fn recording(path: &Path) -> Result<Vec<f32>, Box<dyn Error>> {
+    let (x, rate) = read_wav(path)?;
+    if rate != RATE as u32 {
+        return Err(format!("{} has the rate {rate}", path.display()).into());
+    }
+    Ok(x)
+}
+
+/// A recording through a processing without any loop, in line with the source.
+fn through(p: &mut dyn Processor, x: &[f32], delay: usize) -> Vec<f32> {
+    let mut y = x.to_vec();
+    y.resize((x.len() + delay).next_multiple_of(HOP), 0.0);
+    for block in y.as_chunks_mut::<HOP>().0 {
+        p.process(block);
+    }
+    y[delay..delay + x.len()].to_vec()
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     match Args::parse().command {
         Command::Score {
@@ -331,19 +357,32 @@ fn main() -> Result<(), Box<dyn Error>> {
             source,
             out,
         } => {
-            let (mut x, rate) = read_wav(&source)?;
-            if rate != RATE as u32 {
-                return Err(format!("{} has the rate {rate}", source.display()).into());
-            }
+            let x = recording(&source)?;
             let (make, delay) = processor(&name)?;
-            let mut p = make();
-            let length = x.len();
-            x.resize((length + delay).next_multiple_of(HOP), 0.0);
-            for block in x.as_chunks_mut::<HOP>().0 {
-                p.process(block);
+            write_wav(&out, &through(make().as_mut(), &x, delay), RATE as u32)?;
+        }
+        Command::Harm {
+            processor: name,
+            folder,
+        } => {
+            let (make, delay) = processor(&name)?;
+            let mut too_much = 0;
+            for file in wav_files(&folder)? {
+                let x = recording(&file)?;
+                let h = harm(&x, &through(make().as_mut(), &x, delay), 0);
+                too_much += usize::from(!h.is_small());
+                println!(
+                    "{}: voice {:+.1} dB, pauses {:+.1} dB, quality {:.1}{}",
+                    file.file_stem().unwrap_or_default().display(),
+                    h.voice_db,
+                    h.pauses_db,
+                    h.quality_db,
+                    if h.is_small() { "" } else { "  <- too much" }
+                );
             }
-            // In line with the source again.
-            write_wav(&out, &x[delay..delay + length], rate)?;
+            if too_much > 0 {
+                return Err(format!("{too_much} recordings are changed too much").into());
+            }
         }
         Command::Loop {
             rooms,

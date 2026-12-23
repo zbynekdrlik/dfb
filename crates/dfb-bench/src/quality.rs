@@ -3,6 +3,7 @@
 //! Loizou 2008): per moment and band, how far the size of the sound is from
 //! the wanted one, with more weight on the bands that carry the voice.
 
+use crate::score::quantile;
 use realfft::{RealFftPlanner, num_complex::Complex32};
 
 const SIZE: usize = 1024;
@@ -87,6 +88,55 @@ pub fn quality_db(wanted: &[f32], got: &[f32], delay: usize) -> f32 {
     sum / weights
 }
 
+/// What a processing does to a recording that needs none.
+#[derive(Clone, Copy, Debug)]
+pub struct Harm {
+    /// Change of the level while someone speaks or sings, dB.
+    pub voice_db: f32,
+    /// Change of the level in the pauses, dB. Far below zero it is a gate.
+    pub pauses_db: f32,
+    pub quality_db: f32,
+}
+
+impl Harm {
+    /// Our limits, not yet proven by ear: the voice within half a decibel, the
+    /// pauses within one.
+    pub fn is_small(&self) -> bool {
+        self.voice_db.abs() <= 0.5 && self.pauses_db.abs() <= 1.0
+    }
+}
+
+/// `after` comes `delay` samples later than `before`.
+pub fn harm(before: &[f32], after: &[f32], delay: usize) -> Harm {
+    /// 20 ms.
+    const MOMENT: usize = 960;
+    let after = &after[delay.min(after.len())..];
+    let level =
+        |m: &[f32]| 10.0 * (m.iter().map(|v| v * v).sum::<f32>() / m.len() as f32 + 1e-14).log10();
+    let moments: Vec<(f32, f32)> = before
+        .as_chunks::<MOMENT>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<MOMENT>().0)
+        .map(|(b, a)| (level(b), level(a)))
+        .collect();
+    let at = |share| quantile(moments.iter().map(|m| m.0), share);
+    let (voice, pause) = (at(0.95) - 20.0, at(0.15));
+    let change = |chosen: &dyn Fn(f32) -> bool| {
+        let d: Vec<f32> = moments
+            .iter()
+            .filter(|m| chosen(m.0))
+            .map(|m| m.1 - m.0)
+            .collect();
+        d.iter().sum::<f32>() / d.len().max(1) as f32
+    };
+    Harm {
+        voice_db: change(&|l| l > voice),
+        pauses_db: change(&|l| l < pause),
+        quality_db: quality_db(before, after, 0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +162,25 @@ mod tests {
         let mut late = vec![0.0; 64];
         late.extend(v.iter().map(|x| x * 0.3));
         assert!(quality_db(&v, &late, 64) > 34.0);
+    }
+
+    #[test]
+    fn a_gate_is_harm_in_the_pauses_only() {
+        let v = voice();
+        let mut gated = vec![0.0; 64];
+        gated.extend(
+            v.iter()
+                .enumerate()
+                .map(|(n, x)| if n % 12_000 < 8_000 { *x } else { x * 0.5 }),
+        );
+        let h = harm(&v, &gated, 64);
+        assert!(h.voice_db.abs() < 0.1, "{h:?}");
+        assert!((h.pauses_db + 6.0).abs() < 0.1, "{h:?}");
+        assert!(!h.is_small() && harm(&v, &v, 0).is_small());
+
+        let quieter: Vec<f32> = v.iter().map(|x| x * 0.9).collect();
+        let h = harm(&v, &quieter, 0);
+        assert!((h.voice_db + 0.9).abs() < 0.1 && !h.is_small(), "{h:?}");
     }
 
     #[test]
