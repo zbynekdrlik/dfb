@@ -584,7 +584,9 @@ mod tests {
             c.learn_from(&late);
             push(&mut c.sent, &late);
             out.copy_from_slice(&late);
-            late.copy_from_slice(v);
+            // It does not touch a return that nobody can hear.
+            let unheard = power(&ret) < 1e-4 * power(v);
+            late.copy_from_slice(if unheard { &mic } else { v });
         }
         10.0 * (all / wrong).log10()
     }
@@ -621,6 +623,24 @@ mod tests {
         }
         let learned = learned_db(&voice, &[&room], 64);
         assert!(learned > 15.0, "{learned} dB");
+    }
+
+    /// When the voice begins, the return of the silence before it is too faint
+    /// to be heard. The network takes nothing away and the prediction is a
+    /// little more than nothing, which is no mistake.
+    #[test]
+    fn a_pause_is_no_reason_to_start_again() {
+        let mut voice = voice(6 * 48_000);
+        for part in voice.chunks_mut(36_000) {
+            // The noise of the stage is all that is left.
+            part[..18_000].iter_mut().for_each(|v| *v *= 1e-3);
+        }
+        // The loudspeaker is 14 m away.
+        let mut far = vec![0.0; 2_000];
+        far.extend(room());
+        let learned = learned_db(&voice, &[&far], 64);
+        println!("learned with pauses {learned:.1} dB");
+        assert!(learned > 12.0, "{learned} dB");
     }
 
     #[test]
