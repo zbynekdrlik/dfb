@@ -7,6 +7,16 @@ from dfbtrain import loop, mix, rooms, train
 from dfbtrain.model import VoiceNet
 
 
+def make_stage(folder):
+    """Two players: the guitar holds 300 Hz, the drums hit twice a second."""
+    folder.mkdir(parents=True)
+    t = np.arange(10 * F.RATE) / F.RATE
+    beat = np.random.default_rng(0).standard_normal(len(t)) * np.exp(-20 * (t % 0.5))
+    for name, x in (("guitar_00", np.sin(2 * np.pi * 300 * t)), ("drums_drummer1", beat / 5)):
+        np.save(folder / f"{name}.npy", (x * 8000).astype(np.int16))
+    return folder
+
+
 @pytest.fixture(scope="module")
 def material(tmp_path_factory):
     folder = tmp_path_factory.mktemp("material")
@@ -14,7 +24,42 @@ def material(tmp_path_factory):
     for name in ("vctk_p1", "vocalset_male1"):
         np.save(folder / f"{name}.npy", (rng.standard_normal(6 * F.RATE) * 1000).astype(np.int16))
     rooms.make_bank(folder / "bank.dfir", 3, seed=1)
-    return mix.Material(folder, folder / "bank.dfir", torch.device("cpu"), seed=5)
+    return mix.Material(
+        folder, folder / "bank.dfir", make_stage(folder / "stage"), torch.device("cpu"), seed=5
+    )
+
+
+def test_everything_that_can_stand_behind_a_voice_does(material, monkeypatch):
+    count = dict.fromkeys(mix.BEHIND, 0)
+    for name in count:
+        make = getattr(material.behind, name)
+
+        def counted(n, name=name, make=make):
+            count[name] += n
+            return make(n)
+
+        monkeypatch.setattr(material.behind, name, counted)
+    x = material.behind.draw(200)
+    # Hum and tones take their hiss from the same place.
+    assert count["hiss"] >= 50 and all(count[k] >= 5 for k in count)
+    assert x.shape == (200, mix.SAMPLES) and x.isfinite().all()
+    assert (x.std(1) - 1).abs().max() < 1e-3
+
+
+def test_recorded_instruments_are_played(material):
+    x = material.behind.played(12)
+    level = torch.fft.rfft(x * torch.hann_window(mix.SAMPLES)).abs()
+    guitar = level.argmax(1) == round(300 * mix.SAMPLES / F.RATE)
+    assert 1 <= guitar.sum() <= 11
+
+
+def test_a_chord_is_several_notes_that_stand_still(material):
+    x = material.behind.chords(8)
+    n = F.RATE // 4
+    for piece in x[:, :n] * torch.hann_window(n):
+        level = torch.fft.rfft(piece).abs()
+        peak = (level[1:-1] > level[:-2]) & (level[1:-1] > level[2:]) & (level[1:-1] > level.max() / 10)
+        assert peak.sum() >= 3
 
 
 def test_long_note_without_vibrato_is_in_the_material(monkeypatch, material):
@@ -95,7 +140,7 @@ def test_a_few_steps_make_the_network_better(material):
     optimiser = torch.optim.AdamW(net.parameters(), 1e-2)
     values = []
     for _ in range(20):
-        loss = train.loss_of(net, mic, b.target[:, 24_000:48_000], window)
+        loss = train.loss_of(net, mic, b.source[:, 24_000:48_000], window)
         optimiser.zero_grad()
         loss.backward()
         optimiser.step()
@@ -141,6 +186,7 @@ def small(tmp_path, monkeypatch):
             x = (rng.standard_normal(6 * F.RATE) * 1000).astype(np.int16)
             np.save(tmp_path / "voices" / part / f"{name}.npy", x)
         rooms.make_bank(tmp_path / "rooms" / f"{part}.dfir", 2, seed=1)
+        make_stage(tmp_path / "stage" / part)
     monkeypatch.setattr(train, "HOME", tmp_path)
     for module in (mix, train):
         monkeypatch.setattr(module, "SAMPLES", 24_000)

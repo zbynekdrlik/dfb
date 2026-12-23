@@ -32,7 +32,7 @@ from dfbtrain.model import VoiceNet
 
 DATA = (
     "voices: VCTK, VocalSet, LM-SSD, vocadito, Jingju a cappella, EMVD; halls: ChurchIR, Detmold, "
-    "OK5 (all CC BY 4.0); simulated rooms"
+    "OK5; instruments: GuitarSet, Groove (all CC BY 4.0); simulated rooms and chords"
 )
 HOME = Path(os.environ.get("DFB_HOME", Path.home() / "data" / "dfb"))
 
@@ -119,7 +119,7 @@ def heard(batch, kind, net):
     if kind.canceller:
         # Even steps on a logarithmic scale of 1 - stays.
         slow, quick = math.log(1 - STAYS[1]), math.log(1 - STAYS[0])
-        stays = 1 - torch.exp(torch.linspace(slow, quick, len(batch.target), device=batch.target.device))
+        stays = 1 - torch.exp(torch.linspace(slow, quick, len(batch.source), device=batch.source.device))
     # Only a network that decides itself what to trust may teach the canceller.
     pair = net.inputs == 2
     mic, back = loop.run(batch.source, batch.setting, net if kind.net else None, stays, guided=pair)
@@ -129,7 +129,7 @@ def heard(batch, kind, net):
 def fill(pool, material, net, n, kind):
     b = material.batch(n, kind.gain_db)
     mic, back = heard(b, kind, net)
-    pool.add(mic, b.target, back)
+    pool.add(mic, b.source, back)
 
 
 @torch.no_grad()
@@ -185,12 +185,12 @@ def main(argv=None):
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
     window = torch.tensor(F.windows()[0], dtype=torch.float32, device=device)
-    material = Material(
-        HOME / "voices" / "train", [HOME / "rooms" / f"{b}train.dfir" for b in args.rooms], device, args.seed
-    )
-    checks = Material(
-        HOME / "voices" / "valid", [HOME / "rooms" / f"{b}valid.dfir" for b in args.rooms], device, 1
-    )
+
+    def make(part, seed):
+        banks = [HOME / "rooms" / f"{b}{part}.dfir" for b in args.rooms]
+        return Material(HOME / "voices" / part, banks, HOME / "stage" / part, device, seed)
+
+    material, checks = make("train", args.seed), make("valid", 1)
     pool, held = Pool(args.pool), {}
     for name, kind in kinds.items():
         held[name] = checks.batch(min(64, args.loops), kind.gain_db)
@@ -223,12 +223,7 @@ def main(argv=None):
         optimiser.load_state_dict(state["optimiser"])
         done, best = state["step"], state["best"]
         # Other examples than the ones before the break.
-        material = Material(
-            HOME / "voices" / "train",
-            [HOME / "rooms" / f"{b}train.dfir" for b in args.rooms],
-            device,
-            args.seed + done,
-        )
+        material = make("train", args.seed + done)
         print(f"goes on after step {done}", flush=True)
 
     def save(step):
@@ -263,7 +258,7 @@ def main(argv=None):
             with torch.no_grad():
                 for name, b in held.items():
                     mic, back = heard(b, kinds[name], steady)
-                    parts = zip(mic.split(32), b.target.split(32), back.split(32))
+                    parts = zip(mic.split(32), b.source.split(32), back.split(32))
                     values = [
                         loss_of(steady, m, v, window, args.lost, r if args.pair else None).item()
                         for m, v, r in parts
