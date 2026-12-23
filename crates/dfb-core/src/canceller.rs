@@ -711,13 +711,13 @@ mod tests {
     fn a_muted_microphone_sends_nothing() {
         let mut c = Canceller::new(1024, 64, Trusting);
         // A way that gives back twice what was sent, as above the ringing point.
-        for way in c.convolver.way.chunks_exact_mut(65).take(20) {
+        for way in c.convolver.way.as_chunks_mut::<65>().0.iter_mut().take(20) {
             way.fill(Complex32::new(0.1 / 128.0, 0.0));
         }
         // Before the first look, which would replace that way.
         let sound = noise(64 * (STEPS - 1), 7);
-        for block in sound.chunks_exact(64) {
-            c.process_hop(&mut block.to_vec());
+        for block in sound.as_chunks::<64>().0 {
+            c.process_hop(&mut block.clone());
         }
         assert!(power(&c.back) > 0.01, "nothing was expected");
         // The answer comes one step late.
