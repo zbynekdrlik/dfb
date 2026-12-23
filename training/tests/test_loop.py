@@ -33,7 +33,7 @@ def setting(bank, gain, delay, walk=0.0):
 
 @pytest.mark.parametrize("walk", [0.0, 1.0])
 @pytest.mark.parametrize("inputs", [0, 1, 2])
-@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("cancel", ["", "cancel", "guided"])
 def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel):
     rooms.make_bank(tmp_path / "bank.dfir", 2, seed=8)
     bank = rooms.read_bank(tmp_path / "bank.dfir")
@@ -50,9 +50,11 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel):
         (tmp_path / "net.dfnn").write_bytes(export.pack(net, {}))
         inner = f"net:{tmp_path / 'net.dfnn'}"
     stays = torch.full((2,), 0.99) if cancel else None
-    got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net, stays)[0].numpy()
+    got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net, stays, cancel == "guided")[
+        0
+    ].numpy()
     if cancel:
-        inner = f"cancel=12288,0.99+{inner}"
+        inner = f"{cancel}=12288,0.99+{inner}"
     for k in range(2):
         sf.write(tmp_path / "in.wav", x[k], 48_000, subtype="FLOAT")
         command = [bench, "loop", "--rooms", tmp_path / "bank.dfir", "--room", k, "--delay", delay[k]]

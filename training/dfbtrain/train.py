@@ -7,7 +7,7 @@ network that never heard its own mistakes come back would fail there. A part is 
 working gain, where the right thing to do is to leave the voice alone.
 
 With `--return` the network also hears what the canceller expects to return, and learns how much of
-it to take away.
+it to take away. The canceller in turn learns only from what the network took away.
 
 A run that was interrupted goes on from its last checkpoint when it is started again.
 """
@@ -117,8 +117,10 @@ def heard(batch, kind, net):
         # Even steps on a logarithmic scale of 1 - stays.
         slow, quick = math.log(1 - STAYS[1]), math.log(1 - STAYS[0])
         stays = 1 - torch.exp(torch.linspace(slow, quick, len(batch.target), device=batch.target.device))
-    mic, back = loop.run(batch.source, batch.setting, net if kind.net else None, stays)
-    return (mic, back) if net.inputs == 2 else (mic - back, torch.zeros_like(back))
+    # Only a network that decides itself what to trust may teach the canceller.
+    pair = net.inputs == 2
+    mic, back = loop.run(batch.source, batch.setting, net if kind.net else None, stays, guided=pair)
+    return (mic, back) if pair else (mic - back, torch.zeros_like(back))
 
 
 def fill(pool, material, net, n, kind):

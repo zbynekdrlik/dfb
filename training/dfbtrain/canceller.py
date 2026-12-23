@@ -36,9 +36,11 @@ def whiten(x, a):
 
 
 class Canceller:
-    """`inner` is what comes after it. `stays` (batch): how far the way is trusted to stay."""
+    """`inner` is what comes after it. `stays` (batch): how far the way is trusted to stay. `guided`:
+    learn only from what `inner` took away, so that a voice is not mistaken for its own return."""
 
-    def __init__(self, inner, stays):
+    def __init__(self, inner, stays, guided=False):
+        self.guided = guided
         batch, device = len(stays), stays.device
         self.inner, self.keep = inner, (stays**2)[:, None, None]
         self.parts = TAPS // BLOCK
@@ -49,8 +51,10 @@ class Canceller:
         self.steps = TAPS // F.HOP
         self.ready = torch.zeros(batch, self.steps, F.HOP + 1, dtype=torch.complex64, device=device)
         self.past = torch.zeros(batch, 2 * self.steps, F.HOP + 1, dtype=torch.complex64, device=device)
-        self.mic = torch.zeros(batch, BLOCK + ORDER, device=device)
-        self.sent = torch.zeros(batch, TAPS + SIZE + ORDER + F.HOP, device=device)
+        self.mic = torch.zeros(batch, BLOCK + ORDER + F.HOP, device=device)
+        # What `inner` let through, one step late.
+        self.kept = torch.zeros(batch, BLOCK + ORDER, device=device)
+        self.sent = torch.zeros(batch, TAPS + SIZE + ORDER + 2 * F.HOP, device=device)
         self.clean = torch.zeros(batch, LOOK, device=device)
         self.before = torch.zeros(batch, device=device)
         self.after = torch.zeros(batch, device=device)
@@ -71,7 +75,12 @@ class Canceller:
 
     def _learn(self):
         a = whitener(self.clean)
-        mic, sent = whiten(self.mic, a), whiten(self.sent, a)
+        if self.guided:
+            # Everything one step back, where the answer of `inner` is.
+            mic, sent = self.mic[:, : -F.HOP] - self.kept, self.sent[:, : -F.HOP]
+        else:
+            mic, sent = self.mic[:, F.HOP :], self.sent[:, F.HOP :]
+        mic, sent = whiten(mic, a), whiten(sent, a)
         x = sent[:, -(SIZE + BLOCK * (self.parts - 1)) :].unfold(1, SIZE, BLOCK).flip(1)
         x = torch.fft.rfft(x)
         power = x.real**2 + x.imag**2
@@ -105,6 +114,7 @@ class Canceller:
             taken = block - self.back
         self.clean = torch.cat([self.clean[:, F.HOP :], taken], 1)
         out = self.inner(block, self.back)
+        self.kept = torch.cat([self.kept[:, F.HOP :], out], 1)
         self.count += 1
         if self.count % (BLOCK // F.HOP) == 0:
             self._learn()

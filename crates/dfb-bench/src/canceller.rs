@@ -237,6 +237,8 @@ pub struct Canceller<P> {
     /// The same voice filter, but it hears the microphone before anything is
     /// subtracted. What it takes away cannot be the canceller's own mistake.
     judge: Option<P>,
+    /// Learn from what `inner` took away, not from the whole microphone.
+    guided: bool,
     /// What the judge let through, one step late.
     judged: Vec<f32>,
     learner: Learner,
@@ -260,6 +262,7 @@ impl<P: Processor> Canceller<P> {
         Self {
             inner,
             judge: None,
+            guided: false,
             judged: vec![0.0; BLOCK + ORDER],
             way: PartitionedFir::new(&vec![0.0; taps], HOP),
             mic: vec![0.0; BLOCK + ORDER + HOP],
@@ -273,11 +276,21 @@ impl<P: Processor> Canceller<P> {
         }
     }
 
-    /// With an independent voice filter behind it. It learns only from what
-    /// `inner` took away, so the voice is not mistaken for its own return, and
-    /// subtracts only what `judge` has seen too. Both answer one step late.
+    /// It learns only from what `inner` took away, so that a voice is not
+    /// mistaken for its own return. Only for a filter that decides itself how
+    /// much of the prediction to trust: with any other one a mistake would
+    /// confirm itself. `inner` answers one step late.
+    pub fn guided(inner: P, s: Settings) -> Self {
+        Self {
+            guided: true,
+            ..Self::new(inner, s)
+        }
+    }
+
+    /// Guided, for a filter that trusts every prediction: only what `judge`
+    /// has seen too is subtracted. Both answer one step late.
     pub fn judged(inner: P, judge: P, s: Settings) -> Self {
-        let mut c = Self::new(inner, s);
+        let mut c = Self::guided(inner, s);
         c.judge = Some(judge);
         c.learner.judged = true;
         c
@@ -323,15 +336,19 @@ impl<P: Processor> Processor for Canceller<P> {
             self.fresh = 0;
             let a = whitener(&self.clean);
             // `sent` still ends with the step before this one.
-            if self.judge.is_some() {
+            if self.guided {
                 // Everything one step back, where the filter's answer is.
                 let without = |kept: &[f32]| {
                     let taken: Vec<f32> = self.mic.iter().zip(kept).map(|(m, k)| m - k).collect();
                     whiten(&taken, &a)
                 };
                 let sent = whiten(&self.sent[..self.sent.len() - HOP], &a);
-                let (taken, proof) = (without(&self.kept), without(&self.judged));
-                self.learner.learn(&taken, &sent, &proof);
+                let taken = without(&self.kept);
+                if self.judge.is_some() {
+                    self.learner.learn(&taken, &sent, &without(&self.judged));
+                } else {
+                    self.learner.learn(&taken, &sent, &taken);
+                }
             } else {
                 let mic = whiten(&self.mic[HOP..], &a);
                 self.learner

@@ -98,9 +98,10 @@ class Channel:
 
 
 @torch.no_grad()
-def run(source, setting, net=None, stays=None):
+def run(source, setting, net=None, stays=None, guided=False):
     """The microphone, (batch, samples), with `net` or nothing in the channel, and the return a
-    canceller expected in it. The canceller is there with `stays`, one value for each loop."""
+    canceller expected in it. The canceller is there with `stays`, one value for each loop;
+    `guided` lets it learn only from what the network took away."""
     batch, samples = source.shape
     hop, device = F.HOP, source.device
     steps = samples // hop
@@ -119,7 +120,7 @@ def run(source, setting, net=None, stays=None):
     rows = torch.arange(batch, device=device)[:, None]
     reach = torch.arange(-hop, hop, device=device)[None] + longest - setting.delay[:, None]
     process = Streaming(net, batch, device) if net is not None else _nothing
-    canceller = Canceller(process, stays) if stays is not None else None
+    canceller = Canceller(process, stays, guided) if stays is not None else None
     process = canceller or process
     channel = Channel(setting.channel_db)
     ramp = torch.linspace(0, 1, steps, device=device)[:, None]
