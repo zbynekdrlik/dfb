@@ -33,10 +33,14 @@ def steady_note(rng, samples):
         pitch = np.exp(rng.uniform(np.log(90), np.log(700)))
         phase = 2 * np.pi * np.cumsum(pitch * (1 + 1e-4 * np.cumsum(rng.standard_normal(n)) / 100)) / F.RATE
         formants = vowels[rng.integers(len(vowels))]
+        # Every harmonic is the one before turned by the phase: much quicker than a sine for each.
+        turn = np.exp(1j * phase)
+        wave = turn.copy()
         for h in range(1, int(9000 / pitch)):
             f = h * pitch
             size = sum(s / (1 + ((f - c) / (0.12 * c)) ** 2) for c, s in zip(formants, (1, 0.6, 0.3)))
-            x[at : at + n] += (size + 0.02) / h**0.5 * np.sin(h * phase)
+            x[at : at + n] += (size + 0.02) / h**0.5 * wave.imag
+            wave *= turn
         edge = np.minimum(1, np.minimum(t / 0.05, (n / F.RATE - t) / 0.1))
         x[at : at + n] *= edge
         at += n + int(rng.uniform(0.05, 0.4) * F.RATE)
