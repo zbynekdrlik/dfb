@@ -251,6 +251,9 @@ pub struct Canceller<P> {
     sent: Vec<f32>,
     clean: Vec<f32>,
     fresh: usize,
+    /// The way as learned from this block. It is used from the next block on,
+    /// so that the work can be spread over the steps between.
+    next: Vec<f32>,
     /// Smoothed power before and after the subtraction.
     before: f32,
     after: f32,
@@ -270,6 +273,7 @@ impl<P: Processor> Canceller<P> {
             sent: vec![0.0; taps + SIZE + ORDER + 2 * HOP],
             clean: vec![0.0; LOOK],
             fresh: 0,
+            next: vec![0.0; taps],
             before: 0.0,
             after: 0.0,
             learner: Learner::new(s),
@@ -322,7 +326,8 @@ impl<P: Processor> Processor for Canceller<P> {
         if self.after > 2.0 * self.before {
             // The prediction makes it worse: the way has changed. Start again.
             self.learner.forget();
-            self.way.replace(&self.learner.taps());
+            self.next.fill(0.0);
+            self.way.replace(&self.next);
             self.after = self.before;
             back.fill(0.0);
             push(&mut self.clean, block);
@@ -354,7 +359,8 @@ impl<P: Processor> Processor for Canceller<P> {
                 self.learner
                     .learn(&mic, &whiten(&self.sent[HOP..], &a), &mic);
             }
-            self.way.replace(&self.learner.taps());
+            self.way.replace(&self.next);
+            self.next = self.learner.taps();
         }
         push(&mut self.sent, block);
     }
@@ -366,6 +372,7 @@ impl<P: Processor> Processor for Canceller<P> {
         }
         self.judged.fill(0.0);
         self.learner.forget();
+        self.next.fill(0.0);
         self.way = PartitionedFir::new(&vec![0.0; self.learner.s.taps], HOP);
         for h in [
             &mut self.mic,

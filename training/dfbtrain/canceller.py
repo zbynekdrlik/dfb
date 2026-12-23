@@ -50,6 +50,7 @@ class Canceller:
         # The way in steps of the loop, ready to use, and the spectra it works on.
         self.steps = TAPS // F.HOP
         self.ready = torch.zeros(batch, self.steps, F.HOP + 1, dtype=torch.complex64, device=device)
+        self.next = torch.zeros_like(self.ready)
         self.past = torch.zeros(batch, 2 * self.steps, F.HOP + 1, dtype=torch.complex64, device=device)
         self.mic = torch.zeros(batch, BLOCK + ORDER + F.HOP, device=device)
         # What `inner` let through, one step late.
@@ -69,9 +70,10 @@ class Canceller:
         return torch.fft.irfft(sum_, 2 * F.HOP)[:, F.HOP :]
 
     def _use(self):
-        """Makes the learned way ready for the loop."""
+        """Takes the way of the block before into use and makes the new one ready. The step between
+        gives the live version time to spread the work."""
         taps = torch.fft.irfft(self.way, SIZE)[..., :BLOCK].reshape(len(self.way), self.steps, F.HOP)
-        self.ready = torch.fft.rfft(taps, 2 * F.HOP)
+        self.ready, self.next = self.next, torch.fft.rfft(taps, 2 * F.HOP)
 
     def _learn(self):
         a = whitener(self.clean)
@@ -109,6 +111,7 @@ class Canceller:
             self.doubt[lost] = OPEN
             self.rest[lost] = 0
             self.ready[lost] = 0
+            self.next[lost] = 0
             self.after = torch.where(lost, self.before, self.after)
             self.back = torch.where(lost[:, None], 0.0, self.back)
             taken = block - self.back
