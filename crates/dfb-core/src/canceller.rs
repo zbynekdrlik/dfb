@@ -393,11 +393,24 @@ impl<G: PairGain> Canceller<G> {
             // One bad sample must not reach what is learned.
             block.fill(0.0);
         }
+        self.expect(block);
+        let fault = self.stft.process_hop_with(block, &self.back);
+        self.learn_from(block);
+        if !good {
+            block.fill(0.0);
+        }
+        // What really goes out, also when it is silence after a fault.
+        push(&mut self.sent, block);
+        if good { fault } else { Fault::Input }
+    }
+
+    /// Makes `back`, the part of this step that is expected to be the return.
+    fn expect(&mut self, block: &[f32]) {
         push(&mut self.mic, block);
         // Nothing comes back sooner than one step after it was sent.
-        let newest = self.sent.len() - hop;
+        let newest = self.sent.len() - block.len();
         self.convolver.push(&self.sent[newest..], &mut self.back);
-        for ((o, m), b) in self.without.iter_mut().zip(&*block).zip(&self.back) {
+        for ((o, m), b) in self.without.iter_mut().zip(block).zip(&self.back) {
             *o = m - b;
         }
         self.before += 0.05 * (power(block) - self.before) + NOTHING;
@@ -410,20 +423,17 @@ impl<G: PairGain> Canceller<G> {
             self.without.copy_from_slice(block);
         }
         push(&mut self.clean, &self.without);
-        let fault = self.stft.process_hop_with(block, &self.back);
-        push(&mut self.kept, block);
+    }
+
+    /// `kept` is what the network let through, one step late.
+    fn learn_from(&mut self, kept: &[f32]) {
+        push(&mut self.kept, kept);
         self.fresh += 1;
         if self.fresh == STEPS {
             self.fresh = 0;
             self.look();
         }
         self.learner.work();
-        if !good {
-            block.fill(0.0);
-        }
-        // What really goes out, also when it is silence after a fault.
-        push(&mut self.sent, block);
-        if good { fault } else { Fault::Input }
     }
 
     /// Takes the way from the last look into use and starts the next look.
@@ -459,5 +469,150 @@ impl<G: PairGain> Canceller<G> {
             h.fill(0.0);
         }
         (self.fresh, self.before, self.after) = (0, 0.0, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FrameGain;
+
+    struct Unused;
+    impl FrameGain for Unused {
+        fn gains(&mut self, _: &[f32], _: &mut [f32]) {}
+        fn reset(&mut self) {}
+    }
+    impl PairGain for Unused {
+        fn gains_and_shares(&mut self, _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32]) {}
+    }
+
+    fn noise(len: usize, mut s: u32) -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 8) as f32 / (1 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
+
+    /// The same sound at 96 kHz.
+    fn twice(x: &[f32]) -> Vec<f32> {
+        let half: Vec<f32> = (-16..16)
+            .map(|k| {
+                let t = std::f32::consts::PI * (k as f32 + 0.5);
+                t.sin() / t * (t / 32.0).cos().powi(2)
+            })
+            .collect();
+        (0..x.len() * 2)
+            .map(|n| {
+                if n % 2 == 0 {
+                    return x[n / 2];
+                }
+                let at = |k: usize| (n / 2 + k).checked_sub(15).and_then(|i| x.get(i));
+                (0..32).map(|k| half[k] * at(k).unwrap_or(&0.0)).sum()
+            })
+            .collect()
+    }
+
+    /// Syllables of a voice: overtones that glide, and hiss.
+    fn voice(len: usize) -> Vec<f32> {
+        let hiss = noise(len, 5);
+        let mut phase = 0.0f32;
+        (0..len)
+            .map(|n| {
+                let t = n as f32 / 48_000.0;
+                phase = (phase + 150.0 * (1.0 + 0.3 * (t * 4.0).sin()) / 48_000.0).fract();
+                let tones: f32 = (1..40)
+                    .map(|k| (std::f32::consts::TAU * phase * k as f32).sin() / k as f32)
+                    .sum();
+                let loud = (t * 9.0).sin().max(0.0);
+                (tones * loud + 0.05 * hiss[n]) * 0.05
+            })
+            .collect()
+    }
+
+    /// How far below the return the error of the prediction ends up, dB, when
+    /// the network is right about what the voice is. Read in the last quarter.
+    /// The rooms follow each other in equal parts of the time.
+    fn learned_db(voice: &[f32], rooms: &[&[f32]], hop: usize) -> f32 {
+        let mut c = Canceller::new(16 * hop, hop, Unused);
+        let mut hall = Convolver::new(hop);
+        let mut fourier = Fourier::new(2 * hop);
+        let mut enter = |room: &[f32], hall: &mut Convolver| {
+            for (taps, way) in room.chunks(hop).zip(hall.way.chunks_exact_mut(hop + 1)) {
+                fourier.time.fill(0.0);
+                for (t, r) in fourier.time.iter_mut().zip(taps) {
+                    *t = r / (2 * hop) as f32;
+                }
+                fourier.there(way);
+            }
+        };
+        // The voice one step ago, what went out one step ago, what returns now.
+        let (mut late, mut out, mut ret) = (vec![0.0; hop], vec![0.0; hop], vec![0.0; hop]);
+        let (mut all, mut wrong) = (0.0, 1e-20);
+        for (k, v) in voice.chunks_exact(hop).enumerate() {
+            if (k * hop).is_multiple_of(voice.len() / rooms.len()) {
+                enter(rooms[k * hop * rooms.len() / voice.len()], &mut hall);
+            }
+            hall.push(&out, &mut ret);
+            let mic: Vec<f32> = v.iter().zip(&ret).map(|(v, r)| v + r).collect();
+            c.expect(&mic);
+            if k * hop > voice.len() / 4 * 3 {
+                all += power(&ret);
+                wrong += ret
+                    .iter()
+                    .zip(&c.back)
+                    .map(|(r, b)| (r - b).powi(2))
+                    .sum::<f32>();
+            }
+            // The right answer of the network, one step late.
+            c.learn_from(&late);
+            push(&mut c.sent, &late);
+            out.copy_from_slice(&late);
+            late.copy_from_slice(v);
+        }
+        10.0 * (all / wrong).log10()
+    }
+
+    fn room() -> Vec<f32> {
+        noise(9_000, 3)
+            .iter()
+            .enumerate()
+            .map(|(n, r)| r * 0.05 * (-(n as f32) / 2_000.0).exp())
+            .collect()
+    }
+
+    #[test]
+    fn it_learns_at_96_khz_as_well_as_at_48() {
+        let (voice, room) = (voice(4 * 48_000), room());
+        let low = learned_db(&voice, &[&room], 64);
+        let room: Vec<f32> = twice(&room).iter().map(|r| r * 0.5).collect();
+        let high = learned_db(&twice(&voice), &[&room], 128);
+        println!("learned at 48 kHz {low:.1} dB, at 96 kHz {high:.1} dB");
+        assert!(low > 10.0 && high > low - 3.0, "{low} and {high} dB");
+    }
+
+    /// A held note whose return arrives upside down: nearly nothing is left of
+    /// both in the microphone, but the prediction is right.
+    #[test]
+    fn a_voice_and_its_return_that_cancel_each_other_are_no_mistake() {
+        let mut room = vec![0.0; 3_000];
+        room[1_000] = 0.9;
+        // One step in the network, one through the air.
+        let way = (1_000 + 2 * 64) as f32;
+        let mut voice = voice(4 * 48_000);
+        for (n, v) in voice[3 * 48_000..].iter_mut().enumerate() {
+            *v = 0.05 * (std::f32::consts::TAU * 20.5 / way * n as f32).sin();
+        }
+        let learned = learned_db(&voice, &[&room], 64);
+        assert!(learned > 15.0, "{learned} dB");
+    }
+
+    #[test]
+    fn it_learns_again_when_the_way_has_changed() {
+        let room = room();
+        let other: Vec<f32> = room.iter().map(|r| -r).collect();
+        let learned = learned_db(&voice(6 * 48_000), &[&room, &other], 64);
+        assert!(learned > 8.0, "{learned} dB");
     }
 }
