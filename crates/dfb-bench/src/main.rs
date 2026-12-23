@@ -73,8 +73,9 @@ enum Command {
     },
     /// Time of one step of 1.33 ms, for the 48 kHz and the 96 kHz version.
     Cpu {
+        /// A network alone (`net:<weights>`) is also timed at 96 kHz.
         #[arg(long)]
-        net: PathBuf,
+        processor: String,
         /// Seconds of sound for each version.
         #[arg(long, default_value_t = 60)]
         seconds: usize,
@@ -209,13 +210,7 @@ fn cases<'a>(bank: &'a [Room], clips: &'a [Vec<f32>], moving: bool) -> Vec<Case<
 }
 
 /// Milliseconds of each step on noise bursts, as in a real pause and song.
-fn step_times(
-    weights: &[u8],
-    window: usize,
-    hop: usize,
-    seconds: usize,
-) -> Result<Vec<f32>, Box<dyn Error>> {
-    let mut stft = Stft::new(window, hop, Network::load(weights)?);
+fn step_times(hop: usize, seconds: usize, mut step: impl FnMut(&mut [f32])) -> Vec<f32> {
     let mut state = 1u32;
     let mut block = vec![0.0f32; hop];
     let steps = seconds * 750;
@@ -231,10 +226,10 @@ fn step_times(
             *s = ((state >> 8) as f32 / (1 << 23) as f32 - 1.0) * size;
         }
         let start = Instant::now();
-        stft.process_hop(&mut block);
+        step(&mut block);
         times.push(start.elapsed().as_secs_f32() * 1000.0);
     }
-    Ok(times)
+    times
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -306,17 +301,29 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )?;
             }
         }
-        Command::Cpu { net, seconds } => {
-            let weights = std::fs::read(net)?;
-            for (rate, window, hop) in [(48, 1024, 64), (96, 2048, 128)] {
-                let times = step_times(&weights, window, hop, seconds)?;
+        Command::Cpu {
+            processor: name,
+            seconds,
+        } => {
+            let print = |rate: usize, times: &[f32]| {
                 let at = |share| quantile(times.iter().copied(), share);
                 println!(
-                    "{rate} kHz: median {:.3} ms, 99.9 % under {:.3} ms, longest {:.3} ms of 1.333 ms",
+                    "{rate} kHz: mean {:.3} ms, median {:.3} ms, 99 % under {:.3} ms, 99.9 % under {:.3} ms of 1.333 ms",
+                    times.iter().sum::<f32>() / times.len() as f32,
                     at(0.5),
-                    at(0.999),
-                    at(1.0)
+                    at(0.99),
+                    at(0.999)
                 );
+            };
+            let mut p = processor(&name)?.0();
+            print(48, &step_times(HOP, seconds, |b| p.process(b)));
+            if let Some(weights) = name.strip_prefix("net:") {
+                let net = Network::load(&std::fs::read(weights)?)?;
+                let mut stft = Stft::new(2048, 2 * HOP, net);
+                let step = |b: &mut [f32]| {
+                    stft.process_hop(b);
+                };
+                print(96, &step_times(2 * HOP, seconds, step));
             }
         }
         Command::Process {
