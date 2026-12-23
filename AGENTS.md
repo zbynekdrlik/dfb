@@ -23,6 +23,7 @@ cargo test --workspace                  # Rust
 cd training && uv run pytest            # Python; builds the benchmark too
 uv run python -m dfbtrain.voices fetch  # then prepare, then clips
 uv run python -m dfbtrain.fetch halls   # and singers; then dfbtrain.measured
+uv run python -m dfbtrain.stage fetch   # guitar and drums; then clips, public pieces for `harm`
 uv run python -m dfbtrain.rooms ~/data/dfb/rooms/test.dfir --count 100 --seed 900001
 uv run python -m dfbtrain.watch <name>  # training with a watch over the card; weights land in
                                         # ~/data/dfb/runs/<name>, a file <name>.stop there ends it
@@ -31,6 +32,7 @@ cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
 # with the canceller, for a network with two inputs: `live:<weights>`
 # `harm` must pass before any gain counts
 cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
+#   and the same with ~/data/dfb/bench/stage-valid
 ```
 
 ## Rules
@@ -42,6 +44,8 @@ cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/ow
 - The network is no gate: stage sound and pauses stay as they are (owner, 22.12.2026). Limits of `harm`: voice 0.5 dB, pauses 1 dB. `~/data/dfb/own` holds passages of our own microphones and never leaves this machine.
 - `useful` in the score is what the hall hears: how much louder the voice comes out of the loudspeaker just before the ringing point. A processing that only turns down scores zero.
 - **No training on dev1**, not even a short one (owner, 23.12.2026). Twice within a day its graphics card fell off the bus during our training and the whole machine had to be restarted, with everybody's work on it. Tests and the benchmark on the processor may run there.
+- On dev2 a training runs only inside a pause that the project using its card has confirmed, the short test included, and with an end (`--minutes`).
+- What the network must leave alone belongs into the target of the training: stage sound, room, held notes. Only the expected return tells feedback from a held note.
 - **The quality of the network comes first** (owner, 23.12.2026). The training is not made smaller or changed to fit a computer; the computer is freed for it, by agreement with the projects that use it.
 - The FOH PC is only read until stage 4. Changes in a Live set go through fohmixer.
 - The version is in `Cargo.toml` (`workspace.package`) and `training/pyproject.toml`; both are the same.
