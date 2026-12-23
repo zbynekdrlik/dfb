@@ -7,7 +7,8 @@ network that never heard its own mistakes come back would fail there. A part is 
 working gain, where the right thing to do is to leave the voice alone.
 
 With `--return` the network also hears what the canceller expects to return, and learns how much of
-it to take away. The canceller in turn learns only from what the network took away.
+it to take away. The canceller in turn learns only from what the network took away. Its loops (`PAIR`)
+are only those it will meet: the canceller always runs.
 
 A run that was interrupted goes on from its last checkpoint when it is started again. When its `--minutes`
 are over, or a file `<name>.stop` appears beside its folder, it saves the step it is at and ends.
@@ -56,6 +57,14 @@ ALONE = {
     "bare": Kind((-8.0, 8.0), net=False, canceller=False, share=0.1),
     "alone": Kind((0.0, 14.0), net=True, canceller=False, share=0.6),
     "normal": Kind((-12.0, -2.0), net=True, canceller=False, share=0.3),
+}
+#: For a network that hears the return, as it is used: the canceller always runs. A howl without any
+#: expected return would teach it to take away held notes on sight. `apart` is a microphone that the
+#: loudspeakers do not reach, where the canceller finds a return in a held note that is none.
+PAIR = {
+    "both": Kind((2.0, 20.0), net=True, canceller=True, share=0.55),
+    "normal": Kind((-12.0, -2.0), net=True, canceller=True, share=0.3),
+    "apart": Kind((-60.0, -25.0), net=True, canceller=True, share=0.15),
 }
 #: How far the canceller trusts the way to stay, from quick to slow.
 STAYS = (0.99, 0.9995)
@@ -178,7 +187,8 @@ def main(argv=None):
     only.add_argument("--alone", action="store_true", help="no canceller in any loop")
     only.add_argument("--return", dest="pair", action="store_true", help="hears the expected return too")
     args = ap.parse_args(argv)
-    kinds = ALONE if args.alone else KINDS
+    kinds = ALONE if args.alone else PAIR if args.pair else KINDS
+    first = next(iter(kinds))
 
     device = torch.device(args.device)
     out = HOME / "runs" / args.name
@@ -205,7 +215,7 @@ def main(argv=None):
 
     started = time.time()
     while pool.filled < min(2 * args.loops, args.pool):
-        fill(pool, material, steady, args.loops, kinds["bare"])
+        fill(pool, material, steady, args.loops, kinds[first])
     print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
     saved, stop = out / "checkpoint.pt", out.with_name(f"{args.name}.stop")
     if not args.init and not saved.exists():
@@ -235,7 +245,7 @@ def main(argv=None):
 
     for step in range(done + 1, args.steps + 1):
         if step % REFILL == 0:
-            names = list(kinds) if step > args.inside else ["bare"]
+            names = list(kinds) if step > args.inside else [first]
             name = rng.choices(names, [kinds[n].share for n in names])[0]
             fill(pool, material, steady, args.loops, kinds[name])
         mic, target, back = pool.draw(args.batch, device)

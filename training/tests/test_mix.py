@@ -90,6 +90,16 @@ def test_target_is_everything_the_microphone_hears_without_the_pa(material, monk
     assert (likeness > 0.999).all(), likeness
 
 
+def test_a_network_that_hears_the_return_learns_what_it_will_meet(material):
+    """The canceller runs in every loop, and in some of them nothing comes back."""
+    assert all(kind.canceller and kind.net for kind in train.PAIR.values())
+    assert sum(kind.share for kind in train.PAIR.values()) == pytest.approx(1)
+    b = material.batch(4, train.PAIR["apart"].gain_db)
+    mic, _ = train.heard(b, train.PAIR["apart"], VoiceNet(8, 2))
+    added = (mic - b.source).std(1) / b.source.std(1)
+    assert (added < 0.1).all(), added
+
+
 def test_levels_and_distances_of_the_material(material):
     b = material.batch(48, (-8, 8))
     assert b.source.shape == (48, mix.SAMPLES)
