@@ -32,9 +32,9 @@ def setting(bank, gain, delay, walk=0.0):
 
 
 @pytest.mark.parametrize("walk", [0.0, 1.0])
-@pytest.mark.parametrize("with_net", [False, True])
+@pytest.mark.parametrize("inputs", [0, 1, 2])
 @pytest.mark.parametrize("cancel", [False, True])
-def test_gpu_loop_equals_rust_loop(bench, tmp_path, with_net, walk, cancel):
+def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel):
     rooms.make_bank(tmp_path / "bank.dfir", 2, seed=8)
     bank = rooms.read_bank(tmp_path / "bank.dfir")
     n = 48_000
@@ -42,7 +42,7 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, with_net, walk, cancel):
     x[:, 20_000:30_000] = 0
     gain, delay = [-4.0, -9.0], [200, 1111]
     torch.manual_seed(2)
-    net = VoiceNet(16) if with_net else None
+    net = VoiceNet(16, inputs) if inputs else None
     inner = "none"
     if net:
         # Gains near one, so that the loop is felt.
@@ -50,7 +50,7 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, with_net, walk, cancel):
         (tmp_path / "net.dfnn").write_bytes(export.pack(net, {}))
         inner = f"net:{tmp_path / 'net.dfnn'}"
     stays = torch.full((2,), 0.99) if cancel else None
-    got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net, stays, raw=True).numpy()
+    got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net, stays)[0].numpy()
     if cancel:
         inner = f"cancel=6144,0.99+{inner}"
     for k in range(2):
@@ -66,7 +66,7 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, with_net, walk, cancel):
 def test_a_loop_above_the_limit_howls_and_one_below_does_not():
     bank = np.stack([rooms.make_room(np.random.default_rng(4))] * 2).astype(np.float32)
     x = torch.randn(2, 96_000) * 1e-3
-    mic = loop.run(x, setting(bank, [-3.0, 4.0], [500, 500]))
+    mic, _ = loop.run(x, setting(bank, [-3.0, 4.0], [500, 500]))
     late = mic[:, -9600:].std(1)
     assert late[0] < 0.01 and late[1] > 0.1
 

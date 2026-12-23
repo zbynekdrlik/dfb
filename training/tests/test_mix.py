@@ -76,9 +76,10 @@ def test_lost_voice_costs_more_than_left_noise():
 def test_pool_keeps_quiet_voices_precise():
     pool = train.Pool(4)
     x = torch.randn(3, mix.SAMPLES) * 1e-4
-    pool.add(x, x * 0.5)
-    mic, target = pool.draw(2, torch.device("cpu"))
+    pool.add(x, x * 0.5, x * 2)
+    mic, target, back = pool.draw(2, torch.device("cpu"))
     assert pool.filled == 3
+    assert (back.std(1) / mic.std(1) - 2).abs().max() < 1e-3
     ratio = mic.std(1) / target.std(1)
     assert (ratio - 2).abs().max() < 1e-3
 
@@ -87,7 +88,7 @@ def test_a_few_steps_make_the_network_better(material):
     torch.manual_seed(0)
     window = torch.tensor(F.windows()[0], dtype=torch.float32)
     b = material.batch(4, (-8, 0))
-    mic = loop.run(b.source[:, :48_000], b.setting)[:, 24_000:]
+    mic = loop.run(b.source[:, :48_000], b.setting)[0][:, 24_000:]
     net = VoiceNet(16)
     optimiser = torch.optim.AdamW(net.parameters(), 1e-2)
     values = []
@@ -107,7 +108,29 @@ def test_the_rate_goes_up_and_then_down():
     assert share[5:] == sorted(share[5:], reverse=True)
 
 
-def test_an_interrupted_run_goes_on(tmp_path, monkeypatch, capsys):
+def test_a_network_learns_which_prediction_to_trust():
+    """Half of the predictions are the return that is there, the others are far too loud to be it."""
+    torch.manual_seed(0)
+    window = torch.tensor(F.windows()[0], dtype=torch.float32)
+    voice, wrong, other = torch.randn(3, 8, 24_000) * 0.05
+    good = (torch.arange(8) % 2 == 0)[:, None]
+    mic = voice + torch.where(good, wrong, 0.0)
+    back = torch.where(good, wrong, other * 3)
+    net = VoiceNet(16, 2)
+    optimiser = torch.optim.AdamW(net.parameters(), 1e-2)
+    for _ in range(60):
+        loss = train.loss_of(net, mic, voice, window, back=back)
+        optimiser.zero_grad()
+        loss.backward()
+        optimiser.step()
+    with torch.no_grad():
+        shares = net(*(F.power_of(F.spectra(x, window), window) for x in (mic, back)))[1][:, 100:]
+    trusted, rest = shares[good[:, 0]].mean(), shares[~good[:, 0]].mean()
+    assert trusted > 0.7 and trusted > rest + 0.3
+
+
+@pytest.mark.parametrize("kind", ["--alone", "--return"])
+def test_an_interrupted_run_goes_on(tmp_path, monkeypatch, capsys, kind):
     rng = np.random.default_rng(0)
     for part in ("train", "valid"):
         (tmp_path / "voices" / part).mkdir(parents=True)
@@ -119,7 +142,7 @@ def test_an_interrupted_run_goes_on(tmp_path, monkeypatch, capsys):
     for module in (mix, train):
         monkeypatch.setattr(module, "SAMPLES", 24_000)
     command = ["run", "--device", "cpu", "--hidden", "8", "--batch", "2", "--loops", "4", "--pool", "8"]
-    command += ["--every", "2", "--inside", "0", "--rooms", "", "--alone"]
+    command += ["--every", "2", "--inside", "0", "--rooms", "", kind]
     train.main([*command, "--steps", "2"])
     first = (tmp_path / "runs" / "run" / "last.dfnn").read_bytes()
     train.main([*command, "--steps", "4"])

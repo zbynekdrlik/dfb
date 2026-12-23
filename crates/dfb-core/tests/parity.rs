@@ -1,7 +1,7 @@
 //! The network in Rust does what the one in Python was trained to do.
 //! The files in `data` come from `python -m dfbtrain.export <folder>`.
 
-use dfb_core::{Fault, FrameGain, Network, Stft};
+use dfb_core::{Fault, FrameGain, Network, PairGain, Stft};
 
 const WEIGHTS: &[u8] = include_bytes!("data/small.dfnn");
 
@@ -48,6 +48,60 @@ fn rust_equals_python() {
         spread.1 - spread.0 > 0.1,
         "the gains hardly move: {spread:?}"
     );
+}
+
+/// Remembers gains and shares.
+struct PairSpy(Network, Vec<(Vec<f32>, Vec<f32>)>);
+
+impl FrameGain for PairSpy {
+    fn gains(&mut self, power: &[f32], out: &mut [f32]) {
+        self.0.gains(power, out);
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+impl PairGain for PairSpy {
+    fn gains_and_shares(&mut self, p: &[f32], b: &[f32], g: &mut [f32], s: &mut [f32]) {
+        self.0.gains_and_shares(p, b, g, s);
+        self.1.push((g.to_vec(), s.to_vec()));
+    }
+}
+
+#[test]
+fn rust_equals_python_with_the_expected_return() {
+    let sound = numbers(include_bytes!("data/sound.f32"));
+    let back = numbers(include_bytes!("data/back.f32"));
+    let gains = numbers(include_bytes!("data/pair-gains.f32"));
+    let shares = numbers(include_bytes!("data/pair-shares.f32"));
+    let net = Network::load(include_bytes!("data/pair.dfnn")).unwrap();
+    assert!(net.hears_return());
+    let mut stft = Stft::new(1024, 64, PairSpy(net, Vec::new()));
+    for (block, back) in sound
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(back.as_chunks::<64>().0)
+    {
+        assert_eq!(stft.process_hop_with(&mut block.clone(), back), Fault::None);
+    }
+    let wanted = gains
+        .as_chunks::<513>()
+        .0
+        .iter()
+        .zip(shares.as_chunks::<513>().0);
+    for (k, (want_g, want_s)) in wanted.enumerate() {
+        let (g, s) = &stft.gain().1[k * 10];
+        for (got, want) in g.iter().zip(want_g).chain(s.iter().zip(want_s)) {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "step {}: {got} instead of {want}",
+                k * 10
+            );
+        }
+    }
+    assert_ne!(gains, shares);
 }
 
 #[test]

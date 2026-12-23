@@ -70,3 +70,21 @@ def test_export_round_trip(net):
     assert about == {"score": 1.5}
     x = sound(0.3)
     np.testing.assert_allclose(gains(other, x), gains(net, x), atol=1e-7)
+
+
+def test_a_new_second_input_changes_nothing_at_first(net):
+    pair = net.with_return()
+    power, back = (F.power_of(F.spectra(sound(0.5, seed), WINDOW), WINDOW) for seed in (0, 1))
+    with torch.no_grad():
+        gains, shares = pair(power, back)
+        assert (gains - net(power)).abs().max() < 1e-6
+        assert shares.max() < 0.06
+        # Step by step the same, with and without a prediction.
+        for given in (back, None):
+            whole, state = pair(power, given), pair.start(1, "cpu")
+            for k in range(power.shape[1]):
+                one, state = pair.step(power[:, k], state, None if given is None else given[:, k])
+                for o, w in zip(one, whole):
+                    assert (o[0] - w[0, k]).abs().max() < 1e-4
+    again, _ = export.unpack(export.pack(pair, {}))
+    assert again.inputs == 2 and torch.equal(again.out.weight, pair.out.weight)

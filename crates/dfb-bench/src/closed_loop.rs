@@ -6,12 +6,23 @@ use crate::{HOP, fir::PartitionedFir, from_db, rms, room::Room};
 /// [`HOP`] samples.
 pub trait Processor: Send {
     fn process(&mut self, block: &mut [f32]);
+    /// `back` is the return a canceller expects in this step. Whoever has no
+    /// opinion on it takes all of it away.
+    fn process_with(&mut self, block: &mut [f32], back: &[f32]) {
+        for (b, r) in block.iter_mut().zip(back) {
+            *b -= r;
+        }
+        self.process(block);
+    }
     fn reset(&mut self);
 }
 
 impl<P: Processor + ?Sized> Processor for Box<P> {
     fn process(&mut self, block: &mut [f32]) {
         (**self).process(block);
+    }
+    fn process_with(&mut self, block: &mut [f32], back: &[f32]) {
+        (**self).process_with(block, back);
     }
     fn reset(&mut self) {
         (**self).reset();

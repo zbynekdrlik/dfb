@@ -1,7 +1,7 @@
 """The canceller of `crates/dfb-bench/src/canceller.rs` for many loops at once.
 
 It learns the way from the plug-in's own output through the PA and the hall back to the microphone
-and takes the predicted return away. The network is trained behind it, on what it leaves.
+and hands the predicted return to what comes behind it: `inner(block, back)`.
 """
 
 import math
@@ -88,7 +88,8 @@ class Canceller:
 
     def __call__(self, block):
         self.mic = torch.cat([self.mic[:, F.HOP :], block], 1)
-        taken = block - self._back()
+        self.back = self._back()
+        taken = block - self.back
         self.before += 0.05 * ((block**2).sum(1) - self.before)
         self.after += 0.05 * ((taken**2).sum(1) - self.after)
         # The prediction makes it worse: the way has changed. Start again.
@@ -99,9 +100,10 @@ class Canceller:
             self.rest[lost] = 0
             self.ready[lost] = 0
             self.after = torch.where(lost, self.before, self.after)
-            taken = torch.where(lost[:, None], block, taken)
+            self.back = torch.where(lost[:, None], 0.0, self.back)
+            taken = block - self.back
         self.clean = torch.cat([self.clean[:, F.HOP :], taken], 1)
-        out = self.inner(taken)
+        out = self.inner(block, self.back)
         self.count += 1
         if self.count % (BLOCK // F.HOP) == 0:
             self._learn()

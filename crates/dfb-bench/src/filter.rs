@@ -18,6 +18,16 @@ impl Processor for VoiceFilter {
     fn process(&mut self, block: &mut [f32]) {
         self.0.process_hop(block);
     }
+    fn process_with(&mut self, block: &mut [f32], back: &[f32]) {
+        if self.0.gain().hears_return() {
+            self.0.process_hop_with(block, back);
+        } else {
+            for (b, r) in block.iter_mut().zip(back) {
+                *b -= r;
+            }
+            self.0.process_hop(block);
+        }
+    }
     fn reset(&mut self) {
         self.0.reset();
     }

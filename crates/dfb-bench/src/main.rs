@@ -111,22 +111,28 @@ type Make = Box<dyn Fn() -> Box<dyn Processor> + Sync>;
 /// A maker of processors and the delay they add, in samples.
 fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
     if let Some((front, inner)) = name.split_once('+') {
-        // `cancel` or `guided`, with `=<taps>,<stays>` for experiments.
+        // `cancel` or `judged`, with `=<taps>,<stays>` for experiments.
         let (kind, values) = front.split_once('=').unwrap_or((front, ""));
-        let guided = match kind {
+        let judged = match kind {
             "cancel" => false,
-            "guided" => true,
+            "judged" => true,
             _ => return Err(format!("unknown processor `{name}`").into()),
         };
-        let mut s = Settings {
-            guided,
-            ..Settings::default()
-        };
+        let mut s = Settings::default();
         if let Some((taps, stays)) = values.split_once(',') {
             (s.taps, s.stays) = (taps.parse()?, stays.parse()?);
         }
         let (make, delay) = processor(inner)?;
-        return Ok((Box::new(move || Box::new(Canceller::new(make(), s))), delay));
+        return Ok((
+            Box::new(move || {
+                Box::new(if judged {
+                    Canceller::judged(make(), make(), s)
+                } else {
+                    Canceller::new(make(), s)
+                })
+            }),
+            delay,
+        ));
     }
     match name.split_once(':') {
         None if name == "none" => Ok((Box::new(|| Box::new(Nothing)), 0)),

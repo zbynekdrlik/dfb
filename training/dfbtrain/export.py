@@ -35,7 +35,8 @@ def pack(net, about):
         tensors.append({"name": name, "shape": list(value.shape), "at": at})
         numbers.append(value.tobytes())
         at += value.size
-    head = {"about": about, "hidden": net.hidden, "setup": SETUP, "edges": F.band_edges().tolist()}
+    head = {"about": about, "hidden": net.hidden, "inputs": net.inputs, "setup": SETUP}
+    head["edges"] = F.band_edges().tolist()
     text = json.dumps(head | {"tensors": tensors}).encode()
     return MAGIC + struct.pack("<I", len(text)) + text + b"".join(numbers)
 
@@ -47,7 +48,7 @@ def unpack(data):
     length = struct.unpack("<I", data[5:9])[0]
     head = json.loads(data[9 : 9 + length])
     numbers = np.frombuffer(data, "<f4", offset=9 + length)
-    net = VoiceNet(head["hidden"])
+    net = VoiceNet(head["hidden"], head.get("inputs", 1))
     state = {
         t["name"]: torch.tensor(numbers[t["at"] : t["at"] + int(np.prod(t["shape"]))].reshape(t["shape"]))
         for t in head["tensors"]
@@ -69,6 +70,16 @@ def fixture(folder):
     (folder / "small.dfnn").write_bytes(pack(net, {"note": "random weights for the parity test"}))
     (folder / "sound.f32").write_bytes(x[0].numpy().astype("<f4").tobytes())
     (folder / "gains.f32").write_bytes(gains[::10].numpy().astype("<f4").tobytes())
+
+    # The same with a second input: the sound itself, later and quieter.
+    pair = VoiceNet(16, 2)
+    back = torch.nn.functional.pad(x, (500, 0))[:, :n] * 0.3
+    with torch.no_grad():
+        both = pair(*(F.power_of(F.spectra(s, window), window) for s in (x, back)))
+    (folder / "pair.dfnn").write_bytes(pack(pair, {"note": "random weights for the parity test"}))
+    (folder / "back.f32").write_bytes(back[0].numpy().astype("<f4").tobytes())
+    for name, values in zip(("pair-gains", "pair-shares"), both):
+        (folder / f"{name}.f32").write_bytes(values[0, ::10].numpy().astype("<f4").tobytes())
 
 
 if __name__ == "__main__":

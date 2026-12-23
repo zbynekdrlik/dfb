@@ -33,17 +33,35 @@ class Streaming:
         self.analysis = torch.tensor(a, dtype=torch.float32, device=device)
         self.synthesis = torch.tensor(s, dtype=torch.float32, device=device)
         self.input = torch.zeros(batch, F.N_FFT, device=device)
+        self.expected = torch.zeros(batch, F.N_FFT, device=device)
         self.tail = torch.zeros(batch, F.HOP, device=device)
         self.state = net.start(batch, device)
 
-    def __call__(self, block):
+    def __call__(self, block, back=None):
+        """`back` is what a canceller expects to return in this step. A network with one input gets
+        the microphone without it."""
+        if back is not None and self.net.inputs == 1:
+            block, back = block - back, None
         self.input = torch.cat([self.input[:, F.HOP :], block], 1)
         spectrum = torch.fft.rfft(self.input * self.analysis)
-        gains, self.state = self.net.step(F.power_of(spectrum, self.analysis), self.state)
+        power = F.power_of(spectrum, self.analysis)
+        if back is None:
+            gains, self.state = self.net.step(power, self.state)
+            gains = gains if self.net.inputs == 1 else gains[0]
+        else:
+            self.expected = torch.cat([self.expected[:, F.HOP :], back], 1)
+            wrong = torch.fft.rfft(self.expected * self.analysis)
+            both = self.net.step(power, self.state, F.power_of(wrong, self.analysis))
+            (gains, shares), self.state = both
+            spectrum = spectrum - shares * wrong
         last = torch.fft.irfft(spectrum * gains, F.N_FFT)[:, -2 * F.HOP :] * self.synthesis
         out = self.tail + last[:, : F.HOP]
         self.tail = last[:, F.HOP :]
         return out
+
+
+def _nothing(block, back=None):
+    return block if back is None else block - back
 
 
 def _share(seconds):
@@ -80,9 +98,9 @@ class Channel:
 
 
 @torch.no_grad()
-def run(source, setting, net=None, stays=None, raw=False):
-    """What the network hears, (batch, samples), with `net` or nothing in the channel. With `stays`,
-    one value for each loop, a canceller comes first; `raw` gives the microphone before it."""
+def run(source, setting, net=None, stays=None):
+    """The microphone, (batch, samples), with `net` or nothing in the channel, and the return a
+    canceller expected in it. The canceller is there with `stays`, one value for each loop."""
     batch, samples = source.shape
     hop, device = F.HOP, source.device
     steps = samples // hop
@@ -100,13 +118,14 @@ def run(source, setting, net=None, stays=None, raw=False):
     speaker = torch.zeros(batch, longest + samples, device=device)
     rows = torch.arange(batch, device=device)[:, None]
     reach = torch.arange(-hop, hop, device=device)[None] + longest - setting.delay[:, None]
-    process = Streaming(net, batch, device) if net is not None else lambda x: x
+    process = Streaming(net, batch, device) if net is not None else _nothing
     canceller = Canceller(process, stays) if stays is not None else None
     process = canceller or process
     channel = Channel(setting.channel_db)
     ramp = torch.linspace(0, 1, steps, device=device)[:, None]
     gains = 10 ** ((setting.gain_db[:, 0] + ramp * (setting.gain_db[:, 1] - setting.gain_db[:, 0])) / 20)
     mic = torch.zeros(batch, steps * hop, device=device)
+    expected = torch.zeros_like(mic)
 
     for k in range(steps):
         at = k * hop
@@ -119,6 +138,8 @@ def run(source, setting, net=None, stays=None, raw=False):
         back = torch.fft.irfft(back, 2 * hop)[:, hop:]
         block = (source[:, at : at + hop] + back).clamp(-1, 1)
         out = channel(process(block))
-        mic[:, at : at + hop] = block if canceller is None or raw else canceller.clean[:, -hop:]
+        mic[:, at : at + hop] = block
+        if canceller is not None:
+            expected[:, at : at + hop] = canceller.back
         speaker[:, longest + at : longest + at + hop] = torch.tanh(out * gains[k, :, None])
-    return mic
+    return mic, expected

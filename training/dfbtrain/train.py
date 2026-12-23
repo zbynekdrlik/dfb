@@ -1,10 +1,13 @@
 """Trains the network inside the loop it will work in.
 
-A pool of examples is refilled all the time from four kinds of loops (`KINDS`). At the start every
+A pool of examples is refilled all the time from several kinds of loops (`KINDS`). At the start every
 microphone signal comes from a loop without processing. After `--inside` steps most come from loops
-that hold the present network itself, behind the canceller, at gains where only a working pair keeps
-the loop quiet. A network that never heard its own mistakes come back would fail there. A quarter is
-made at today's working gain, where the right thing to do is to leave the voice alone.
+that hold the present network itself, at gains where only a working one keeps the loop quiet. A
+network that never heard its own mistakes come back would fail there. A part is made at today's
+working gain, where the right thing to do is to leave the voice alone.
+
+With `--return` the network also hears what the canceller expects to return, and learns how much of
+it to take away.
 
 A run that was interrupted goes on from its last checkpoint when it is started again.
 """
@@ -60,63 +63,79 @@ STAYS = (0.99, 0.9995)
 LOOPS, REFILL = 512, 64
 
 
-def loss_of(net, mic, target, window, lost=2.0):
-    """Difference of the compressed magnitudes. Lost voice counts `lost` times as much."""
+def loss_of(net, mic, target, window, lost=2.0, back=None):
+    """Difference of the compressed magnitudes. Lost voice counts `lost` times as much. `back` is the
+    expected return for a network that hears it."""
     scale = 1 / target.std(1).clamp(min=1e-4)[:, None]
     heard, voice = F.spectra(mic, window), F.spectra(target * scale, window).abs()
-    gains = net(F.power_of(heard, window))
-    size = heard.abs() * scale[..., None]
+    if back is None:
+        gains = net(F.power_of(heard, window))
+    else:
+        wrong = F.spectra(back, window)
+        gains, shares = net(F.power_of(heard, window), F.power_of(wrong, window))
+        heard = heard - shares * wrong
+    # Not `abs`: its slope at zero is not a number.
+    size = (heard.real**2 + heard.imag**2 + 1e-20).sqrt() * scale[..., None]
     got, want = (gains * size + 1e-6) ** 0.3, (voice + 1e-6) ** 0.3
     weight = torch.where(got < want, lost, 1.0)
     return (weight * (got - want) ** 2).mean()
 
 
 class Pool:
-    """Microphone signals with their dry voices, kept in main memory as 16-bit numbers."""
+    """Microphone signals, their targets and expected returns, in main memory as 16-bit numbers."""
 
     def __init__(self, size):
         self.mic = torch.zeros(size, SAMPLES, dtype=torch.int16)
         self.target = torch.zeros(size, SAMPLES, dtype=torch.int16)
+        self.back = torch.zeros(size, SAMPLES, dtype=torch.int16)
         self.filled = self.next = 0
 
-    def add(self, mic, target):
+    def add(self, mic, target, back):
         # Scaled up together, so that a quiet voice keeps its precision.
-        top = torch.maximum(mic.abs().amax(1), target.abs().amax(1)).clamp(min=1e-5)[:, None]
+        top = torch.stack([x.abs().amax(1) for x in (mic, target, back)]).amax(0)
+        top = top.clamp(min=1e-5)[:, None]
         where = (torch.arange(len(mic)) + self.next) % len(self.mic)
-        self.mic[where] = (mic / top * 32767).round().short().cpu()
-        self.target[where] = (target / top * 32767).round().short().cpu()
+        for kept, x in ((self.mic, mic), (self.target, target), (self.back, back)):
+            kept[where] = (x / top * 32767).round().short().cpu()
         self.next = int(where[-1] + 1) % len(self.mic)
         self.filled = min(self.filled + len(mic), len(self.mic))
 
     def draw(self, n, device):
         pick = torch.randint(0, self.filled, (n,))
-        both = [x[pick].to(device, non_blocking=True).float() / 32767 for x in (self.mic, self.target)]
+        kept = (self.mic, self.target, self.back)
+        drawn = [x[pick].to(device, non_blocking=True).float() / 32767 for x in kept]
         # A random level again: the network must not learn from it.
         level = 10 ** ((torch.rand(n, 1, device=device) * 40 - 40) / 20)
-        return both[0] * level, both[1] * level
+        return [x * level for x in drawn]
 
 
 def heard(batch, kind, net):
-    """What the network hears in the loops of a batch."""
+    """What the network hears in the loops of a batch: the microphone and the expected return. A
+    network with one input gets the microphone without that return, and zeros."""
     stays = None
     if kind.canceller:
         # Even steps on a logarithmic scale of 1 - stays.
         slow, quick = math.log(1 - STAYS[1]), math.log(1 - STAYS[0])
         stays = 1 - torch.exp(torch.linspace(slow, quick, len(batch.target), device=batch.target.device))
-    return loop.run(batch.source, batch.setting, net if kind.net else None, stays)
+    mic, back = loop.run(batch.source, batch.setting, net if kind.net else None, stays)
+    return (mic, back) if net.inputs == 2 else (mic - back, torch.zeros_like(back))
 
 
 def fill(pool, material, net, n, kind):
     b = material.batch(n, kind.gain_db)
-    pool.add(heard(b, kind, net), b.target)
+    mic, back = heard(b, kind, net)
+    pool.add(mic, b.target, back)
 
 
 @torch.no_grad()
 def input_statistics(net, pool, window, device):
     seen = []
     for _ in range(8):
-        power = F.power_of(F.spectra(pool.draw(16, device)[0], window), window)
-        seen.append(F.network_input(net.bands, power, F.running_level(F.loudness(power))).flatten(0, 1))
+        mic, _, back = pool.draw(16, device)
+        power, wrong = (F.power_of(F.spectra(x, window), window) for x in (mic, back))
+        level = F.running_level(F.loudness(power))
+        parts = [F.network_input(net.bands, p, level) for p in (power, wrong)[: net.inputs]]
+        seen.append(torch.cat(parts, -1).flatten(0, 1))
     seen = torch.cat(seen)
     net.mean.copy_(seen.mean(0))
     net.scale.copy_(1 / seen.std(0).clamp(min=1))
@@ -147,7 +166,9 @@ def main(argv=None):
     ap.add_argument("--loops", type=int, default=LOOPS, help="loops made at once")
     ap.add_argument("--every", type=int, default=1000, help="steps between checks and checkpoints")
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--alone", action="store_true", help="no canceller in any loop")
+    only = ap.add_mutually_exclusive_group()
+    only.add_argument("--alone", action="store_true", help="no canceller in any loop")
+    only.add_argument("--return", dest="pair", action="store_true", help="hears the expected return too")
     args = ap.parse_args(argv)
     kinds = ALONE if args.alone else KINDS
 
@@ -166,15 +187,17 @@ def main(argv=None):
     pool, held = Pool(args.pool), {}
     for name, kind in kinds.items():
         held[name] = checks.batch(min(64, args.loops), kind.gain_db)
-    net = export.unpack(args.init.read_bytes())[0] if args.init else VoiceNet(args.hidden)
+    net = export.unpack(args.init.read_bytes())[0] if args.init else VoiceNet(args.hidden, 1 + args.pair)
+    if args.pair and net.inputs == 1:
+        net = net.with_return()
     net.to(device)
     # A slow average of the weights is steadier than the weights themselves.
-    steady = VoiceNet(net.hidden).to(device)
+    steady = VoiceNet(net.hidden, net.inputs).to(device)
     steady.load_state_dict(net.state_dict())
 
     started = time.time()
     while pool.filled < min(2 * args.loops, args.pool):
-        fill(pool, material, None, args.loops, kinds["bare"])
+        fill(pool, material, steady, args.loops, kinds["bare"])
     print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
     saved = out / "checkpoint.pt"
     if not args.init and not saved.exists():
@@ -205,8 +228,8 @@ def main(argv=None):
             names = list(kinds) if step > args.inside else ["bare"]
             name = rng.choices(names, [kinds[n].share for n in names])[0]
             fill(pool, material, steady, args.loops, kinds[name])
-        mic, target = pool.draw(args.batch, device)
-        loss = loss_of(net, mic, target, window, args.lost)
+        mic, target, back = pool.draw(args.batch, device)
+        loss = loss_of(net, mic, target, window, args.lost, back if args.pair else None)
         for group in optimiser.param_groups:
             group["lr"] = args.rate * share_of_rate(step / args.steps)
         optimiser.zero_grad(set_to_none=True)
@@ -225,8 +248,12 @@ def main(argv=None):
             }
             with torch.no_grad():
                 for name, b in held.items():
-                    parts = zip(heard(b, kinds[name], steady).split(32), b.target.split(32))
-                    values = [loss_of(steady, m, v, window, args.lost).item() for m, v in parts]
+                    mic, back = heard(b, kinds[name], steady)
+                    parts = zip(mic.split(32), b.target.split(32), back.split(32))
+                    values = [
+                        loss_of(steady, m, v, window, args.lost, r if args.pair else None).item()
+                        for m, v, r in parts
+                    ]
                     row[name] = round(sum(values) / len(values), 5)
             print(json.dumps(row), flush=True)
             total, count = 0.0, 0

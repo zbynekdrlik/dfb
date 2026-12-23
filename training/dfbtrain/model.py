@@ -1,4 +1,8 @@
-"""The network: a gain for each band, from the present and the past only."""
+"""The network: a gain for each band, from the present and the past only.
+
+With two inputs it also hears what a canceller expects to return from the PA, and gives for each
+band the share of that prediction to take away before the gain.
+"""
 
 import torch
 from torch import nn
@@ -7,37 +11,66 @@ from dfbtrain import features as F
 
 
 class VoiceNet(nn.Module):
-    def __init__(self, hidden=256):
+    def __init__(self, hidden=256, inputs=1):
         super().__init__()
-        self.hidden = hidden
+        self.hidden, self.inputs = hidden, inputs
+        wide = inputs * F.BANDS
         self.bands = F.Bands()
-        self.register_buffer("mean", torch.full((F.BANDS,), -40.0))
-        self.register_buffer("scale", torch.full((F.BANDS,), 1 / 20))
-        self.into = nn.Linear(F.BANDS, hidden)
+        self.register_buffer("mean", torch.full((wide,), -40.0))
+        self.register_buffer("scale", torch.full((wide,), 1 / 20))
+        self.into = nn.Linear(wide, hidden)
         self.first = nn.GRU(hidden, hidden, batch_first=True)
         self.second = nn.GRU(hidden, hidden, batch_first=True)
-        self.out = nn.Linear(2 * hidden, F.BANDS)
+        self.out = nn.Linear(2 * hidden, wide)
 
     def _gains(self, seen, a=None, b=None):
         x = torch.relu(self.into((seen - self.mean) * self.scale))
         one, a = self.first(x, a)
         two, b = self.second(one, b)
-        return self.bands.gains(torch.sigmoid(self.out(torch.cat([one, two], -1)))), a, b
+        out = torch.sigmoid(self.out(torch.cat([one, two], -1)))
+        return [self.bands.gains(o) for o in out.split(F.BANDS, -1)], a, b
 
-    def forward(self, power):
-        """Gains for whole recordings: (batch, steps, bins) in and out."""
+    def _look(self, power, back, level):
+        seen = F.network_input(self.bands, power, level)
+        if self.inputs == 1:
+            return seen
+        if back is None:
+            return torch.cat([seen, torch.full_like(seen, F.RANGE_DB[0])], -1)
+        return torch.cat([seen, F.network_input(self.bands, back, level)], -1)
+
+    def forward(self, power, back=None):
+        """Gains for whole recordings: (batch, steps, bins) in and out. With two inputs also the
+        shares of the prediction, whose power is `back`."""
         level = F.running_level(F.loudness(power))
-        return self._gains(F.network_input(self.bands, power, level))[0]
+        out = self._gains(self._look(power, back, level))[0]
+        return out[0] if self.inputs == 1 else tuple(out)
+
+    @torch.no_grad()
+    def with_return(self):
+        """The same network with a second input it does not listen to yet."""
+        net = VoiceNet(self.hidden, 2).to(self.mean.device)
+        old, new = self.state_dict(), net.state_dict()
+        new["mean"][: F.BANDS], new["scale"][: F.BANDS] = old["mean"], old["scale"]
+        new["into.weight"].zero_()[:, : F.BANDS] = old["into.weight"]
+        new["into.bias"].copy_(old["into.bias"])
+        new["out.weight"].zero_()[: F.BANDS] = old["out.weight"]
+        # A small share: enough to learn from, too little to harm.
+        new["out.bias"].fill_(-3.0)[: F.BANDS] = old["out.bias"]
+        for name in old:
+            if name.startswith(("first.", "second.")):
+                new[name].copy_(old[name])
+        net.load_state_dict(new)
+        return net
 
     def start(self, batch, device):
         """The state before the first step."""
         zero = torch.zeros(1, batch, self.hidden, device=device)
         return torch.full((batch,), F.FLOOR_DB, device=device), zero, zero
 
-    def step(self, power, state):
+    def step(self, power, state, back=None):
         """One step: (batch, bins) in and out, and the new state."""
         level, a, b = state
         level = F.next_level(level, F.loudness(power))
-        seen = F.network_input(self.bands, power, level)
-        gains, a, b = self._gains(seen[:, None], a, b)
-        return gains[:, 0], (level, a, b)
+        out, a, b = self._gains(self._look(power, back, level)[:, None], a, b)
+        out = [o[:, 0] for o in out]
+        return out[0] if self.inputs == 1 else tuple(out), (level, a, b)
