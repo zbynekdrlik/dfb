@@ -12,7 +12,8 @@ from dfbtrain import features as F
 
 BLOCK, ORDER, LOOK = 256, 32, 1024
 SIZE = 2 * BLOCK
-TAPS = 6144
+# A quarter of a second. Half of it leaves more of the hall behind, twice as much learns too slowly.
+TAPS = 12288
 OPEN = 0.01
 
 

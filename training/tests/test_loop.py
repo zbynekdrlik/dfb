@@ -52,7 +52,7 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel):
     stays = torch.full((2,), 0.99) if cancel else None
     got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net, stays)[0].numpy()
     if cancel:
-        inner = f"cancel=6144,0.99+{inner}"
+        inner = f"cancel=12288,0.99+{inner}"
     for k in range(2):
         sf.write(tmp_path / "in.wav", x[k], 48_000, subtype="FLOAT")
         command = [bench, "loop", "--rooms", tmp_path / "bank.dfir", "--room", k, "--delay", delay[k]]

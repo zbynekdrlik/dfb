@@ -39,7 +39,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            taps: 6144,
+            taps: 12288,
             stays: 0.9995,
             open: 0.01,
         }
