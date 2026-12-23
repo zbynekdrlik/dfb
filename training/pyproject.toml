@@ -16,6 +16,15 @@ dependencies = [
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8"]
 
+# The usual torch for Windows cannot use the graphics card.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
