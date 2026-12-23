@@ -58,6 +58,7 @@ class Canceller:
         self.sent = torch.zeros(batch, TAPS + SIZE + ORDER + 2 * F.HOP, device=device)
         self.clean = torch.zeros(batch, LOOK, device=device)
         self.back_before = torch.zeros(batch, F.HOP, device=device)
+        self.heard = torch.zeros(batch, device=device)
         self.before = torch.zeros(batch, device=device)
         self.after = torch.zeros(batch, device=device)
         self.count = 0
@@ -99,11 +100,13 @@ class Canceller:
         time = torch.fft.irfft(way, SIZE)[..., :BLOCK]
         self.way = torch.fft.rfft(time, SIZE)
 
-    def _got_worse(self, without, with_):
-        """The rows whose prediction makes it worse start again: the way has changed there."""
+    def _got_worse(self, mic, without, with_):
+        """The rows whose prediction makes it worse start again: the way has changed there.
+        A mistake that nobody hears beside the microphone does not count."""
+        self.heard += 0.05 * ((mic**2).sum(1) - self.heard)
         self.before += 0.05 * ((without**2).sum(1) - self.before)
         self.after += 0.05 * ((with_**2).sum(1) - self.after)
-        lost = self.after > 2 * self.before
+        lost = self.after > 2 * self.before + 0.01 * self.heard
         if bool(lost.any()):
             self.way[lost] = 0
             self.doubt[lost] = OPEN
@@ -117,7 +120,7 @@ class Canceller:
         self.mic = torch.cat([self.mic[:, F.HOP :], block], 1)
         self.back = self._back()
         if not self.guided:
-            self._got_worse(block, block - self.back)
+            self._got_worse(block, block, block - self.back)
         expected = self.back
         self.clean = torch.cat([self.clean[:, F.HOP :], block - expected], 1)
         out = self.inner(block, expected)
@@ -125,8 +128,9 @@ class Canceller:
         if self.guided:
             # The prediction of the step before against what `inner` took away of it. Not against the
             # microphone: a voice and its return can cancel each other there.
-            taken = self.mic[:, -2 * F.HOP : -F.HOP] - out
-            self._got_worse(taken, taken - self.back_before)
+            mic = self.mic[:, -2 * F.HOP : -F.HOP]
+            taken = mic - out
+            self._got_worse(mic, taken, taken - self.back_before)
             self.back_before, self.back = self.back, expected
         self.count += 1
         if self.count % (BLOCK // F.HOP) == 0:

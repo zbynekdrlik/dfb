@@ -25,6 +25,10 @@ const LOOK_STEPS: usize = 16;
 const STAYS: f32 = 0.9995;
 /// Uncertainty at the start.
 const OPEN: f32 = 0.01;
+/// A mistake of the prediction counts only when it is more than this part of
+/// the microphone's power. Else a pause, when the network takes nothing away,
+/// makes every prediction look wrong.
+const AUDIBLE: f32 = 0.01;
 /// Numbers below this are nothing. Without it silence would end in the
 /// smallest numbers a processor knows, which are slow to work with.
 const NOTHING: f32 = 1e-25;
@@ -358,8 +362,9 @@ pub struct Canceller<G> {
     fresh: usize,
     /// The prediction of the step before.
     back_before: Vec<f32>,
-    /// Smoothed power of what the network took away, and of what the
-    /// prediction missed of it.
+    /// Smoothed power of the microphone, of what the network took away, and of
+    /// what the prediction missed of it.
+    heard: f32,
     taken: f32,
     wrong: f32,
 }
@@ -378,6 +383,7 @@ impl<G: PairGain> Canceller<G> {
             without: vec![0.0; hop],
             fresh: 0,
             back_before: vec![0.0; hop],
+            heard: 0.0,
             taken: 0.0,
             wrong: 0.0,
             learner,
@@ -423,16 +429,19 @@ impl<G: PairGain> Canceller<G> {
         // of it. Not against the microphone: a voice and its return can cancel
         // each other there, and the right prediction would look wrong.
         let step = self.mic.len() - 2 * kept.len()..;
-        let (mut taken, mut wrong) = (0.0, 0.0);
+        let (mut heard, mut taken, mut wrong) = (0.0, 0.0, 0.0);
         for ((m, k), b) in self.mic[step].iter().zip(kept).zip(&self.back_before) {
+            heard += m * m;
             taken += (m - k).powi(2);
             wrong += (m - k - b).powi(2);
         }
         self.back_before.copy_from_slice(&self.back);
+        self.heard += 0.05 * (heard - self.heard) + NOTHING;
         self.taken += 0.05 * (taken - self.taken) + NOTHING;
         self.wrong += 0.05 * (wrong - self.wrong) + NOTHING;
         // Worse than no prediction, or no number: the way has changed.
-        if self.wrong > 2.0 * self.taken || !self.wrong.is_finite() {
+        let limit = 2.0 * self.taken + AUDIBLE * self.heard;
+        if self.wrong > limit || !self.wrong.is_finite() {
             self.forget();
             self.wrong = self.taken;
         }
@@ -479,7 +488,7 @@ impl<G: PairGain> Canceller<G> {
             h.fill(0.0);
         }
         self.back_before.fill(0.0);
-        (self.fresh, self.taken, self.wrong) = (0, 0.0, 0.0);
+        (self.fresh, self.heard, self.taken, self.wrong) = (0, 0.0, 0.0, 0.0);
     }
 }
 

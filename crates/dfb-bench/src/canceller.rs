@@ -194,8 +194,9 @@ pub struct Canceller<P> {
     next: Vec<f32>,
     /// The prediction of the step before.
     back_before: Vec<f32>,
-    /// Smoothed power without and with the prediction: of the microphone, or
-    /// for a guided one of what `inner` took away.
+    /// Smoothed power of the microphone, and without and with the prediction:
+    /// of the microphone, or for a guided one of what `inner` took away.
+    heard: f32,
     before: f32,
     after: f32,
 }
@@ -214,6 +215,7 @@ impl<P: Processor> Canceller<P> {
             fresh: 0,
             next: vec![0.0; taps],
             back_before: vec![0.0; HOP],
+            heard: 0.0,
             before: 0.0,
             after: 0.0,
             learner: Learner::new(s),
@@ -240,11 +242,13 @@ fn push(history: &mut [f32], block: &[f32]) {
 
 impl<P> Canceller<P> {
     /// Starts again when the prediction makes it worse: the way has changed.
-    fn got_worse(&mut self, without: &[f32], with: &[f32]) -> bool {
+    /// A mistake that nobody hears beside the microphone does not count.
+    fn got_worse(&mut self, mic: &[f32], without: &[f32], with: &[f32]) -> bool {
         let power = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+        self.heard += 0.05 * (power(mic) - self.heard);
         self.before += 0.05 * (power(without) - self.before);
         self.after += 0.05 * (power(with) - self.after);
-        let worse = self.after > 2.0 * self.before;
+        let worse = self.after > 2.0 * self.before + 0.01 * self.heard;
         if worse {
             self.learner.forget();
             self.next.fill(0.0);
@@ -264,7 +268,7 @@ impl<P: Processor> Processor for Canceller<P> {
         self.way.push(&self.sent[newest..], &mut back);
         let less =
             |x: &[f32], y: &[f32]| -> Vec<f32> { x.iter().zip(y).map(|(x, y)| x - y).collect() };
-        if !self.guided && self.got_worse(block, &less(block, &back)) {
+        if !self.guided && self.got_worse(block, block, &less(block, &back)) {
             back.fill(0.0);
         }
         push(&mut self.clean, &less(block, &back));
@@ -275,8 +279,9 @@ impl<P: Processor> Processor for Canceller<P> {
             // of it. Not against the microphone: a voice and its return can
             // cancel each other there.
             let end = self.mic.len() - HOP;
-            let taken = less(&self.mic[end - HOP..end], block);
-            if self.got_worse(&taken, &less(&taken, &self.back_before)) {
+            let mic = self.mic[end - HOP..end].to_vec();
+            let taken = less(&mic, block);
+            if self.got_worse(&mic, &taken, &less(&taken, &self.back_before)) {
                 back.fill(0.0);
             }
             self.back_before.copy_from_slice(&back);
@@ -319,7 +324,7 @@ impl<P: Processor> Processor for Canceller<P> {
         ] {
             h.fill(0.0);
         }
-        (self.fresh, self.before, self.after) = (0, 0.0, 0.0);
+        (self.fresh, self.heard, self.before, self.after) = (0, 0.0, 0.0, 0.0);
     }
 }
 
