@@ -131,6 +131,19 @@ def test_pool_keeps_quiet_voices_precise():
     assert (ratio - 2).abs().max() < 1e-3
 
 
+def test_pool_keeps_a_quiet_stage_beside_a_loud_howl():
+    """The stage may be 90 dB below a howl at full scale; rounded away it would teach silence."""
+    pool = train.Pool(2)
+    howl, stage = torch.randn(2, 2, mix.SAMPLES)
+    howl, stage = howl / howl.abs().max(), stage * 3e-5
+    pool.add(howl, stage, howl)
+    mic, target, _ = pool.draw(1, torch.device("cpu"))
+    kept = (target / mic.abs().max())[0]
+    likeness = torch.nn.functional.cosine_similarity(kept[None], stage)
+    assert likeness.max() > 0.9999
+    assert (kept.std() / stage.std() - 1).abs() < 0.05
+
+
 def test_a_few_steps_make_the_network_better(material):
     torch.manual_seed(0)
     window = torch.tensor(F.windows()[0], dtype=torch.float32)
