@@ -129,8 +129,9 @@ def test_a_network_learns_which_prediction_to_trust():
     assert trusted > 0.7 and trusted > rest + 0.3
 
 
-@pytest.mark.parametrize("kind", ["--alone", "--return"])
-def test_an_interrupted_run_goes_on(tmp_path, monkeypatch, capsys, kind):
+@pytest.fixture
+def small(tmp_path, monkeypatch):
+    """The arguments of a training small enough for a test, with its own voices and rooms."""
     rng = np.random.default_rng(0)
     for part in ("train", "valid"):
         (tmp_path / "voices" / part).mkdir(parents=True)
@@ -142,7 +143,12 @@ def test_an_interrupted_run_goes_on(tmp_path, monkeypatch, capsys, kind):
     for module in (mix, train):
         monkeypatch.setattr(module, "SAMPLES", 24_000)
     command = ["run", "--device", "cpu", "--hidden", "8", "--batch", "2", "--loops", "4", "--pool", "8"]
-    command += ["--every", "2", "--inside", "0", "--rooms", "", kind]
+    return [*command, "--inside", "0", "--rooms", ""]
+
+
+@pytest.mark.parametrize("kind", ["--alone", "--return"])
+def test_an_interrupted_run_goes_on(tmp_path, small, capsys, kind):
+    command = [*small, "--every", "2", kind]
     train.main([*command, "--steps", "2"])
     first = (tmp_path / "runs" / "run" / "last.dfnn").read_bytes()
     train.main([*command, "--steps", "4"])
@@ -150,3 +156,26 @@ def test_an_interrupted_run_goes_on(tmp_path, monkeypatch, capsys, kind):
     assert "goes on after step 2" in said and '"step": 4' in said
     last = (tmp_path / "runs" / "run" / "last.dfnn").read_bytes()
     assert len(last) > 1000 and last != first
+
+
+def test_a_run_whose_time_is_over_keeps_every_step(small, capsys):
+    """Far from the next checkpoint, so that only the end itself can have saved the step."""
+    command = [*small, "--alone", "--every", "1000", "--steps", "1000"]
+    with pytest.raises(SystemExit) as end:
+        train.main([*command, "--minutes", "0"])
+    assert end.value.code == train.ASKED
+    assert "stopped after step 1" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        train.main([*command, "--minutes", "0"])
+    said = capsys.readouterr().out
+    assert "goes on after step 1" in said and "stopped after step 2" in said
+
+
+def test_a_run_ends_by_itself_when_asked_by_the_file(tmp_path, small, capsys):
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "run.stop").touch()
+    with pytest.raises(SystemExit) as end:
+        train.main([*small, "--alone", "--steps", "1000"])
+    assert end.value.code == train.ASKED
+    assert "stopped after step 1" in capsys.readouterr().out
+    assert (tmp_path / "runs" / "run" / "checkpoint.pt").exists()

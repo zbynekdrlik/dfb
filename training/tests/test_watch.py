@@ -12,7 +12,7 @@ LONG = [sys.executable, "-c", "import time; print('works', flush=True); time.sle
 def run(folder, command, read):
     files = [folder / name for name in ("a.log", "a.guard", "a.stop")]
     start = time.monotonic()
-    code = watch.watch(command, *files, read=read, pause=0.2)
+    code = watch.watch(command, *files, read=read, pause=0.2, grace=1)
     assert time.monotonic() - start < 30, "the work was not stopped"
     return code, files[1].read_text()
 
@@ -62,3 +62,18 @@ def test_a_silent_card_gets_no_work(tmp_path):
     with pytest.raises(subprocess.TimeoutExpired):
         run(tmp_path, LONG, silent)
     assert not (tmp_path / "a.log").exists()
+
+
+def test_work_that_ends_itself_when_asked_is_not_cut_off(tmp_path):
+    """A training needs a moment to save its state."""
+    code = "import pathlib, sys, time\nwhile not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.05)\n"
+    code += "time.sleep(1.5); print('saved', flush=True); raise SystemExit(5)"
+
+    def asked():
+        (tmp_path / "a.stop").touch()
+        return cool()
+
+    files = [tmp_path / name for name in ("a.log", "a.guard", "a.stop")]
+    command = [sys.executable, "-c", code, str(files[2])]
+    assert watch.watch(command, *files, read=after(3, asked), pause=0.2, grace=20) == watch.ASKED
+    assert "saved" in files[0].read_text()
