@@ -9,7 +9,8 @@ working gain, where the right thing to do is to leave the voice alone.
 With `--return` the network also hears what the canceller expects to return, and learns how much of
 it to take away. The canceller in turn learns only from what the network took away.
 
-A run that was interrupted goes on from its last checkpoint when it is started again.
+A run that was interrupted goes on from its last checkpoint when it is started again. When its `--minutes`
+are over, or a file `<name>.stop` appears beside its folder, it saves the step it is at and ends.
 """
 
 import argparse
@@ -61,6 +62,8 @@ STAYS = (0.99, 0.9995)
 #: Loops made at once, and the steps between two refills. A step of 64 samples takes the GPU about
 #: the same time for 64 loops and for 512.
 LOOPS, REFILL = 512, 64
+#: Exit code of a run that was asked to end before its last step.
+ASKED = 5
 
 
 def loss_of(net, mic, target, window, lost=2.0, back=None):
@@ -151,6 +154,7 @@ def share_of_rate(progress):
 
 
 def main(argv=None):
+    began = time.monotonic()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("name", help="folder for this run in ~/data/dfb/runs")
     ap.add_argument("--steps", type=int, default=30_000)
@@ -167,6 +171,7 @@ def main(argv=None):
     ap.add_argument("--lost", type=float, default=3.0, help="how much more lost voice costs than left noise")
     ap.add_argument("--loops", type=int, default=LOOPS, help="loops made at once")
     ap.add_argument("--every", type=int, default=1000, help="steps between checks and checkpoints")
+    ap.add_argument("--minutes", type=float, default=math.inf, help="time after which the run ends itself")
     ap.add_argument("--device", default="cuda")
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--alone", action="store_true", help="no canceller in any loop")
@@ -201,7 +206,7 @@ def main(argv=None):
     while pool.filled < min(2 * args.loops, args.pool):
         fill(pool, material, steady, args.loops, kinds["bare"])
     print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
-    saved = out / "checkpoint.pt"
+    saved, stop = out / "checkpoint.pt", out.with_name(f"{args.name}.stop")
     if not args.init and not saved.exists():
         input_statistics(net, pool, window, device)
         steady.load_state_dict(net.state_dict())
@@ -225,6 +230,13 @@ def main(argv=None):
             args.seed + done,
         )
         print(f"goes on after step {done}", flush=True)
+
+    def save(step):
+        state = {"net": net.state_dict(), "steady": steady.state_dict(), "step": step, "best": best}
+        state |= {"optimiser": optimiser.state_dict()}
+        torch.save(state, saved.with_suffix(".new"))
+        saved.with_suffix(".new").replace(saved)
+
     for step in range(done + 1, args.steps + 1):
         if step % REFILL == 0:
             names = list(kinds) if step > args.inside else ["bare"]
@@ -269,10 +281,11 @@ def main(argv=None):
             if score < best:
                 best = score
                 (out / "best.dfnn").write_bytes(export.pack(steady, about))
-            state = {"net": net.state_dict(), "steady": steady.state_dict(), "step": step, "best": best}
-            state |= {"optimiser": optimiser.state_dict()}
-            torch.save(state, saved.with_suffix(".new"))
-            saved.with_suffix(".new").replace(saved)
+            save(step)
+        if step < args.steps and (stop.exists() or time.monotonic() - began >= 60 * args.minutes):
+            save(step)
+            print(f"stopped after step {step}", flush=True)
+            raise SystemExit(ASKED)
 
 
 if __name__ == "__main__":

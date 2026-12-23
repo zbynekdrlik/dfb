@@ -9,11 +9,12 @@ import subprocess
 import sys
 import time
 
-from dfbtrain.train import HOME
+from dfbtrain.train import ASKED, HOME
 
-#: Degrees at which the training stops, and seconds between two looks.
-HOT, PAUSE = 82, 10
-DONE, SILENT, TOO_HOT, ASKED = 0, 3, 4, 5
+#: Degrees at which the training stops, seconds between two looks, and seconds a training that is asked
+#: to end has for saving its state.
+HOT, PAUSE, GRACE = 82, 10, 60
+DONE, SILENT, TOO_HOT = 0, 3, 4
 QUERY = "temperature.gpu,power.draw,clocks.gr,utilization.gpu,memory.used"
 
 
@@ -30,7 +31,7 @@ def card():
     return int(values[0]), values[1:]
 
 
-def watch(command, log, notes, stop, read=card, pause=PAUSE):
+def watch(command, log, notes, stop, read=card, pause=PAUSE, grace=GRACE):
     """The result of `command`, or why it was stopped."""
 
     def note(text):
@@ -62,6 +63,11 @@ def watch(command, log, notes, stop, read=card, pause=PAUSE):
                         work.wait(pause)
                     except subprocess.TimeoutExpired:
                         pass
+            if why and why[0] == ASKED:
+                try:
+                    work.wait(grace)
+                except subprocess.TimeoutExpired:
+                    note("did not end by itself")
         finally:
             if work.poll() is None:
                 work.kill()
