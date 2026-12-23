@@ -559,6 +559,17 @@ mod tests {
     /// the network is right about what the voice is. Read in the last quarter.
     /// The rooms follow each other in equal parts of the time.
     fn learned_db(voice: &[f32], rooms: &[&[f32]], hop: usize) -> f32 {
+        learned_from_db(voice, rooms, hop, 0..0, voice.len() / 4 * 3)
+    }
+
+    /// The microphone is switched off in `muted`; read from `from` on (samples).
+    fn learned_from_db(
+        voice: &[f32],
+        rooms: &[&[f32]],
+        hop: usize,
+        muted: std::ops::Range<usize>,
+        from: usize,
+    ) -> f32 {
         let mut c = Canceller::new(16 * hop, hop, Unused);
         let mut hall = Convolver::new(hop);
         let mut fourier = Fourier::new(2 * hop);
@@ -579,9 +590,14 @@ mod tests {
                 enter(rooms[k * hop * rooms.len() / voice.len()], &mut hall);
             }
             hall.push(&out, &mut ret);
-            let mic: Vec<f32> = v.iter().zip(&ret).map(|(v, r)| v + r).collect();
+            let off = muted.contains(&(k * hop));
+            let mic: Vec<f32> = v
+                .iter()
+                .zip(&ret)
+                .map(|(v, r)| if off { 0.0 } else { v + r })
+                .collect();
             c.expect(&mic);
-            if k * hop > voice.len() / 4 * 3 {
+            if k * hop > from {
                 all += power(&ret);
                 wrong += ret
                     .iter()
@@ -595,7 +611,7 @@ mod tests {
             out.copy_from_slice(&late);
             // It does not touch a return that nobody can hear.
             let unheard = power(&ret) < 1e-4 * power(v);
-            late.copy_from_slice(if unheard { &mic } else { v });
+            late.copy_from_slice(if unheard || off { &mic } else { v });
         }
         10.0 * (all / wrong).log10()
     }
@@ -650,6 +666,18 @@ mod tests {
         let learned = learned_db(&voice, &[&far], 64);
         println!("learned with pauses {learned:.1} dB");
         assert!(learned > 12.0, "{learned} dB");
+    }
+
+    /// Switched on again, the microphone hears the same hall as before.
+    #[test]
+    fn a_muted_microphone_teaches_nothing() {
+        // Read in the first 0.3 s after it.
+        let (from, end) = (4 * 48_000, 5 * 48_000);
+        let voice = voice(end + 14_400);
+        let on = learned_from_db(&voice, &[&room()], 64, 0..0, end);
+        let off = learned_from_db(&voice, &[&room()], 64, from..end, end);
+        println!("never muted {on:.1} dB, just switched on again {off:.1} dB");
+        assert!(off > on - 3.0, "{off} instead of {on} dB");
     }
 
     #[test]
