@@ -1,6 +1,6 @@
 //! The audio thread: no allocation, and silence is not slower than sound.
 
-use dfb_core::{FrameGain, Stft};
+use dfb_core::{Canceller, Fault, FrameGain, PairGain, Stft};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -43,6 +43,33 @@ impl FrameGain for Leaky {
     }
 }
 
+impl PairGain for Leaky {
+    fn gains_and_shares(&mut self, p: &[f32], _: &[f32], g: &mut [f32], s: &mut [f32]) {
+        self.gains(p, g);
+        s.fill(0.7);
+    }
+}
+
+fn canceller() -> Canceller<Leaky> {
+    Canceller::new(1024, 64, Leaky(vec![0.0; 513]))
+}
+
+/// A loop: what goes out comes back 500 samples later, half as loud.
+struct Echo(Vec<f32>);
+
+impl Echo {
+    fn new() -> Self {
+        Self(vec![0.0; 500])
+    }
+    fn step(&mut self, c: &mut Canceller<Leaky>, voice: impl Fn(usize) -> f32) -> [f32; 64] {
+        let mut block: [f32; 64] = std::array::from_fn(|n| voice(n) + self.0[n] * 0.5);
+        assert_eq!(c.process_hop(&mut block), Fault::None);
+        self.0.drain(..64);
+        self.0.extend_from_slice(&block);
+        block
+    }
+}
+
 fn filter() -> Stft<Leaky> {
     Stft::new(1024, 64, Leaky(vec![0.0; 513]))
 }
@@ -56,6 +83,36 @@ fn no_allocation_while_processing() {
         stft.process_hop(&mut block);
     }
     assert_eq!(CALLS.with(Cell::get), before);
+
+    let mut c = canceller();
+    let before = CALLS.with(Cell::get);
+    for k in 0..400 {
+        // The jump makes it start again once, on that path too.
+        block.fill(if k == 200 { 0.9 } else { 0.01 });
+        c.process_hop(&mut block);
+    }
+    assert_eq!(CALLS.with(Cell::get), before);
+}
+
+#[test]
+fn a_bad_sample_is_not_learned() {
+    let mut c = canceller();
+    let mut echo = Echo::new();
+    let voice = |k: usize| move |n: usize| ((k * 64 + n) as f32 * 0.05).sin() * 0.1;
+    for k in 0..300 {
+        echo.step(&mut c, voice(k));
+    }
+    let mut bad = [0.1f32; 64];
+    bad[9] = f32::NAN;
+    assert_eq!(c.process_hop(&mut bad), Fault::Input);
+    assert_eq!(bad, [0.0; 64]);
+    for k in 301..900 {
+        let out = echo.step(&mut c, voice(k));
+        assert!(
+            out.iter().all(|v| v.is_finite() && v.abs() < 1.0),
+            "step {k}"
+        );
+    }
 }
 
 /// Processor time of this thread. The clock on the wall also counts the time
@@ -73,15 +130,30 @@ fn own_time() -> Duration {
 
 #[test]
 fn silence_stays_fast() {
-    fn run(stft: &mut Stft<Leaky>, sample: fn(usize) -> f32) -> Duration {
+    let (mut a, mut b) = (filter(), filter());
+    compare("filter", |x| a.process_hop(x), |x| b.process_hop(x));
+    let (mut a, mut b) = (canceller(), canceller());
+    // Silence after sound, so that there is something that can die away.
+    for k in 0..2000 {
+        let mut block = [0.1 * (k as f32).sin(); 64];
+        b.process_hop(&mut block);
+    }
+    compare("canceller", |x| a.process_hop(x), |x| b.process_hop(x));
+}
+
+fn compare(
+    what: &str,
+    mut loud: impl FnMut(&mut [f32]) -> Fault,
+    mut quiet: impl FnMut(&mut [f32]) -> Fault,
+) {
+    fn run(step: &mut impl FnMut(&mut [f32]) -> Fault, sample: fn(usize) -> f32) -> Duration {
         let start = own_time();
         for _ in 0..500 {
             let mut block: [f32; 64] = std::array::from_fn(sample);
-            stft.process_hop(&mut block);
+            step(&mut block);
         }
         own_time() - start
     }
-    let (mut loud, mut quiet) = (filter(), filter());
     // A minute of silence: a memory that dies away would have reached the
     // smallest numbers a processor knows, which are slow to work with.
     for _ in 0..90 {
@@ -93,6 +165,9 @@ fn silence_stays_fast() {
         sound = sound.min(run(&mut loud, |n| (n as f32 * 0.3).sin() * 0.1));
         silence = silence.min(run(&mut quiet, |_| 0.0));
     }
-    println!("500 steps: sound {sound:?}, silence {silence:?}");
-    assert!(silence < sound * 2, "silence {silence:?}, sound {sound:?}");
+    println!("{what}, 500 steps: sound {sound:?}, silence {silence:?}");
+    assert!(
+        silence < sound * 2,
+        "{what}: silence {silence:?}, sound {sound:?}"
+    );
 }

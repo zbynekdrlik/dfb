@@ -1,7 +1,7 @@
 //! The code that will ship, as one processor in the loop.
 
 use crate::{HOP, closed_loop::Processor};
-use dfb_core::{LoadError, Network, Stft};
+use dfb_core::{Canceller, LoadError, Network, Stft};
 
 pub struct VoiceFilter(Stft<Network>);
 
@@ -30,5 +30,60 @@ impl Processor for VoiceFilter {
     }
     fn reset(&mut self) {
         self.0.reset();
+    }
+}
+
+/// The network with its canceller, as it will ship.
+pub struct Live(Canceller<Network>);
+
+impl Live {
+    pub fn new(weights: &[u8]) -> Result<Self, LoadError> {
+        let net = Network::load(weights)?;
+        let (window, hop) = net.window();
+        assert_eq!(hop, HOP, "the benchmark works in steps of {HOP}");
+        Ok(Self(Canceller::new(window, hop, net)))
+    }
+}
+
+impl Processor for Live {
+    fn process(&mut self, block: &mut [f32]) {
+        self.0.process_hop(block);
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        canceller::{Canceller as Bench, Settings},
+        closed_loop::ClosedLoop,
+        limit::critical_gain_db,
+        testing::{noise, test_room},
+    };
+
+    /// The one the training is tested against, and the one that will ship.
+    #[test]
+    fn the_live_version_equals_the_one_of_the_benchmark() {
+        let weights = include_bytes!("../../dfb-core/tests/data/pair.dfnn");
+        let room = test_room(3);
+        let mut source: Vec<f32> = noise(5 * 48_000, 9).iter().map(|v| v * 0.02).collect();
+        source[90_000..120_000].fill(0.0);
+        let gain = critical_gain_db(room.start(), 500) + 3.0;
+        let run = |p: &mut dyn Processor| ClosedLoop::new(&room, 500, gain, false).run(&source, p);
+        let net = VoiceFilter::new(weights).unwrap();
+        let bench = run(&mut Bench::guided(net, Settings::default())).mic;
+        let mut live = Live::new(weights).unwrap();
+        let first = run(&mut live).mic;
+        let far = |a: &[f32], b: &[f32]| {
+            let d = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+            d.fold(0.0f32, f32::max)
+        };
+        assert!(far(&bench, &source) > 0.01, "the loop is not felt");
+        assert!(far(&first, &bench) < 1e-4, "{}", far(&first, &bench));
+        live.reset();
+        assert_eq!(far(&run(&mut live).mic, &first), 0.0);
     }
 }

@@ -3,7 +3,7 @@ use dfb_bench::{
     HOP, RATE,
     canceller::{Canceller, Settings},
     closed_loop::{ClosedLoop, Nothing, Processor},
-    filter::VoiceFilter,
+    filter::{Live, VoiceFilter},
     from_db,
     notch::NotchBank,
     quality::harm,
@@ -74,7 +74,7 @@ enum Command {
     },
     /// Time of one step of 1.33 ms, for the 48 kHz and the 96 kHz version.
     Cpu {
-        /// A network alone (`net:<weights>`) is also timed at 96 kHz.
+        /// `net:<weights>` and `live:<weights>` are also timed at 96 kHz.
         #[arg(long)]
         processor: String,
         /// Seconds of sound for each version.
@@ -143,6 +143,15 @@ fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
             VoiceFilter::new(&weights)?;
             let make = move || -> Box<dyn Processor> {
                 Box::new(VoiceFilter::new(&weights).expect("the same weights loaded before"))
+            };
+            Ok((Box::new(make), HOP))
+        }
+        // The canceller and a network that hears the return, as they will ship.
+        Some(("live", path)) => {
+            let weights = std::fs::read(path)?;
+            Live::new(&weights)?;
+            let make = move || -> Box<dyn Processor> {
+                Box::new(Live::new(&weights).expect("the same weights loaded before"))
             };
             Ok((Box::new(make), HOP))
         }
@@ -335,13 +344,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             };
             let mut p = processor(&name)?.0();
             print(48, &step_times(HOP, seconds, |b| p.process(b)));
-            if let Some(weights) = name.strip_prefix("net:") {
+            let (kind, weights) = name.split_once(':').unwrap_or_default();
+            if let "net" | "live" = kind {
                 let net = Network::load(&std::fs::read(weights)?)?;
-                let mut stft = Stft::new(2048, 2 * HOP, net);
-                let step = |b: &mut [f32]| {
-                    stft.process_hop(b);
+                let times = if kind == "net" {
+                    let mut stft = Stft::new(2048, 2 * HOP, net);
+                    step_times(2 * HOP, seconds, |b| {
+                        let _ = stft.process_hop(b);
+                    })
+                } else {
+                    let mut live = dfb_core::Canceller::new(2048, 2 * HOP, net);
+                    step_times(2 * HOP, seconds, |b| {
+                        let _ = live.process_hop(b);
+                    })
                 };
-                print(96, &step_times(2 * HOP, seconds, step));
+                print(96, &times);
             }
         }
         Command::Process {
