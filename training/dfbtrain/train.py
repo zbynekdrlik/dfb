@@ -88,28 +88,29 @@ class Pool:
     """Microphone signals, their targets and expected returns, in main memory as 16-bit numbers."""
 
     def __init__(self, size):
-        self.mic = torch.zeros(size, SAMPLES, dtype=torch.int16)
-        self.target = torch.zeros(size, SAMPLES, dtype=torch.int16)
-        self.back = torch.zeros(size, SAMPLES, dtype=torch.int16)
+        self.kept = torch.zeros(3, size, SAMPLES, dtype=torch.int16)
+        self.peaks = torch.zeros(3, size)
         self.filled = self.next = 0
 
-    def add(self, mic, target, back):
-        # Scaled up together, so that a quiet voice keeps its precision.
-        top = torch.stack([x.abs().amax(1) for x in (mic, target, back)]).amax(0)
-        top = top.clamp(min=1e-5)[:, None]
-        where = (torch.arange(len(mic)) + self.next) % len(self.mic)
-        for kept, x in ((self.mic, mic), (self.target, target), (self.back, back)):
-            kept[where] = (x / top * 32767).round().short().cpu()
-        self.next = int(where[-1] + 1) % len(self.mic)
-        self.filled = min(self.filled + len(mic), len(self.mic))
+    def add(self, *signals):
+        """Microphone, target and return. Each fills the 16 bits by itself: beside a howl a quiet stage
+        would be rounded away, and silence would be taught."""
+        size = self.kept.shape[1]
+        where = (torch.arange(len(signals[0])) + self.next) % size
+        for kept, peaks, x in zip(self.kept, self.peaks, signals):
+            peak = x.abs().amax(1).clamp(min=1e-9)
+            kept[where] = (x / peak[:, None] * 32767).round().short().cpu()
+            peaks[where] = peak.cpu()
+        self.next = int(where[-1] + 1) % size
+        self.filled = min(self.filled + len(where), size)
 
     def draw(self, n, device):
         pick = torch.randint(0, self.filled, (n,))
-        kept = (self.mic, self.target, self.back)
-        drawn = [x[pick].to(device, non_blocking=True).float() / 32767 for x in kept]
+        peaks = self.peaks[:, pick]
         # A random level again: the network must not learn from it.
-        level = 10 ** ((torch.rand(n, 1, device=device) * 40 - 40) / 20)
-        return [x * level for x in drawn]
+        level = 10 ** ((torch.rand(n) * 40 - 40) / 20) / peaks.amax(0).clamp(min=1e-5)
+        sizes = (peaks * level / 32767).to(device)[..., None]
+        return [x[pick].to(device, non_blocking=True).float() * s for x, s in zip(self.kept, sizes)]
 
 
 def heard(batch, kind, net):

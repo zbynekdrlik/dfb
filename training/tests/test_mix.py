@@ -85,7 +85,7 @@ def test_target_is_everything_the_microphone_hears_without_the_pa(material, monk
     monkeypatch.setattr(material, "batch", lambda n, gain: seen.append(batch(n, gain)) or seen[-1])
     pool = train.Pool(24)
     train.fill(pool, material, VoiceNet(8, 2), 24, train.ALONE["bare"])
-    source, target = seen[0].source, pool.target.float()
+    source, target = seen[0].source, pool.kept[1].float()
     likeness = torch.nn.functional.cosine_similarity(source, target)
     assert (likeness > 0.999).all(), likeness
 
@@ -135,7 +135,7 @@ def test_pool_keeps_a_quiet_stage_beside_a_loud_howl():
     """The stage may be 90 dB below a howl at full scale; rounded away it would teach silence."""
     pool = train.Pool(2)
     howl, stage = torch.randn(2, 2, mix.SAMPLES)
-    howl, stage = howl / howl.abs().max(), stage * 3e-5
+    howl, stage = howl / howl.abs().amax(1, keepdim=True), stage * 3e-5
     pool.add(howl, stage, howl)
     mic, target, _ = pool.draw(1, torch.device("cpu"))
     kept = (target / mic.abs().max())[0]
