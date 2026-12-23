@@ -33,19 +33,21 @@ def test_long_note_without_vibrato_is_in_the_material(monkeypatch, material):
     assert strong.max() > 3 * strong.min()
 
 
-def test_target_is_what_the_microphone_hears_without_the_pa(material, monkeypatch):
-    seen = {}
-    noise = material._noise
-    monkeypatch.setattr(material, "_noise", lambda n: seen.setdefault("noise", noise(n)))
-    b = material.batch(48, (-8, 8))
-    assert b.target.shape == b.source.shape == (48, mix.SAMPLES)
-    tones = seen["noise"][1]
-    assert 0 < tones.sum() < 24
-    # Stage and room stay in the target, a steady tone does not.
-    assert torch.equal(b.target[~tones], b.source[~tones])
-    left = (b.source - b.target)[tones]
-    assert (left.std(1) > 0).all()
+def test_target_is_everything_the_microphone_hears_without_the_pa(material, monkeypatch):
+    """Tones included: only the expected return tells feedback from a note played on the stage."""
+    seen = []
+    batch = material.batch
+    monkeypatch.setattr(material, "batch", lambda n, gain: seen.append(batch(n, gain)) or seen[-1])
+    pool = train.Pool(24)
+    train.fill(pool, material, VoiceNet(8, 2), 24, train.ALONE["bare"])
+    source, target = seen[0].source, pool.target.float()
+    likeness = torch.nn.functional.cosine_similarity(source, target)
+    assert (likeness > 0.999).all(), likeness
 
+
+def test_levels_and_distances_of_the_material(material):
+    b = material.batch(48, (-8, 8))
+    assert b.source.shape == (48, mix.SAMPLES)
     voiced = b.voice.std(1) > 0
     rest = b.source - b.voice
     distance = 20 * torch.log10(b.voice.std(1) / rest.std(1))[voiced]
