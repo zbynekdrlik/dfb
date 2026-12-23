@@ -19,13 +19,6 @@ const SIZE: usize = 2 * BLOCK;
 const ORDER: usize = 32;
 /// Samples the prediction is made from.
 const LOOK: usize = 1024;
-/// How fast the proof of the prediction follows: about a quarter of a second.
-const PROOF: f32 = 0.02;
-/// Shares of the prediction seen by the judge: up to the first nothing is
-/// subtracted, from the second on everything.
-const DOUBT: f32 = 0.1;
-const ENOUGH: f32 = 0.5;
-
 #[derive(Clone, Copy)]
 pub struct Settings {
     /// Length of the learned way, samples.
@@ -55,12 +48,6 @@ struct Learner {
     doubt: Vec<Vec<f32>>,
     /// Smoothed power of what is left after the prediction.
     rest: Vec<f32>,
-    /// How well the prediction met what came, before learning from it: the
-    /// product of both, and the power of the prediction.
-    met: Vec<f32>,
-    made: Vec<f32>,
-    /// Whether only the proven share is used.
-    judged: bool,
 }
 
 impl Learner {
@@ -73,9 +60,6 @@ impl Learner {
             way: vec![vec![Complex32::default(); BLOCK + 1]; parts],
             doubt: vec![vec![s.open; BLOCK + 1]; parts],
             rest: vec![0.0; BLOCK + 1],
-            met: vec![0.0; BLOCK + 1],
-            made: vec![1e-9; BLOCK + 1],
-            judged: false,
             s,
         }
     }
@@ -101,7 +85,7 @@ impl Learner {
 
     /// Learns from the newest block. `mic` holds the last `BLOCK` samples and
     /// `sent` the output that could have reached them, both whitened.
-    fn learn(&mut self, mic: &[f32], sent: &[f32], proof: &[f32]) {
+    fn learn(&mut self, mic: &[f32], sent: &[f32]) {
         let end = sent.len();
         let x: Vec<Vec<Complex32>> = (0..self.way.len())
             .map(|p| self.spectrum(&sent[end - SIZE - p * BLOCK..end - p * BLOCK]))
@@ -113,20 +97,6 @@ impl Learner {
             }
         }
         let expected = self.time(sum);
-        let half = |x: &[f32]| {
-            let mut padded = vec![0.0; SIZE];
-            padded[BLOCK..].copy_from_slice(x);
-            padded
-        };
-        let (came, predicted) = (
-            self.spectrum(&half(proof)),
-            self.spectrum(&half(&expected[BLOCK..])),
-        );
-        for k in 0..=BLOCK {
-            let both = (came[k] * predicted[k].conj()).re;
-            self.met[k] += PROOF * (both - self.met[k]);
-            self.made[k] += PROOF * (predicted[k].norm_sqr() + 1e-12 - self.made[k]);
-        }
         let mut left = vec![0.0; SIZE];
         for (k, l) in left[BLOCK..].iter_mut().enumerate() {
             *l = mic[k] - expected[BLOCK + k];
@@ -160,40 +130,13 @@ impl Learner {
     }
 
     fn forget(&mut self) {
-        let judged = self.judged;
         *self = Self::new(self.s);
-        self.judged = judged;
-    }
-
-    /// The share of the prediction that is proven, per frequency: 0 when it
-    /// has nothing to do with what comes, 1 when it fits.
-    fn proven(&self) -> Vec<f32> {
-        (0..=BLOCK)
-            .map(|k| {
-                // Neighbours together, a single frequency is too uncertain.
-                let near = k.saturating_sub(3)..(k + 4).min(BLOCK + 1);
-                let met: f32 = self.met[near.clone()].iter().sum();
-                let made: f32 = self.made[near].iter().sum();
-                // The judge sees only a part of a true return, and a little of
-                // every voice: little proof is none, half of it is enough.
-                ((met / made - DOUBT) / (ENOUGH - DOUBT)).clamp(0.0, 1.0)
-            })
-            .collect()
     }
 
     fn taps(&self) -> Vec<f32> {
-        // The plain one stays as the training computes it.
-        let share = if self.judged {
-            self.proven()
-        } else {
-            vec![1.0; BLOCK + 1]
-        };
         self.way
             .iter()
-            .flat_map(|w| {
-                let w = w.iter().zip(&share).map(|(w, s)| w * s).collect();
-                self.time(w).into_iter().take(BLOCK)
-            })
+            .flat_map(|w| self.time(w.clone()).into_iter().take(BLOCK))
             .collect()
     }
 }
@@ -234,13 +177,8 @@ fn whiten(x: &[f32], a: &[f32; ORDER + 1]) -> Vec<f32> {
 
 pub struct Canceller<P> {
     inner: P,
-    /// The same voice filter, but it hears the microphone before anything is
-    /// subtracted. What it takes away cannot be the canceller's own mistake.
-    judge: Option<P>,
     /// Learn from what `inner` took away, not from the whole microphone.
     guided: bool,
-    /// What the judge let through, one step late.
-    judged: Vec<f32>,
     learner: Learner,
     /// The learned way, ready to use, and what it is fed with.
     way: PartitionedFir,
@@ -254,7 +192,10 @@ pub struct Canceller<P> {
     /// The way as learned from this block. It is used from the next block on,
     /// so that the work can be spread over the steps between.
     next: Vec<f32>,
-    /// Smoothed power before and after the subtraction.
+    /// The prediction of the step before.
+    back_before: Vec<f32>,
+    /// Smoothed power without and with the prediction: of the microphone, or
+    /// for a guided one of what `inner` took away.
     before: f32,
     after: f32,
 }
@@ -264,9 +205,7 @@ impl<P: Processor> Canceller<P> {
         let taps = s.taps;
         Self {
             inner,
-            judge: None,
             guided: false,
-            judged: vec![0.0; BLOCK + ORDER],
             way: PartitionedFir::new(&vec![0.0; taps], HOP),
             mic: vec![0.0; BLOCK + ORDER + HOP],
             kept: vec![0.0; BLOCK + ORDER],
@@ -274,6 +213,7 @@ impl<P: Processor> Canceller<P> {
             clean: vec![0.0; LOOK],
             fresh: 0,
             next: vec![0.0; taps],
+            back_before: vec![0.0; HOP],
             before: 0.0,
             after: 0.0,
             learner: Learner::new(s),
@@ -290,15 +230,6 @@ impl<P: Processor> Canceller<P> {
             ..Self::new(inner, s)
         }
     }
-
-    /// Guided, for a filter that trusts every prediction: only what `judge`
-    /// has seen too is subtracted. Both answer one step late.
-    pub fn judged(inner: P, judge: P, s: Settings) -> Self {
-        let mut c = Self::guided(inner, s);
-        c.judge = Some(judge);
-        c.learner.judged = true;
-        c
-    }
 }
 
 fn push(history: &mut [f32], block: &[f32]) {
@@ -307,35 +238,49 @@ fn push(history: &mut [f32], block: &[f32]) {
     history[at..].copy_from_slice(block);
 }
 
-impl<P: Processor> Processor for Canceller<P> {
-    fn process(&mut self, block: &mut [f32]) {
-        push(&mut self.mic, block);
-        if let Some(judge) = &mut self.judge {
-            let mut raw = block.to_vec();
-            judge.process(&mut raw);
-            push(&mut self.judged, &raw);
-        }
-        // Nothing comes back sooner than one step after it was sent.
-        let mut back = vec![0.0; HOP];
-        let newest = self.sent.len() - HOP;
-        self.way.push(&self.sent[newest..], &mut back);
+impl<P> Canceller<P> {
+    /// Starts again when the prediction makes it worse: the way has changed.
+    fn got_worse(&mut self, without: &[f32], with: &[f32]) -> bool {
         let power = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
-        self.before += 0.05 * (power(block) - self.before);
-        let taken: Vec<f32> = block.iter().zip(&back).map(|(m, b)| m - b).collect();
-        self.after += 0.05 * (power(&taken) - self.after);
-        if self.after > 2.0 * self.before {
-            // The prediction makes it worse: the way has changed. Start again.
+        self.before += 0.05 * (power(without) - self.before);
+        self.after += 0.05 * (power(with) - self.after);
+        let worse = self.after > 2.0 * self.before;
+        if worse {
             self.learner.forget();
             self.next.fill(0.0);
             self.way.replace(&self.next);
             self.after = self.before;
-            back.fill(0.0);
-            push(&mut self.clean, block);
-        } else {
-            push(&mut self.clean, &taken);
         }
+        worse
+    }
+}
+
+impl<P: Processor> Processor for Canceller<P> {
+    fn process(&mut self, block: &mut [f32]) {
+        push(&mut self.mic, block);
+        // Nothing comes back sooner than one step after it was sent.
+        let mut back = vec![0.0; HOP];
+        let newest = self.sent.len() - HOP;
+        self.way.push(&self.sent[newest..], &mut back);
+        let less =
+            |x: &[f32], y: &[f32]| -> Vec<f32> { x.iter().zip(y).map(|(x, y)| x - y).collect() };
+        if !self.guided && self.got_worse(block, &less(block, &back)) {
+            back.fill(0.0);
+        }
+        push(&mut self.clean, &less(block, &back));
         self.inner.process_with(block, &back);
         push(&mut self.kept, block);
+        if self.guided {
+            // The prediction of the step before against what `inner` took away
+            // of it. Not against the microphone: a voice and its return can
+            // cancel each other there.
+            let end = self.mic.len() - HOP;
+            let taken = less(&self.mic[end - HOP..end], block);
+            if self.got_worse(&taken, &less(&taken, &self.back_before)) {
+                back.fill(0.0);
+            }
+            self.back_before.copy_from_slice(&back);
+        }
         self.fresh += HOP;
         if self.fresh == BLOCK {
             self.fresh = 0;
@@ -349,15 +294,10 @@ impl<P: Processor> Processor for Canceller<P> {
                 };
                 let sent = whiten(&self.sent[..self.sent.len() - HOP], &a);
                 let taken = without(&self.kept);
-                if self.judge.is_some() {
-                    self.learner.learn(&taken, &sent, &without(&self.judged));
-                } else {
-                    self.learner.learn(&taken, &sent, &taken);
-                }
+                self.learner.learn(&taken, &sent);
             } else {
                 let mic = whiten(&self.mic[HOP..], &a);
-                self.learner
-                    .learn(&mic, &whiten(&self.sent[HOP..], &a), &mic);
+                self.learner.learn(&mic, &whiten(&self.sent[HOP..], &a));
             }
             self.way.replace(&self.next);
             self.next = self.learner.taps();
@@ -367,10 +307,6 @@ impl<P: Processor> Processor for Canceller<P> {
 
     fn reset(&mut self) {
         self.inner.reset();
-        if let Some(judge) = &mut self.judge {
-            judge.reset();
-        }
-        self.judged.fill(0.0);
         self.learner.forget();
         self.next.fill(0.0);
         self.way = PartitionedFir::new(&vec![0.0; self.learner.s.taps], HOP);
@@ -379,6 +315,7 @@ impl<P: Processor> Processor for Canceller<P> {
             &mut self.kept,
             &mut self.sent,
             &mut self.clean,
+            &mut self.back_before,
         ] {
             h.fill(0.0);
         }
@@ -389,8 +326,6 @@ impl<P: Processor> Processor for Canceller<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::TAU;
-
     use crate::{
         closed_loop::{ClosedLoop, Nothing},
         limit::critical_gain_db,
@@ -411,61 +346,6 @@ mod tests {
         let quiet = late(&mut Canceller::new(Nothing, Settings::default()));
         assert!(howl > 0.1, "without it: {howl}");
         assert!(quiet < 0.03, "with it: {quiet}");
-    }
-
-    /// A held note with overtones and a slow vibrato, the hardest voice for a
-    /// canceller: it resembles its own return.
-    fn held_note() -> Vec<f32> {
-        let mut phase = 0.0f32;
-        (0..96_000)
-            .map(|n| {
-                let t = n as f32 / 48_000.0;
-                phase += TAU * 220.0 * (1.0 + 0.01 * (TAU * 5.0 * t).sin()) / 48_000.0;
-                (1..=8)
-                    .map(|k| (phase * k as f32).sin() / k as f32)
-                    .sum::<f32>()
-                    * 0.05
-            })
-            .collect()
-    }
-
-    /// A voice filter that lets a share of everything through and answers one
-    /// step late, as the network does.
-    struct Late(f32, [f32; HOP]);
-
-    impl Processor for Late {
-        fn process(&mut self, block: &mut [f32]) {
-            block.swap_with_slice(&mut self.1);
-            block.iter_mut().for_each(|v| *v *= self.0);
-        }
-
-        fn reset(&mut self) {
-            self.1 = [0.0; HOP];
-        }
-    }
-
-    /// How much of the held note is changed without any loop, dB, beyond what
-    /// the voice filter itself does.
-    fn harm(share: f32, make: impl Fn(Late, Late) -> Canceller<Late>) -> f32 {
-        let late = || Late(share, [0.0; HOP]);
-        let mut c = make(late(), late());
-        let note = held_note();
-        let mut out = note.clone();
-        for block in out.as_chunks_mut::<HOP>().0 {
-            c.process(block);
-        }
-        let power = |x: &mut dyn Iterator<Item = f32>| x.map(|v| v * v).sum::<f32>();
-        let miss = power(&mut note.iter().zip(&out[HOP..]).map(|(a, b)| a * share - b));
-        10.0 * (miss / power(&mut note.iter().copied()) + 1e-12).log10()
-    }
-
-    #[test]
-    fn a_held_note_is_not_taken_for_its_own_return() {
-        let s = Settings::default();
-        let plain = harm(0.95, |p, _| Canceller::new(p, s));
-        let judged = harm(0.95, |p, j| Canceller::judged(p, j, s));
-        println!("plain {plain:.1}, judged {judged:.1} dB");
-        assert!(judged < -20.0 && plain > judged + 6.0);
     }
 
     #[test]

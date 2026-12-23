@@ -125,7 +125,6 @@ fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
         let build: fn(&Make, Settings) -> Canceller<Box<dyn Processor>> = match kind {
             "cancel" => |make, s| Canceller::new(make(), s),
             "guided" => |make, s| Canceller::guided(make(), s),
-            "judged" => |make, s| Canceller::judged(make(), make(), s),
             _ => return Err(format!("unknown processor `{name}`").into()),
         };
         let mut s = Settings::default();

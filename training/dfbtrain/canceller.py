@@ -57,6 +57,7 @@ class Canceller:
         self.kept = torch.zeros(batch, BLOCK + ORDER, device=device)
         self.sent = torch.zeros(batch, TAPS + SIZE + ORDER + 2 * F.HOP, device=device)
         self.clean = torch.zeros(batch, LOOK, device=device)
+        self.back_before = torch.zeros(batch, F.HOP, device=device)
         self.before = torch.zeros(batch, device=device)
         self.after = torch.zeros(batch, device=device)
         self.count = 0
@@ -98,13 +99,10 @@ class Canceller:
         time = torch.fft.irfft(way, SIZE)[..., :BLOCK]
         self.way = torch.fft.rfft(time, SIZE)
 
-    def __call__(self, block):
-        self.mic = torch.cat([self.mic[:, F.HOP :], block], 1)
-        self.back = self._back()
-        taken = block - self.back
-        self.before += 0.05 * ((block**2).sum(1) - self.before)
-        self.after += 0.05 * ((taken**2).sum(1) - self.after)
-        # The prediction makes it worse: the way has changed. Start again.
+    def _got_worse(self, without, with_):
+        """The rows whose prediction makes it worse start again: the way has changed there."""
+        self.before += 0.05 * ((without**2).sum(1) - self.before)
+        self.after += 0.05 * ((with_**2).sum(1) - self.after)
         lost = self.after > 2 * self.before
         if bool(lost.any()):
             self.way[lost] = 0
@@ -114,10 +112,22 @@ class Canceller:
             self.next[lost] = 0
             self.after = torch.where(lost, self.before, self.after)
             self.back = torch.where(lost[:, None], 0.0, self.back)
-            taken = block - self.back
-        self.clean = torch.cat([self.clean[:, F.HOP :], taken], 1)
-        out = self.inner(block, self.back)
+
+    def __call__(self, block):
+        self.mic = torch.cat([self.mic[:, F.HOP :], block], 1)
+        self.back = self._back()
+        if not self.guided:
+            self._got_worse(block, block - self.back)
+        expected = self.back
+        self.clean = torch.cat([self.clean[:, F.HOP :], block - expected], 1)
+        out = self.inner(block, expected)
         self.kept = torch.cat([self.kept[:, F.HOP :], out], 1)
+        if self.guided:
+            # The prediction of the step before against what `inner` took away of it. Not against the
+            # microphone: a voice and its return can cancel each other there.
+            taken = self.mic[:, -2 * F.HOP : -F.HOP] - out
+            self._got_worse(taken, taken - self.back_before)
+            self.back_before, self.back = self.back, expected
         self.count += 1
         if self.count % (BLOCK // F.HOP) == 0:
             self._learn()

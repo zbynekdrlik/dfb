@@ -27,7 +27,7 @@ uv run python -m dfbtrain.rooms ~/data/dfb/rooms/test.dfir --count 100 --seed 90
 uv run python -m dfbtrain.train <name>  # weights land in ~/data/dfb/runs/<name>
 cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
   --voices ~/data/dfb/bench/valid --processor net:<weights>
-# with the canceller: `live:<weights>` for a network with two inputs, `judged+net:<weights>` for one
+# with the canceller, for a network with two inputs: `live:<weights>`
 # `harm` must pass before any gain counts
 cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
 ```

@@ -341,10 +341,6 @@ fn push(history: &mut [f32], block: &[f32]) {
     history[at..].copy_from_slice(block);
 }
 
-fn power(x: &[f32]) -> f32 {
-    dot(x, x)
-}
-
 /// The network with the expected return as its second input.
 pub struct Canceller<G> {
     stft: Stft<G>,
@@ -360,9 +356,12 @@ pub struct Canceller<G> {
     without: Vec<f32>,
     /// Steps since the last look.
     fresh: usize,
-    /// Smoothed power of the microphone and of what the prediction leaves.
-    before: f32,
-    after: f32,
+    /// The prediction of the step before.
+    back_before: Vec<f32>,
+    /// Smoothed power of what the network took away, and of what the
+    /// prediction missed of it.
+    taken: f32,
+    wrong: f32,
 }
 
 impl<G: PairGain> Canceller<G> {
@@ -378,8 +377,9 @@ impl<G: PairGain> Canceller<G> {
             back: vec![0.0; hop],
             without: vec![0.0; hop],
             fresh: 0,
-            before: 0.0,
-            after: 0.0,
+            back_before: vec![0.0; hop],
+            taken: 0.0,
+            wrong: 0.0,
             learner,
         }
     }
@@ -413,21 +413,29 @@ impl<G: PairGain> Canceller<G> {
         for ((o, m), b) in self.without.iter_mut().zip(block).zip(&self.back) {
             *o = m - b;
         }
-        self.before += 0.05 * (power(block) - self.before) + NOTHING;
-        self.after += 0.05 * (power(&self.without) - self.after) + NOTHING;
-        // The prediction makes it worse, or is no number: the way has changed.
-        if self.after > 2.0 * self.before || !self.after.is_finite() {
-            self.forget();
-            self.after = self.before;
-            self.back.fill(0.0);
-            self.without.copy_from_slice(block);
-        }
         push(&mut self.clean, &self.without);
     }
 
     /// `kept` is what the network let through, one step late.
     fn learn_from(&mut self, kept: &[f32]) {
         push(&mut self.kept, kept);
+        // The prediction of the step before against what the network took away
+        // of it. Not against the microphone: a voice and its return can cancel
+        // each other there, and the right prediction would look wrong.
+        let step = self.mic.len() - 2 * kept.len()..;
+        let (mut taken, mut wrong) = (0.0, 0.0);
+        for ((m, k), b) in self.mic[step].iter().zip(kept).zip(&self.back_before) {
+            taken += (m - k).powi(2);
+            wrong += (m - k - b).powi(2);
+        }
+        self.back_before.copy_from_slice(&self.back);
+        self.taken += 0.05 * (taken - self.taken) + NOTHING;
+        self.wrong += 0.05 * (wrong - self.wrong) + NOTHING;
+        // Worse than no prediction, or no number: the way has changed.
+        if self.wrong > 2.0 * self.taken || !self.wrong.is_finite() {
+            self.forget();
+            self.wrong = self.taken;
+        }
         self.fresh += 1;
         if self.fresh == STEPS {
             self.fresh = 0;
@@ -453,6 +461,8 @@ impl<G: PairGain> Canceller<G> {
     fn forget(&mut self) {
         self.learner.forget();
         self.convolver.way.fill(Complex32::default());
+        self.back.fill(0.0);
+        self.back_before.fill(0.0);
     }
 
     pub fn reset(&mut self) {
@@ -468,7 +478,8 @@ impl<G: PairGain> Canceller<G> {
         ] {
             h.fill(0.0);
         }
-        (self.fresh, self.before, self.after) = (0, 0.0, 0.0);
+        self.back_before.fill(0.0);
+        (self.fresh, self.taken, self.wrong) = (0, 0.0, 0.0);
     }
 }
 
@@ -476,6 +487,10 @@ impl<G: PairGain> Canceller<G> {
 mod tests {
     use super::*;
     use crate::FrameGain;
+
+    fn power(x: &[f32]) -> f32 {
+        dot(x, x)
+    }
 
     struct Unused;
     impl FrameGain for Unused {
