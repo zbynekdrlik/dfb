@@ -272,7 +272,7 @@ def main(argv=None):
             state = {"net": net.state_dict(), "steady": steady.state_dict(), "step": step, "best": best}
             state |= {"optimiser": optimiser.state_dict()}
             torch.save(state, saved.with_suffix(".new"))
-            saved.with_suffix(".new").rename(saved)
+            saved.with_suffix(".new").replace(saved)
 
 
 if __name__ == "__main__":

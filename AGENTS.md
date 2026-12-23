@@ -24,7 +24,8 @@ cd training && uv run pytest            # Python; builds the benchmark too
 uv run python -m dfbtrain.voices fetch  # then prepare, then clips
 uv run python -m dfbtrain.fetch halls   # and singers; then dfbtrain.measured
 uv run python -m dfbtrain.rooms ~/data/dfb/rooms/test.dfir --count 100 --seed 900001
-uv run python -m dfbtrain.train <name>  # weights land in ~/data/dfb/runs/<name>
+uv run python -m dfbtrain.watch <name>  # training with a watch over the card; weights land in
+                                        # ~/data/dfb/runs/<name>, a file <name>.stop there ends it
 cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
   --voices ~/data/dfb/bench/valid --processor net:<weights>
 # with the canceller, for a network with two inputs: `live:<weights>`
