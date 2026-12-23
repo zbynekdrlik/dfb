@@ -12,6 +12,20 @@ pub trait FrameGain {
     fn reset(&mut self);
 }
 
+/// Also hears what a canceller expects to return from the PA, and decides how
+/// much of it to take away before the gain.
+pub trait PairGain: FrameGain {
+    /// `back` is the power of the prediction, `share` (0 to 1) the part of it
+    /// that is subtracted.
+    fn gains_and_shares(
+        &mut self,
+        power: &[f32],
+        back: &[f32],
+        gains: &mut [f32],
+        shares: &mut [f32],
+    );
+}
+
 /// What went wrong in a step. The output of a faulty step is silence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -22,25 +36,72 @@ pub enum Fault {
     Gain,
 }
 
-pub struct Stft<G> {
-    gain: G,
-    hop: usize,
+/// The last window of one signal and its spectrum.
+struct Ear {
+    forward: Arc<dyn RealToComplex<f32>>,
+    analysis: Vec<f32>,
     /// `2 / sum(window)`: turns a bin's size into the level of a tone.
     level: f32,
-    forward: Arc<dyn RealToComplex<f32>>,
-    inverse: Arc<dyn ComplexToReal<f32>>,
-    analysis: Vec<f32>,
-    /// Output window over the last two steps, with the FFT's scale in it.
-    synthesis: Vec<f32>,
     input: Vec<f32>,
     time: Vec<f32>,
     spectrum: Vec<Complex32>,
     power: Vec<f32>,
+    scratch: Vec<Complex32>,
+}
+
+impl Ear {
+    fn new(forward: Arc<dyn RealToComplex<f32>>, n_fft: usize, hop: usize) -> Self {
+        let analysis = analysis_window(n_fft, hop);
+        Self {
+            level: 2.0 / analysis.iter().sum::<f32>(),
+            analysis,
+            input: vec![0.0; n_fft],
+            time: vec![0.0; n_fft],
+            spectrum: forward.make_output_vec(),
+            power: vec![0.0; n_fft / 2 + 1],
+            scratch: forward.make_scratch_vec(),
+            forward,
+        }
+    }
+
+    /// Takes the newest step. Says no when it held something that is not a
+    /// number; that counts as zero.
+    fn hear(&mut self, block: &[f32]) -> bool {
+        let (n, hop) = (self.input.len(), block.len());
+        self.input.copy_within(hop.., 0);
+        let mut good = true;
+        for (i, b) in self.input[n - hop..].iter_mut().zip(block) {
+            good &= b.is_finite();
+            *i = if b.is_finite() { *b } else { 0.0 };
+        }
+        for ((t, i), w) in self.time.iter_mut().zip(&self.input).zip(&self.analysis) {
+            *t = i * w;
+        }
+        self.forward
+            .process_with_scratch(&mut self.time, &mut self.spectrum, &mut self.scratch)
+            .expect("buffer sizes come from the plan");
+        for (p, s) in self.power.iter_mut().zip(&self.spectrum) {
+            *p = s.norm_sqr() * self.level * self.level;
+        }
+        good
+    }
+}
+
+pub struct Stft<G> {
+    gain: G,
+    hop: usize,
+    mic: Ear,
+    /// The predicted return.
+    back: Ear,
+    inverse: Arc<dyn ComplexToReal<f32>>,
+    /// Output window over the last two steps, with the FFT's scale in it.
+    synthesis: Vec<f32>,
     gains: Vec<f32>,
+    shares: Vec<f32>,
+    time: Vec<f32>,
     /// The half-finished output of the newest step.
     tail: Vec<f32>,
-    scratch_f: Vec<Complex32>,
-    scratch_i: Vec<Complex32>,
+    scratch: Vec<Complex32>,
 }
 
 /// Rises slowly over `n_fft - hop` samples and falls over the last `hop`.
@@ -80,25 +141,20 @@ impl<G: FrameGain> Stft<G> {
         let mut planner = RealFftPlanner::<f32>::new();
         let forward = planner.plan_fft_forward(n_fft);
         let inverse = planner.plan_fft_inverse(n_fft);
-        let analysis = analysis_window(n_fft, hop);
         let scale = 1.0 / n_fft as f32;
         Self {
             hop,
-            level: 2.0 / analysis.iter().sum::<f32>(),
             synthesis: synthesis_window(n_fft, hop)
                 .iter()
                 .map(|w| w * scale)
                 .collect(),
-            analysis,
-            input: vec![0.0; n_fft],
-            time: vec![0.0; n_fft],
-            spectrum: forward.make_output_vec(),
-            power: vec![0.0; n_fft / 2 + 1],
+            mic: Ear::new(forward.clone(), n_fft, hop),
+            back: Ear::new(forward, n_fft, hop),
             gains: vec![0.0; n_fft / 2 + 1],
+            shares: vec![0.0; n_fft / 2 + 1],
+            time: vec![0.0; n_fft],
             tail: vec![0.0; hop],
-            scratch_f: forward.make_scratch_vec(),
-            scratch_i: inverse.make_scratch_vec(),
-            forward,
+            scratch: inverse.make_scratch_vec(),
             inverse,
             gain,
         }
@@ -107,61 +163,76 @@ impl<G: FrameGain> Stft<G> {
     /// One step in place: takes `hop` samples and gives the ones of the step
     /// before, filtered.
     pub fn process_hop(&mut self, block: &mut [f32]) -> Fault {
-        let (n, hop) = (self.input.len(), self.hop);
-        assert_eq!(block.len(), hop, "one step is {hop} samples");
-        self.input.copy_within(hop.., 0);
-        let mut fault = Fault::None;
-        for (i, b) in self.input[n - hop..].iter_mut().zip(block.iter()) {
-            *i = if b.is_finite() {
-                *b
-            } else {
-                fault = Fault::Input;
-                0.0
-            };
-        }
-        for ((t, i), w) in self.time.iter_mut().zip(&self.input).zip(&self.analysis) {
-            *t = i * w;
-        }
-        self.forward
-            .process_with_scratch(&mut self.time, &mut self.spectrum, &mut self.scratch_f)
-            .expect("buffer sizes come from the plan");
-        for (p, s) in self.power.iter_mut().zip(&self.spectrum) {
-            *p = s.norm_sqr() * self.level * self.level;
-        }
-        self.gain.gains(&self.power, &mut self.gains);
+        assert_eq!(block.len(), self.hop, "one step is {} samples", self.hop);
+        let good = self.mic.hear(block);
+        self.gain.gains(&self.mic.power, &mut self.gains);
+        self.finish(block, good)
+    }
+
+    /// From the gains to the sound.
+    fn finish(&mut self, block: &mut [f32], good: bool) -> Fault {
+        let (n, hop) = (self.time.len(), self.hop);
         if self.gains.iter().any(|g| !g.is_finite()) {
             self.gain.reset();
             self.tail.fill(0.0);
             block.fill(0.0);
             return Fault::Gain;
         }
-        for (s, g) in self.spectrum.iter_mut().zip(&self.gains) {
+        let spectrum = &mut self.mic.spectrum;
+        for (s, g) in spectrum.iter_mut().zip(&self.gains) {
             *s *= *g;
         }
-        self.spectrum[0].im = 0.0;
-        self.spectrum[n / 2].im = 0.0;
+        spectrum[0].im = 0.0;
+        spectrum[n / 2].im = 0.0;
         self.inverse
-            .process_with_scratch(&mut self.spectrum, &mut self.time, &mut self.scratch_i)
+            .process_with_scratch(spectrum, &mut self.time, &mut self.scratch)
             .expect("buffer sizes come from the plan");
         let last = &self.time[n - 2 * hop..];
         for (k, b) in block.iter_mut().enumerate() {
             *b = self.tail[k] + last[k] * self.synthesis[k];
             self.tail[k] = last[hop + k] * self.synthesis[hop + k];
         }
-        if fault != Fault::None {
+        if good {
+            Fault::None
+        } else {
             block.fill(0.0);
+            Fault::Input
         }
-        fault
     }
 
     pub fn reset(&mut self) {
-        self.input.fill(0.0);
+        self.mic.input.fill(0.0);
+        self.back.input.fill(0.0);
         self.tail.fill(0.0);
         self.gain.reset();
     }
 
     pub fn gain(&self) -> &G {
         &self.gain
+    }
+}
+
+impl<G: PairGain> Stft<G> {
+    /// Like `process_hop`, with the return a canceller expects in this step.
+    pub fn process_hop_with(&mut self, block: &mut [f32], back: &[f32]) -> Fault {
+        assert_eq!(block.len(), self.hop, "one step is {} samples", self.hop);
+        assert_eq!(back.len(), self.hop, "one step is {} samples", self.hop);
+        // Both are heard in any case, so that the two histories stay together.
+        let good = self.mic.hear(block) & self.back.hear(back);
+        self.gain.gains_and_shares(
+            &self.mic.power,
+            &self.back.power,
+            &mut self.gains,
+            &mut self.shares,
+        );
+        if self.shares.iter().any(|s| !s.is_finite()) {
+            self.gains.fill(f32::NAN);
+        }
+        let mic = self.mic.spectrum.iter_mut();
+        for ((m, b), s) in mic.zip(&self.back.spectrum).zip(&self.shares) {
+            *m -= b * s;
+        }
+        self.finish(block, good)
     }
 }
 
@@ -241,6 +312,40 @@ mod tests {
                 assert!((y[n] - x[n - 64]).abs() < 1e-5);
             }
         }
+    }
+
+    #[test]
+    fn a_trusted_prediction_is_taken_away() {
+        struct Trust(f32);
+        impl FrameGain for Trust {
+            fn gains(&mut self, _: &[f32], out: &mut [f32]) {
+                out.fill(1.0);
+            }
+            fn reset(&mut self) {}
+        }
+        impl PairGain for Trust {
+            fn gains_and_shares(&mut self, _: &[f32], _: &[f32], g: &mut [f32], s: &mut [f32]) {
+                g.fill(1.0);
+                s.fill(self.0);
+            }
+        }
+        let (x, back) = (signal(64 * 50), signal(64 * 90)[64 * 40..].to_vec());
+        for share in [0.0, 0.4, 1.0] {
+            let mut stft = Stft::new(1024, 64, Trust(share));
+            let mut y = x.clone();
+            for (b, p) in y.chunks_mut(64).zip(back.chunks(64)) {
+                assert_eq!(stft.process_hop_with(b, p), Fault::None);
+            }
+            for n in 64..x.len() {
+                let want = x[n - 64] - share * back[n - 64];
+                assert!((y[n] - want).abs() < 1e-5, "share {share}, sample {n}");
+            }
+        }
+        // A share that is not a number: silence, not noise.
+        let mut stft = Stft::new(1024, 64, Trust(f32::NAN));
+        let mut b = x[..64].to_vec();
+        assert_eq!(stft.process_hop_with(&mut b, &back[..64]), Fault::Gain);
+        assert!(b.iter().all(|v| *v == 0.0));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The network: a gain for each band from the present and the past only.
 //! `training/dfbtrain/{features,model}.py` is the same thing for training.
 
-use crate::FrameGain;
+use crate::{FrameGain, PairGain};
 use serde::Deserialize;
 use std::fmt;
 
@@ -26,9 +26,16 @@ fn bad(what: impl Into<String>) -> LoadError {
 struct Head {
     about: serde_json::Value,
     hidden: usize,
+    /// 1: the microphone. 2: also the return a canceller expects.
+    #[serde(default = "one")]
+    inputs: usize,
     setup: Setup,
     edges: Vec<usize>,
     tensors: Vec<Entry>,
+}
+
+fn one() -> usize {
+    1
 }
 
 #[derive(Deserialize)]
@@ -141,6 +148,7 @@ pub struct Network {
     seen: Vec<f32>,
     x: Vec<f32>,
     both: Vec<f32>,
+    /// Gains, and with two inputs the shares behind them.
     bands: Vec<f32>,
 }
 
@@ -188,7 +196,9 @@ impl Network {
         let (n, setup) = (head.hidden, head.setup.clone());
         let (bands, bins) = (setup.bands, setup.window / 2 + 1);
         let edges = head.edges.clone();
+        let wide = head.inputs * bands;
         if n == 0
+            || !(1..=2).contains(&head.inputs)
             || edges.len() != bands + 1
             || edges.first() != Some(&0)
             || edges.last() != Some(&bins)
@@ -223,17 +233,17 @@ impl Network {
         Ok(Self {
             about: head.about.clone(),
             spread: spread(&edges, bins),
-            mean: tensor("mean", &[bands])?,
-            scale: tensor("scale", &[bands])?,
-            into: dense("into", n, bands)?,
+            mean: tensor("mean", &[wide])?,
+            scale: tensor("scale", &[wide])?,
+            into: dense("into", n, wide)?,
             first: gru("first")?,
             second: gru("second")?,
-            out: dense("out", bands, 2 * n)?,
+            out: dense("out", wide, 2 * n)?,
             level: setup.floor_db,
-            seen: vec![0.0; bands],
+            seen: vec![0.0; wide],
             x: vec![0.0; n],
             both: vec![0.0; 2 * n],
-            bands: vec![0.0; bands],
+            bands: vec![0.0; wide],
             edges,
             setup,
         })
@@ -242,6 +252,11 @@ impl Network {
     /// Where the weights come from: code version, data, score.
     pub fn about(&self) -> &serde_json::Value {
         &self.about
+    }
+
+    /// Whether it also hears the return a canceller expects.
+    pub fn hears_return(&self) -> bool {
+        self.seen.len() > self.setup.bands
     }
 
     /// Window and step the network was trained with, at 48 kHz.
@@ -288,19 +303,18 @@ fn spread(edges: &[usize], bins: usize) -> Vec<(usize, f32)> {
         .collect()
 }
 
-impl FrameGain for Network {
-    /// `power` may have more bins than the network knows (a higher sample rate
-    /// with a longer window); those get the gain of the highest band.
-    fn gains(&mut self, power: &[f32], out: &mut [f32]) {
-        let [low, high] = self.setup.voice_bins;
-        let loud: f32 = power[low..high].iter().sum();
-        self.follow(10.0 * (loud + 1e-12).log10());
+impl Network {
+    /// Levels of the bands against the running level, from place `at` on.
+    fn look(&mut self, power: &[f32], at: usize) {
         let [least, most] = self.setup.range_db;
-        for (b, w) in self.edges.windows(2).enumerate() {
+        for (w, k) in self.edges.windows(2).zip(at..) {
             let mean = power[w[0]..w[1]].iter().sum::<f32>() / (w[1] - w[0]) as f32;
             let level = (10.0 * (mean + 1e-20).log10() - self.level).clamp(least, most);
-            self.seen[b] = (level - self.mean[b]) * self.scale[b];
+            self.seen[k] = (level - self.mean[k]) * self.scale[k];
         }
+    }
+
+    fn think(&mut self) {
         self.into.run(&self.seen, &mut self.x);
         for x in &mut self.x {
             *x = x.max(0.0);
@@ -314,21 +328,70 @@ impl FrameGain for Network {
         for b in &mut self.bands {
             *b = sigmoid(*b);
         }
+    }
+
+    /// From bands to single frequencies, from place `at` on.
+    fn spread_out(&self, at: usize, out: &mut [f32]) {
+        let bands = &self.bands[at..at + self.setup.bands];
         for (o, (b, t)) in out.iter_mut().zip(&self.spread) {
             *o = if *t > 0.0 {
-                self.bands[*b] + t * (self.bands[b + 1] - self.bands[*b])
+                bands[*b] + t * (bands[b + 1] - bands[*b])
             } else {
-                self.bands[*b]
+                bands[*b]
             };
         }
         if out.len() > self.spread.len() {
-            out[self.spread.len()..].fill(self.bands[self.bands.len() - 1]);
+            out[self.spread.len()..].fill(bands[bands.len() - 1]);
         }
+    }
+
+    fn start(&mut self, power: &[f32]) {
+        let [low, high] = self.setup.voice_bins;
+        let loud: f32 = power[low..high].iter().sum();
+        self.follow(10.0 * (loud + 1e-12).log10());
+        self.look(power, 0);
+    }
+}
+
+impl FrameGain for Network {
+    /// `power` may have more bins than the network knows (a higher sample rate
+    /// with a longer window); those get the gain of the highest band. A network
+    /// with two inputs takes this as "nothing is expected to return".
+    fn gains(&mut self, power: &[f32], out: &mut [f32]) {
+        self.start(power);
+        let (bands, least) = (self.setup.bands, self.setup.range_db[0]);
+        for k in bands..self.seen.len() {
+            self.seen[k] = (least - self.mean[k]) * self.scale[k];
+        }
+        self.think();
+        self.spread_out(0, out);
     }
 
     fn reset(&mut self) {
         self.level = self.setup.floor_db;
         self.first.h.fill(0.0);
         self.second.h.fill(0.0);
+    }
+}
+
+impl PairGain for Network {
+    /// A network with one input trusts no prediction.
+    fn gains_and_shares(
+        &mut self,
+        power: &[f32],
+        back: &[f32],
+        gains: &mut [f32],
+        shares: &mut [f32],
+    ) {
+        if !self.hears_return() {
+            shares.fill(0.0);
+            return self.gains(power, gains);
+        }
+        let bands = self.setup.bands;
+        self.start(power);
+        self.look(back, bands);
+        self.think();
+        self.spread_out(0, gains);
+        self.spread_out(bands, shares);
     }
 }

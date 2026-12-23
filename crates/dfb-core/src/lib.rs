@@ -4,4 +4,4 @@ mod network;
 mod stft;
 
 pub use network::{LoadError, Network};
-pub use stft::{Fault, FrameGain, Stft, analysis_window, synthesis_window};
+pub use stft::{Fault, FrameGain, PairGain, Stft, analysis_window, synthesis_window};
