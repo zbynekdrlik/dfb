@@ -182,14 +182,18 @@ class Material:
         banks = [bank] if isinstance(bank, str | Path) else bank
         self.rooms = np.concatenate([rooms.read_bank(b) for b in banks])
 
-    def _voice(self):
-        rng = self.rng
+    def _voice(self, sung=None):
+        """`sung`: the share of singing among the recorded voices, else as in `SHARES`."""
+        rng, share = self.rng, self.share
+        if sung is not None:
+            spoken = np.array([k == "vctk" for k in self.kinds])
+            share = np.where(spoken, 1 - sung, sung * share / share[~spoken].sum())
         kind = rng.random()
         if kind < SILENT:
             return np.zeros(SAMPLES, np.float32)
         if kind < SILENT + STEADY:
             return steady_note(rng, SAMPLES).astype(np.float32)
-        people = self.people[self.kinds[rng.choice(len(self.kinds), p=self.share)]]
+        people = self.people[self.kinds[rng.choice(len(self.kinds), p=share)]]
         x = people[rng.integers(len(people))]
         at = rng.integers(0, len(x) - SAMPLES)
         return np.asarray(x[at : at + SAMPLES], np.float32) / 32767
@@ -204,9 +208,9 @@ class Material:
         end = torch.where(self.behind.uniform(n, 0, 1) < ENDS, end, float("inf"))[:, None]
         return ((end - torch.arange(SAMPLES, device=self.device)) / (0.02 * F.RATE)).clamp(0, 1)
 
-    def batch(self, n, gain_db):
+    def batch(self, n, gain_db, sung=None):
         """`n` examples whose loop gain ends between the two values of `gain_db`."""
-        voice = torch.tensor(np.stack([self._voice() for _ in range(n)]), device=self.device)
+        voice = torch.tensor(np.stack([self._voice(sung) for _ in range(n)]), device=self.device)
         loud = (voice**2).mean(1).sqrt()
         level = self.behind.uniform(n, -55, -20)
         voice = voice / loud.clamp(min=1e-6)[:, None] * 10 ** (level / 20)[:, None]

@@ -44,6 +44,7 @@ class Kind:
     net: bool  # the present network is in the loop
     canceller: bool
     share: float  # of the examples, once the network is in the loop
+    sung: float | None = None  # share of singing among the recorded voices, else as in the material
 
 
 KINDS = {
@@ -60,11 +61,12 @@ ALONE = {
 }
 #: For a network that hears the return, as it is used: the canceller always runs. A howl without any
 #: expected return would teach it to take away held notes on sight. `apart` is a microphone that the
-#: loudspeakers do not reach, where the canceller finds a return in a held note that is none.
+#: loudspeakers do not reach, where the canceller finds a return in a held note that is none. That
+#: happens most in singing, in the first seconds after switching on, so those two sing more.
 PAIR = {
     "both": Kind((2.0, 20.0), net=True, canceller=True, share=0.55),
-    "normal": Kind((-12.0, -2.0), net=True, canceller=True, share=0.3),
-    "apart": Kind((-60.0, -25.0), net=True, canceller=True, share=0.15),
+    "normal": Kind((-12.0, -2.0), net=True, canceller=True, share=0.3, sung=0.8),
+    "apart": Kind((-60.0, -25.0), net=True, canceller=True, share=0.15, sung=0.8),
 }
 #: How far the canceller trusts the way to stay, from quick to slow.
 STAYS = (0.99, 0.9995)
@@ -137,7 +139,7 @@ def heard(batch, kind, net):
 
 
 def fill(pool, material, net, n, kind):
-    b = material.batch(n, kind.gain_db)
+    b = material.batch(n, kind.gain_db, kind.sung)
     mic, back = heard(b, kind, net)
     pool.add(mic, b.source, back)
 
