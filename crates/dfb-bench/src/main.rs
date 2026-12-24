@@ -173,17 +173,23 @@ fn print(name: &str, r: &Report) {
         r.stop_howl_s,
         r.howls_that_stay
     );
-    let curve: Vec<String> = LOUDER_DB
-        .iter()
-        .zip(&r.quality_db)
-        .map(|(l, q)| format!("{l:+.0}: {q:.1}"))
-        .collect();
+    let curve = |values: &[f32]| -> String {
+        let at = |(l, v): (&f32, &f32)| format!("{l:+.0}: {v:.1}");
+        let all: Vec<String> = LOUDER_DB.iter().zip(values).map(at).collect();
+        all.join(", ")
+    };
     println!(
         "  as good as today up to {:+.1} dB (worst tenth {:+.1}) | quality today {:.1}, with it at {}",
         r.clean_db,
         r.clean_db_worst_tenth,
         r.quality_today_db,
-        curve.join(", ")
+        curve(&r.quality_db)
+    );
+    println!(
+        "  left in the pauses today {:.1} dB, with it at {} (worst tenth {})",
+        r.pauses_today_db,
+        curve(&r.pauses_db),
+        curve(&r.pauses_db_worst_tenth)
     );
 }
 

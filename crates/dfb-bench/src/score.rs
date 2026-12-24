@@ -57,6 +57,11 @@ pub struct Score {
     /// Quality with the processing at today's working gain and above, one
     /// value for each of [`LOUDER_DB`].
     pub quality_db: Vec<f32>,
+    /// What comes back from the hall in the pauses, against the voice: today,
+    /// and with the processing at each of [`LOUDER_DB`]. A loop that rings
+    /// quietly shows here long before it counts as ringing.
+    pub pauses_today_db: Option<f32>,
+    pub pauses_db: Vec<Option<f32>>,
     /// How much above today's working gain the sound is still at least as good
     /// as today, without ringing.
     pub clean_db: f32,
@@ -203,6 +208,19 @@ fn stop_howl_s(
     Some(steps as f32 * LOOK as f32 / crate::RATE)
 }
 
+/// Level (dB) of what comes back in the pauses of the voice, against the voice.
+/// `None` for a voice that makes no pauses.
+pub fn left_in_pauses_db(source: &[f32], mic: &[f32]) -> Option<f32> {
+    let (level, floor) = (rms(source), rms(source) * from_db(-30.0));
+    let looks: Vec<&[f32]> = source.chunks(LOOK).collect();
+    // The first quiet look still holds the hall's own reverberation.
+    let left: Vec<f32> = (1..looks.len())
+        .filter(|k| rms(looks[k - 1]) < floor && rms(looks[*k]) < floor)
+        .flat_map(|k| (k * LOOK..((k + 1) * LOOK).min(mic.len())).map(|n| mic[n] - source[n]))
+        .collect();
+    (!left.is_empty()).then(|| crate::db(rms(&left) / level))
+}
+
 /// Lowest gain that rings: up in steps of 2 dB, then the half decibel.
 fn first_ring(case: &Case, source: &[f32], limit: f32, p: &mut dyn Processor) -> f32 {
     let open = Open::new(case, source, p);
@@ -303,13 +321,16 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
     let normal = gain_off - MARGIN_DB;
     let (today, _) = pass(case, &source, normal, &mut Nothing);
     let quality_today = quality_db(&source, &today.mic, 0);
-    let quality: Vec<f32> = LOUDER_DB
+    let (quality, pauses): (Vec<f32>, Vec<Option<f32>>) = LOUDER_DB
         .iter()
         .map(|louder| {
-            let (_, clean) = pass(case, &source, normal + louder, p);
-            quality_db(&source, &clean, delay)
+            let (run, clean) = pass(case, &source, normal + louder, p);
+            (
+                quality_db(&source, &clean, delay),
+                left_in_pauses_db(&source, &run.mic),
+            )
         })
-        .collect();
+        .unzip();
     let clean = LOUDER_DB
         .iter()
         .zip(&quality)
@@ -323,6 +344,8 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
     Score {
         quality_today_db: quality_today,
         quality_db: quality,
+        pauses_today_db: left_in_pauses_db(&source, &today.mic),
+        pauses_db: pauses,
         clean_db: clean,
         limit_db: limit,
         gain_off_db: gain_off,
@@ -355,6 +378,10 @@ pub struct Report {
     pub quality_today_db: f32,
     /// Medians at each of [`LOUDER_DB`].
     pub quality_db: Vec<f32>,
+    pub pauses_today_db: f32,
+    pub pauses_db: Vec<f32>,
+    /// The loudest tenth.
+    pub pauses_db_worst_tenth: Vec<f32>,
     pub scores: Vec<Score>,
 }
 
@@ -378,6 +405,11 @@ where
         .map(|c| score(c, make().as_mut(), delay))
         .collect();
     let mid = |f: fn(&Score) -> f32| quantile(scores.iter().map(f), 0.5);
+    let pauses = |share: f32| -> Vec<f32> {
+        (0..LOUDER_DB.len())
+            .map(|k| quantile(scores.iter().filter_map(|s| s.pauses_db[k]), share))
+            .collect()
+    };
     Report {
         cases: scores.len(),
         useful_db: mid(|s| s.useful_db),
@@ -393,6 +425,9 @@ where
         quality_db: (0..LOUDER_DB.len())
             .map(|k| quantile(scores.iter().map(|s| s.quality_db[k]), 0.5))
             .collect(),
+        pauses_today_db: quantile(scores.iter().filter_map(|s| s.pauses_today_db), 0.5),
+        pauses_db: pauses(0.5),
+        pauses_db_worst_tenth: pauses(0.9),
         howls_that_stay: scores.iter().filter(|s| s.stop_howl_s.is_none()).count(),
         scores,
     }
@@ -520,10 +555,19 @@ mod tests {
         let tone = |n: usize| level * 0.1 * 2f32.sqrt() * (n as f32 * 0.2).sin();
         assert!((with(&tone) + 20.0).abs() < 0.2, "{}", with(&tone));
         // What the hall itself holds for a moment is no ringing.
-        let hall = |n: usize| if n % 72_000 < 24_000 + 9_600 { level } else { 0.0 };
+        let hall = |n: usize| {
+            if n % 72_000 < 24_000 + 9_600 {
+                level
+            } else {
+                0.0
+            }
+        };
         assert!(with(&hall) < -60.0, "{}", with(&hall));
         // A voice without pauses says nothing about them.
-        assert_eq!(left_in_pauses_db(&noise(48_000, 1), &noise(48_000, 2)), None);
+        assert_eq!(
+            left_in_pauses_db(&noise(48_000, 1), &noise(48_000, 2)),
+            None
+        );
     }
 
     #[test]
