@@ -113,11 +113,14 @@ pub fn harm(before: &[f32], after: &[f32], delay: usize) -> Harm {
     let after = &after[delay.min(after.len())..];
     let level =
         |m: &[f32]| 10.0 * (m.iter().map(|v| v * v).sum::<f32>() / m.len() as f32 + 1e-14).log10();
+    // Digital silence is a muted microphone or an edited take, not a pause: it
+    // shows nothing of what happens to the sound of the stage.
     let moments: Vec<(f32, f32)> = before
         .as_chunks::<MOMENT>()
         .0
         .iter()
         .zip(after.as_chunks::<MOMENT>().0)
+        .filter(|(b, _)| b.iter().any(|v| *v != 0.0))
         .map(|(b, a)| (level(b), level(a)))
         .collect();
     let at = |share| quantile(moments.iter().map(|m| m.0), share);
@@ -128,7 +131,8 @@ pub fn harm(before: &[f32], after: &[f32], delay: usize) -> Harm {
             .filter(|m| chosen(m.0))
             .map(|m| m.1 - m.0)
             .collect();
-        d.iter().sum::<f32>() / d.len().max(1) as f32
+        // Not a number when there is nothing to judge, which is never small.
+        d.iter().sum::<f32>() / d.len() as f32
     };
     Harm {
         voice_db: change(&|l| l > voice),

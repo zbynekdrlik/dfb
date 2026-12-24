@@ -22,10 +22,12 @@ env:
   NEXTEST_TEST_THREADS: 4
   OMP_NUM_THREADS: 1
 
+# The repository is public and the runner stands on a computer of ours, so code of a fork is not run here.
+# A fork could change this file too: what really holds is the setting that asks for our approval first.
 jobs:
   version:
     # On main itself the version is the one of main.
-    if: github.ref != 'refs/heads/main'
+    if: github.ref != 'refs/heads/main' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, dev1-dfb]
     timeout-minutes: 5
     steps:
@@ -44,6 +46,7 @@ jobs:
           test "$highest" = "$rust" && test "$rust" != "${main:-0.0.0}"
 
   rust:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, dev1-dfb]
     timeout-minutes: 30
     steps:
@@ -56,6 +59,7 @@ jobs:
         run: nice -n 10 cargo +1.99.1 llvm-cov nextest --workspace --locked --ignore-filename-regex 'main\.rs' --fail-under-lines 90
 
   python:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, dev1-dfb]
     timeout-minutes: 30
     defaults:

@@ -42,11 +42,17 @@ def watch(command, log, notes, stop, read=card, pause=PAUSE, grace=GRACE):
         with open(notes, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
 
+    def ended(number, _):
+        raise SystemExit(128 + number)
+
     if stop.exists():
         note("not started, somebody needs the computer")
         return ASKED
     # Before anything is started: a silent card must not get work.
     note(f"start, card {read()}")
+    # By itself Python would end at once here, and leave the work without anybody who looks at the card.
+    signals = signal.SIGTERM, signal.SIGHUP
+    before = [signal.signal(s, ended) for s in signals]
     with open(log, "a", encoding="utf-8") as out:
         work = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT)
         why, rests = None, False
@@ -76,10 +82,15 @@ def watch(command, log, notes, stop, read=card, pause=PAUSE, grace=GRACE):
                     work.wait(grace)
                 except subprocess.TimeoutExpired:
                     note("did not end by itself")
+        except SystemExit:
+            note("the watch was ended, and the work with it")
+            raise
         finally:
             if work.poll() is None:
                 work.kill()
             code = work.wait()
+            for s, handler in zip(signals, before):
+                signal.signal(s, handler)
     if why is None:
         why = code, f"end, exit {code}"
     note(why[1])

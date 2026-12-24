@@ -213,6 +213,13 @@ impl<'a> Trial<'a> {
     fn first_ring(&mut self) -> f32 {
         let limit = crate::limit::critical_gain_db(self.case.room.start(), self.case.delay);
         let mut gain = limit - 4.0;
+        if self.rings(gain + 2.0) {
+            // The limit is that of the first place. A microphone that walks may
+            // come to one that returns much more.
+            while gain > limit - CEILING_DB && self.rings(gain) {
+                gain -= 2.0;
+            }
+        }
         while gain < limit + CEILING_DB {
             if self.rings(gain + 2.0) {
                 return (1..4)

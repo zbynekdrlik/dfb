@@ -52,6 +52,10 @@ pub fn wav_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// The score switches the processing on two seconds into a voice and needs some
+/// of it after that.
+const SHORTEST_S: f32 = 3.0;
+
 /// All recordings of a folder at the rate of the simulation.
 pub fn read_clips(folder: &Path) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
     wav_files(folder)?
@@ -60,6 +64,10 @@ pub fn read_clips(folder: &Path) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Er
             let (x, rate) = read_wav(f)?;
             if rate != crate::RATE as u32 {
                 return Err(format!("{} has the rate {rate}", f.display()).into());
+            }
+            if (x.len() as f32) < SHORTEST_S * crate::RATE {
+                let what = format!("{} is shorter than {SHORTEST_S} s", f.display());
+                return Err(what.into());
             }
             Ok(x)
         })

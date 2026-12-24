@@ -320,7 +320,7 @@ impl<P: Processor> Processor for Canceller<P> {
     }
 
     fn shift_hz(&self) -> f32 {
-        self.learner.s.shift
+        self.learner.s.shift + self.inner.shift_hz()
     }
 
     fn reset(&mut self) {

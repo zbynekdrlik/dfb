@@ -234,15 +234,7 @@ def main(argv=None):
     steady = VoiceNet(net.hidden, net.inputs).to(device)
     steady.load_state_dict(net.state_dict())
 
-    started = time.time()
-    while pool.filled < min(2 * args.loops, args.pool):
-        fill(pool, material, steady, args.loops, *kinds_at(1))
-    print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
     saved, stop = out / "checkpoint.pt", out.with_name(f"{args.name}.stop")
-    if not args.init and not saved.exists():
-        input_statistics(net, pool, window, device)
-        steady.load_state_dict(net.state_dict())
-
     optimiser = torch.optim.AdamW(net.parameters(), lr=args.rate, weight_decay=1e-4)
     code = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True
@@ -257,6 +249,15 @@ def main(argv=None):
         # Other examples than the ones before the break.
         material = make("train", args.seed + done)
         print(f"goes on after step {done}", flush=True)
+
+    # After the checkpoint is read: loops around an untrained network would teach it mistakes again.
+    started = time.time()
+    while pool.filled < min(2 * args.loops, args.pool):
+        fill(pool, material, steady, args.loops, *kinds_at(done + 1))
+    print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
+    if not args.init and not saved.exists():
+        input_statistics(net, pool, window, device)
+        steady.load_state_dict(net.state_dict())
 
     def save(step):
         state = {"net": net.state_dict(), "steady": steady.state_dict(), "step": step, "best": best}
