@@ -62,6 +62,23 @@ def test_a_chord_is_several_notes_that_stand_still(material):
         assert peak.sum() >= 3
 
 
+def test_some_loops_have_more_singing_than_others(material, monkeypatch):
+    # Only the sung voice of this material is ever positive.
+    monkeypatch.setitem(material.people, "vctk", [np.full(6 * F.RATE, -1000, np.int16)])
+    monkeypatch.setitem(material.people, "vocalset", [np.full(6 * F.RATE, 1000, np.int16)])
+    monkeypatch.setattr(mix, "STEADY", 0.0)
+
+    def sung(share):
+        voices = np.stack([material._voice(share) for _ in range(400)])
+        return (voices.mean(1) > 0).sum() / (voices.mean(1) != 0).sum()
+
+    assert abs(sung(None) - 0.18 / 0.68) < 0.08
+    assert abs(sung(0.8) - 0.8) < 0.08
+    # Where the voice's own past is easily taken for its return, right after switching on.
+    more = {name for name, kind in train.PAIR.items() if kind.sung}
+    assert more == {"normal", "apart"}
+
+
 def test_long_note_without_vibrato_is_in_the_material(monkeypatch, material):
     seen = []
     note = mix.steady_note
