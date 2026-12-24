@@ -65,7 +65,7 @@ struct Setup {
 /// compiler turns into vector instructions. A large network spends its time on
 /// fetching weights that do not fit the fast memory of the processor, so each
 /// is one byte, a share of the largest one in its column. The sound differs
-/// by -84 dB from that of the whole weights.
+/// by less than -80 dB from that of the whole weights.
 struct Matrix {
     out: usize,
     by_input: Vec<i8>,
