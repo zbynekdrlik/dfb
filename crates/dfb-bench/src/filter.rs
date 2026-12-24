@@ -78,8 +78,12 @@ mod tests {
             d.fold(0.0f32, f32::max)
         };
         for shift in [0.0, 3.0] {
-            let net = VoiceFilter::new(weights, shift).unwrap();
-            let bench = run(&mut Bench::guided(net, Settings::default())).mic;
+            let net = VoiceFilter::new(weights).unwrap();
+            let settings = Settings {
+                shift,
+                ..Settings::default()
+            };
+            let bench = run(&mut Bench::guided(net, settings)).mic;
             let mut live = Live::new(weights, shift).unwrap();
             let first = run(&mut live).mic;
             assert!(far(&bench, &source) > 0.01, "the loop is not felt");
