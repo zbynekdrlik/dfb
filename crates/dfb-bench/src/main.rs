@@ -184,7 +184,7 @@ fn print(name: &str, r: &Report) {
     println!(
         "{name}: {} cases | useful {:+.1} dB (worst tenth {:+.1}) | ringing point {:+.1} dB | \
          voice lost there {:.1}, at normal gain {:.1}, 6 dB louder {:.1} dB | \
-         a running howl ends after {:.1} s, {} stay",
+         a running howl ends after {:.1} s, {} stay, one after a jump to a louder place after {:.1} s, {} stay",
         r.cases,
         r.useful_db,
         r.useful_db_worst_tenth,
@@ -193,7 +193,9 @@ fn print(name: &str, r: &Report) {
         r.voice_lost_normal_db,
         r.voice_lost_louder_db,
         r.stop_howl_s,
-        r.howls_that_stay
+        r.howls_that_stay,
+        r.stop_jump_s,
+        r.jump_howls_that_stay
     );
     let curve = |values: &[f32]| -> String {
         let at = |(l, v): (&f32, &f32)| format!("{l:+.0}: {v:.1}");

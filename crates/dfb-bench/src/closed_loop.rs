@@ -61,7 +61,12 @@ pub struct ClosedLoop<'a> {
     gain: f32,
     /// What the loudspeaker plays besides this microphone.
     band: &'a [f32],
+    /// After which step the microphone jumps, and where to.
+    jump: Option<(usize, PartitionedFir)>,
 }
+
+/// Steps that a jump takes: 0.2 s, somebody who turns or stumbles.
+const JUMP: f32 = 150.0;
 
 impl<'a> ClosedLoop<'a> {
     /// `delay` is everything outside the processing and the room: converters,
@@ -77,12 +82,19 @@ impl<'a> ClosedLoop<'a> {
             delay,
             gain: from_db(gain_db),
             band: &[],
+            jump: None,
         }
     }
 
     /// Other sound from the same loudspeaker, at the level it is given.
     pub fn with_band(mut self, band: &'a [f32]) -> Self {
         self.band = band;
+        self
+    }
+
+    /// After `step` steps the microphone comes to `place` within 0.2 s, and stays.
+    pub fn with_jump(mut self, step: usize, place: &[f32]) -> Self {
+        self.jump = Some((step, PartitionedFir::new(place, HOP)));
         self
     }
 
@@ -112,6 +124,13 @@ impl<'a> ClosedLoop<'a> {
                     passed += 1;
                     std::mem::swap(&mut self.here, next);
                     next.replace(&self.way[passed + 1]);
+                }
+            }
+            if let Some((step, there)) = &mut self.jump {
+                there.push(heard, &mut far);
+                let t = ((k as f32 - *step as f32) / JUMP).clamp(0.0, 1.0);
+                for (n, f) in near.iter_mut().zip(&far) {
+                    *n += t * (f - *n);
                 }
             }
             let block = &mut mic[at..at + HOP];
@@ -239,6 +258,25 @@ mod tests {
             back.windows(2)
                 .all(|w| (w[1] - w[0]).abs() < 2e-6 || w[0] == 0.0)
         );
+    }
+
+    #[test]
+    fn a_jump_takes_a_moment_and_ends_at_the_other_place() {
+        let place = |size: f32| -> Vec<f32> {
+            let rest = vec![0.0; 63];
+            std::iter::once(size).chain(rest).collect()
+        };
+        let room = Room {
+            places: vec![place(1.0); 2],
+        };
+        let source = vec![0.001; 48_000];
+        let run = ClosedLoop::new(&room, 64, -40.0, false)
+            .with_jump(300, &place(5.0))
+            .run(&source, &mut Nothing);
+        let back = |step: usize| (run.mic[step * HOP + 32] - 0.001) / 0.00001;
+        assert!((back(299) - 1.0).abs() < 0.03, "{}", back(299));
+        assert!((back(375) - 3.0).abs() < 0.1, "{}", back(375));
+        assert!((back(500) - 5.0).abs() < 0.3, "{}", back(500));
     }
 
     #[test]

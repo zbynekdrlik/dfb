@@ -52,6 +52,11 @@ pub struct Score {
     /// Seconds until a howl that already runs is gone, when the processing is
     /// switched on 4 dB above today's ringing point. `None`: it stays.
     pub stop_howl_s: Option<f32>,
+    /// Somebody steps in front of a loudspeaker: within 0.2 s the microphone
+    /// comes to a place that returns [`JUMP_DB`] more, at today's working gain.
+    /// Seconds until the last howl from there on. The processing has been
+    /// listening all the time.
+    pub stop_jump_s: Option<f32>,
     /// Quality of the sound at today's working gain, today.
     pub quality_today_db: f32,
     /// Quality with the processing at today's working gain and above, one
@@ -66,6 +71,22 @@ pub struct Score {
 
 /// Gains above today's working gain at which the quality is measured, dB.
 pub const LOUDER_DB: [f32; 8] = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 15.0];
+
+/// How much more the place returns to which the microphone jumps, dB. Today's
+/// working gain is 4 dB above the ringing point there.
+pub const JUMP_DB: f32 = 10.0;
+
+/// What happens two seconds into the voice.
+enum Event<'a> {
+    Nothing,
+    /// The processing is switched on. Until then it does not even listen.
+    SwitchedOn,
+    /// The microphone jumps to this place.
+    Jump(&'a [f32]),
+}
+
+/// Steps before that.
+const BEFORE: usize = 2 * crate::RATE as usize / HOP;
 
 /// The processing, then today's channel.
 struct Channel<'a> {
@@ -147,27 +168,33 @@ impl<'a> Trial<'a> {
         }
     }
 
-    /// The loop, and what came out of the processing. The processing starts
-    /// `asleep` steps after the voice.
-    fn pass(&mut self, gain_db: f32, silence: bool, asleep: usize) -> (Run, Vec<f32>) {
+    /// The loop, and what came out of the processing.
+    fn pass(&mut self, gain_db: f32, silence: bool, event: &Event) -> (Run, Vec<f32>) {
         self.p.reset();
         let source = if silence { &self.longer } else { &self.voice };
         let mut channel = Channel {
             first: self.p,
-            asleep,
+            asleep: match event {
+                Event::SwitchedOn => BEFORE,
+                _ => 0,
+            },
             chain: Chain::new(self.channel_db),
             clean: Vec::with_capacity(source.len()),
         };
-        let run = ClosedLoop::new(self.case.room, self.case.delay, gain_db, self.case.moving)
-            .with_band(&self.case.band)
-            .run(source, &mut channel);
+        let mut closed =
+            ClosedLoop::new(self.case.room, self.case.delay, gain_db, self.case.moving)
+                .with_band(&self.case.band);
+        if let Event::Jump(place) = event {
+            closed = closed.with_jump(BEFORE, place);
+        }
+        let run = closed.run(source, &mut channel);
         (run, channel.clean)
     }
 
-    /// The sound that comes back once, without the loop.
-    fn back_once(&self, gain_db: f32) -> Vec<f32> {
+    /// The sound that comes back once to a place, without the loop.
+    fn back_once(&self, gain_db: f32, place: &[f32]) -> Vec<f32> {
         let gain = from_db(gain_db);
-        let mut fir = crate::fir::PartitionedFir::new(self.case.room.start(), HOP);
+        let mut fir = crate::fir::PartitionedFir::new(place, HOP);
         let (mut played, mut back) = ([0.0; HOP], vec![0.0; self.open.len()]);
         let steps = self.open.as_chunks::<HOP>().0.iter();
         for (k, (o, b)) in steps.zip(back.as_chunks_mut::<HOP>().0).enumerate() {
@@ -184,12 +211,16 @@ impl<'a> Trial<'a> {
     /// For each look of 200 ms while the voice is there: does more sound come
     /// back than 6 dB above both the voice and what comes back without the
     /// loop? And does the loop ring on after the voice?
-    fn howling(&mut self, gain_db: f32, asleep: usize) -> (Vec<bool>, bool) {
-        let (run, _) = self.pass(gain_db, true, asleep);
+    fn howling(&mut self, gain_db: f32, event: &Event) -> (Vec<bool>, bool) {
+        let (run, _) = self.pass(gain_db, true, event);
         let returned: Vec<f32> = (run.mic.iter().zip(&self.longer))
             .map(|(m, s)| m - s)
             .collect();
-        let once = self.back_once(gain_db);
+        let place = match event {
+            Event::Jump(place) => place,
+            _ => self.case.room.start(),
+        };
+        let once = self.back_once(gain_db, place);
         let (voice, end) = (self.voice.len(), self.longer.len() - END);
         let level = rms(&self.voice);
         let limit = level.max(rms(&once[..voice])) * from_db(6.0);
@@ -205,7 +236,7 @@ impl<'a> Trial<'a> {
     /// True when the loop feeds itself in the last two seconds of the voice or
     /// after it.
     fn rings(&mut self, gain_db: f32) -> bool {
-        let (looks, rings_on) = self.howling(gain_db, 0);
+        let (looks, rings_on) = self.howling(gain_db, &Event::Nothing);
         rings_on || looks[looks.len().saturating_sub(10)..].contains(&true)
     }
 
@@ -232,15 +263,23 @@ impl<'a> Trial<'a> {
         limit + CEILING_DB
     }
 
-    /// Seconds from switching the processing on (two seconds into the voice)
-    /// to the last look that still howls. `None` when it rings on after the
-    /// voice.
-    fn stop_howl_s(&mut self, gain_db: f32) -> Option<f32> {
-        let start = 2 * crate::RATE as usize / HOP;
-        let (looks, rings_on) = self.howling(gain_db, start);
-        let after = &looks[start * HOP / LOOK..];
+    /// Seconds from the event to the last look that still howls. `None` when it
+    /// rings on after the voice.
+    fn stop_howl_s(&mut self, gain_db: f32, event: &Event) -> Option<f32> {
+        let (looks, rings_on) = self.howling(gain_db, event);
+        let after = &looks[BEFORE * HOP / LOOK..];
         let steps = after.iter().rposition(|h| *h).map_or(0, |k| k + 1);
         (!rings_on).then_some(steps as f32 * LOOK as f32 / crate::RATE)
+    }
+
+    /// The same for a jump to the second place of the room, made as loud as
+    /// [`JUMP_DB`] says.
+    fn stop_jump_s(&mut self, gain_db: f32) -> Option<f32> {
+        let limit = |place| crate::limit::critical_gain_db(place, self.case.delay);
+        let (start, other) = (self.case.room.start(), &self.case.room.places[1]);
+        let size = from_db(limit(other) - limit(start) + JUMP_DB);
+        let place: Vec<f32> = other.iter().map(|h| h * size).collect();
+        self.stop_howl_s(gain_db, &Event::Jump(&place))
     }
 
     /// Level of the voice in `out`, against the voice at the microphone. A
@@ -258,12 +297,12 @@ impl<'a> Trial<'a> {
     /// How loud the hall hears the voice half a decibel below the gain that
     /// rings.
     fn hall(&mut self, rings_at: f32, delay: usize) -> f32 {
-        let (run, _) = self.pass(rings_at - 0.5, false, 0);
+        let (run, _) = self.pass(rings_at - 0.5, false, &Event::Nothing);
         self.voice_in(&run.speaker, delay)
     }
 
     fn voice_lost_db(&mut self, gain_db: f32, delay: usize) -> f32 {
-        let (_, clean) = self.pass(gain_db, false, 0);
+        let (_, clean) = self.pass(gain_db, false, &Event::Nothing);
         (-self.voice_in(&clean, delay)).max(0.0)
     }
 }
@@ -341,7 +380,10 @@ pub fn today_rings_at(case: &Case) -> f32 {
 
 /// What the loudspeaker plays at a gain, for listening.
 pub fn hall_hears(case: &Case, gain_db: f32, p: &mut dyn Processor) -> Vec<f32> {
-    Trial::new(case, p).pass(gain_db, false, 0).0.speaker
+    Trial::new(case, p)
+        .pass(gain_db, false, &Event::Nothing)
+        .0
+        .speaker
 }
 
 pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
@@ -349,11 +391,11 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
     let (mut today, mut with) = (Trial::new(case, &mut nothing), Trial::new(case, p));
     let (gain_off, gain_on) = (today.first_ring(), with.first_ring());
     let normal = gain_off - MARGIN_DB;
-    let mic_today = today.pass(normal, false, 0).0.mic;
+    let mic_today = today.pass(normal, false, &Event::Nothing).0.mic;
     let (quality, pauses): (Vec<f32>, Vec<Option<f32>>) = LOUDER_DB
         .iter()
         .map(|louder| {
-            let (run, clean) = with.pass(normal + louder, false, 0);
+            let (run, clean) = with.pass(normal + louder, false, &Event::Nothing);
             (
                 quality_db(&with.voice, &clean, delay),
                 left_in_pauses_db(&with.voice, &run.mic),
@@ -368,7 +410,8 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
         voice_lost_db: with.voice_lost_db(gain_on - 0.5, delay),
         voice_lost_normal_db: with.voice_lost_db(normal, delay),
         voice_lost_louder_db: with.voice_lost_db(normal + 6.0, delay),
-        stop_howl_s: with.stop_howl_s(gain_off + 4.0),
+        stop_howl_s: with.stop_howl_s(gain_off + 4.0, &Event::SwitchedOn),
+        stop_jump_s: with.stop_jump_s(normal),
         quality_today_db: quality_db(&today.voice, &mic_today, 0),
         quality_db: quality,
         pauses_today_db: left_in_pauses_db(&today.voice, &mic_today),
@@ -388,6 +431,9 @@ pub struct Report {
     /// Median time to end a running howl; endless when more than half stay.
     pub stop_howl_s: f32,
     pub howls_that_stay: usize,
+    /// The same after a jump to a louder place.
+    pub stop_jump_s: f32,
+    pub jump_howls_that_stay: usize,
     pub quality_today_db: f32,
     /// Medians at each of [`LOUDER_DB`].
     pub quality_db: Vec<f32>,
@@ -440,6 +486,8 @@ where
         pauses_db: pauses(0.5),
         pauses_db_worst_tenth: pauses(0.9),
         howls_that_stay: scores.iter().filter(|s| s.stop_howl_s.is_none()).count(),
+        stop_jump_s: mid(|s| s.stop_jump_s.unwrap_or(f32::INFINITY)),
+        jump_howls_that_stay: scores.iter().filter(|s| s.stop_jump_s.is_none()).count(),
         scores,
     }
 }
@@ -615,6 +663,19 @@ mod tests {
         }
         for s in scores(&mut Nothing) {
             assert_eq!(s.stop_howl_s, None);
+        }
+    }
+
+    #[test]
+    fn reports_a_howl_after_a_jump_in_front_of_a_loudspeaker() {
+        for s in scores(&mut Nothing) {
+            assert_eq!(s.stop_jump_s, None, "{s:?}");
+        }
+        // Silence brings none about, and 10 dB less keeps the loop below its ringing point.
+        for down in [0.0, from_db(-10.0)] {
+            for s in scores(&mut Quieter(down)) {
+                assert!(s.stop_jump_s.unwrap() <= 0.4, "{down}: {s:?}");
+            }
         }
     }
 
