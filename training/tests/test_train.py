@@ -38,3 +38,21 @@ def test_a_training_that_goes_on_fills_its_pool_with_what_it_has_learned(home, m
     seen.clear()
     train.main([*run, "--steps", "4"])
     assert all(seen[0][name].equal(value) for name, value in saved["steady"].items())
+
+
+def test_new_examples_find_room_on_the_card(home, monkeypatch):
+    """What the last steps held of the card is given back before every refill. The transforms of a
+    refill take their tables from the card itself, and a full card ended a training that way."""
+    calls = []
+    batch = train.Material.batch
+
+    def drawn(*args, **kwargs):
+        calls.append("examples")
+        return batch(*args, **kwargs)
+
+    monkeypatch.setattr(train.Material, "batch", drawn)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("room"))
+    run = ["b", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8"]
+    train.main([*run, "--batch", "2", "--rooms", "", "--device", "cpu", "--every", "1", "--steps", "1"])
+    fills = " ".join(calls).split("room")
+    assert fills[0] == "" and len(fills) > 2, calls
