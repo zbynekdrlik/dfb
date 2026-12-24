@@ -62,6 +62,28 @@ class VoiceNet(nn.Module):
         net.load_state_dict(new)
         return net
 
+    @torch.no_grad()
+    def wider(self, hidden):
+        """The same network with more units, which nothing listens to yet."""
+        net = VoiceNet(hidden, self.inputs).to(self.mean.device)
+        old, new, n = self.state_dict(), net.state_dict(), self.hidden
+        for name in ("mean", "scale", "out.bias"):
+            new[name].copy_(old[name])
+        for name in ("into.weight", "into.bias"):
+            new[name][:n] = old[name]
+        # The output hears both layers, side by side.
+        new["out.weight"].zero_()
+        for layer in range(2):
+            new["out.weight"][:, layer * hidden :][:, :n] = old["out.weight"][:, layer * n :][:, :n]
+        for name in old:
+            if name.startswith(("first.", "second.")):
+                # Three gates, one below the other. The old units do not hear the new ones.
+                for o, w in zip(old[name].chunk(3), new[name].chunk(3)):
+                    w[:n] = 0
+                    w[(slice(n),) * o.dim()] = o
+        net.load_state_dict(new)
+        return net
+
     def start(self, batch, device):
         """The state before the first step."""
         zero = torch.zeros(1, batch, self.hidden, device=device)

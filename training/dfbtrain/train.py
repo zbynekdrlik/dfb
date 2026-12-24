@@ -169,7 +169,7 @@ def main(argv=None):
     ap.add_argument("name", help="folder for this run in ~/data/dfb/runs")
     ap.add_argument("--steps", type=int, default=30_000)
     ap.add_argument("--inside", type=int, default=6_000, help="step from which the loops hold the network")
-    ap.add_argument("--hidden", type=int, default=256)
+    ap.add_argument("--hidden", type=int, default=256, help="units; more than `--init` has: it grows")
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--pool", type=int, default=3072)
     ap.add_argument("--rate", type=float, default=1e-3)
@@ -208,6 +208,8 @@ def main(argv=None):
     net = export.unpack(args.init.read_bytes())[0] if args.init else VoiceNet(args.hidden, 1 + args.pair)
     if args.pair and net.inputs == 1:
         net = net.with_return()
+    if args.hidden > net.hidden:
+        net = net.wider(args.hidden)
     net.to(device)
     # A slow average of the weights is steadier than the weights themselves.
     steady = VoiceNet(net.hidden, net.inputs).to(device)
