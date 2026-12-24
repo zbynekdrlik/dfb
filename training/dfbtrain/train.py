@@ -148,6 +148,9 @@ def fill(pool, material, net, n, *kinds):
     whole = sum(k.share for k in kinds)
     ends = [round(n * s / whole) for s in accumulate(k.share for k in kinds)]
     counts = [b - a for a, b in pairwise([0, *ends])]
+    # Every new size of a transform takes its tables from the card itself, past what PyTorch keeps for
+    # later. After hours of steps PyTorch keeps all of the card, so it gives back what it does not use.
+    torch.cuda.empty_cache()
     batches = [material.batch(c, k.gain_db, k.sung) for c, k in zip(counts, kinds) if c]
     # The place in a batch decides how quickly the canceller of a loop forgets.
     b = batches[0] if len(batches) == 1 else mix.join(batches, torch.randperm(n))
@@ -230,6 +233,9 @@ def main(argv=None):
     if args.hidden > net.hidden:
         net = net.wider(args.hidden)
     net.to(device)
+    if device.type == "cuda":
+        # The shares of a refill come in many sizes, and by itself PyTorch keeps the tables of 4096.
+        torch.backends.cuda.cufft_plan_cache[device.index or 0].max_size = 64
     # A slow average of the weights is steadier than the weights themselves.
     steady = VoiceNet(net.hidden, net.inputs).to(device)
     steady.load_state_dict(net.state_dict())
