@@ -1,6 +1,6 @@
 """Training examples: a dry voice, everything else a microphone hears, and the loop around it."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +58,17 @@ class Batch:
     source: torch.Tensor  # what the microphone would hear with the PA off; also what is wanted
     voice: torch.Tensor  # the dry voice alone
     setting: loop.Setting
+
+
+def join(batches, order):
+    """One batch of several, its examples in this order."""
+
+    def rows(parts):
+        if is_dataclass(kind := type(parts[0])):
+            return kind(**{f.name: rows([getattr(p, f.name) for p in parts]) for f in fields(kind)})
+        return torch.cat(parts)[order]
+
+    return rows(batches)
 
 
 class Behind:

@@ -22,11 +22,12 @@ import random
 import subprocess
 import time
 from dataclasses import dataclass
+from itertools import accumulate, pairwise
 from pathlib import Path
 
 import torch
 
-from dfbtrain import export, loop
+from dfbtrain import export, loop, mix
 from dfbtrain import features as F
 from dfbtrain.mix import SAMPLES, Material
 from dfbtrain.model import VoiceNet
@@ -138,9 +139,19 @@ def heard(batch, kind, net):
     return (mic, back) if pair else (mic - back, torch.zeros_like(back))
 
 
-def fill(pool, material, net, n, kind):
-    b = material.batch(n, kind.gain_db, kind.sung)
-    mic, back = heard(b, kind, net)
+def fill(pool, material, net, n, *kinds):
+    """`n` new examples, each kind in its share. They run at once, so all of these kinds have the
+    network and the canceller alike. A pool that gets one kind at a time holds only a few draws: it
+    often lacks a kind, and the network forgets it until the next one."""
+    if len({(k.net, k.canceller) for k in kinds}) != 1:
+        raise ValueError("these kinds cannot run at once")
+    whole = sum(k.share for k in kinds)
+    ends = [round(n * s / whole) for s in accumulate(k.share for k in kinds)]
+    counts = [b - a for a, b in pairwise([0, *ends])]
+    batches = [material.batch(c, k.gain_db, k.sung) for c, k in zip(counts, kinds) if c]
+    # The place in a batch decides how quickly the canceller of a loop forgets.
+    b = batches[0] if len(batches) == 1 else mix.join(batches, torch.randperm(n))
+    mic, back = heard(b, kinds[0], net)
     pool.add(mic, b.source, back)
 
 
@@ -190,7 +201,13 @@ def main(argv=None):
     only.add_argument("--return", dest="pair", action="store_true", help="hears the expected return too")
     args = ap.parse_args(argv)
     kinds = ALONE if args.alone else PAIR if args.pair else KINDS
-    first = next(iter(kinds))
+
+    def kinds_at(step):
+        if step <= args.inside:
+            return [next(iter(kinds.values()))]
+        if args.pair:
+            return list(kinds.values())
+        return rng.choices(list(kinds.values()), [k.share for k in kinds.values()])
 
     device = torch.device(args.device)
     out = HOME / "runs" / args.name
@@ -219,7 +236,7 @@ def main(argv=None):
 
     started = time.time()
     while pool.filled < min(2 * args.loops, args.pool):
-        fill(pool, material, steady, args.loops, kinds[first])
+        fill(pool, material, steady, args.loops, *kinds_at(1))
     print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
     saved, stop = out / "checkpoint.pt", out.with_name(f"{args.name}.stop")
     if not args.init and not saved.exists():
@@ -249,9 +266,7 @@ def main(argv=None):
 
     for step in range(done + 1, args.steps + 1):
         if step % REFILL == 0:
-            names = list(kinds) if step > args.inside else [first]
-            name = rng.choices(names, [kinds[n].share for n in names])[0]
-            fill(pool, material, steady, args.loops, kinds[name])
+            fill(pool, material, steady, args.loops, *kinds_at(step))
         mic, target, back = pool.draw(args.batch, device)
         loss = loss_of(net, mic, target, window, args.lost, back if args.pair else None)
         for group in optimiser.param_groups:
