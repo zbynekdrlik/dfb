@@ -183,6 +183,28 @@ mod tests {
         assert!((h.voice_db + 0.9).abs() < 0.1 && !h.is_small(), "{h:?}");
     }
 
+    /// An edited take, or a microphone that was muted for a while.
+    #[test]
+    fn digital_silence_hides_no_gate() {
+        let mut v = voice();
+        let mut gated: Vec<f32> = (v.iter().enumerate())
+            .map(|(n, x)| if n % 12_000 < 8_000 { *x } else { x * 0.1 })
+            .collect();
+        for x in [&mut v, &mut gated] {
+            x.resize(140_000, 0.0);
+        }
+        let h = harm(&v, &gated, 0);
+        assert!((h.pauses_db + 20.0).abs() < 0.5, "{h:?}");
+        assert!(harm(&v, &v, 0).is_small());
+    }
+
+    #[test]
+    fn a_recording_that_shows_nothing_is_no_proof() {
+        let v = voice();
+        assert!(!harm(&v[..500], &v[..500], 0).is_small());
+        assert!(!harm(&[0.0; 96_000], &[0.0; 96_000], 0).is_small());
+    }
+
     #[test]
     fn more_noise_is_worse() {
         let (v, n) = (voice(), noise(96_000, 5));

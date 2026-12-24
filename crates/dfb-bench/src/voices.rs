@@ -52,9 +52,37 @@ pub fn wav_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// All recordings of a folder at the rate of the simulation.
+pub fn read_clips(folder: &Path) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+    wav_files(folder)?
+        .iter()
+        .map(|f| {
+            let (x, rate) = read_wav(f)?;
+            if rate != crate::RATE as u32 {
+                return Err(format!("{} has the rate {rate}", f.display()).into());
+            }
+            Ok(x)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The score switches the processing on two seconds into a voice.
+    #[test]
+    fn a_clip_that_is_too_short_to_judge_is_an_error() {
+        let folder = std::env::temp_dir().join(format!("dfb-short-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        write_wav(&folder.join("a.wav"), &[0.1; 5 * 48_000], 48_000).unwrap();
+        let good = read_clips(&folder).map(|c| c.len());
+        write_wav(&folder.join("b.wav"), &[0.1; 72_000], 48_000).unwrap();
+        let bad = read_clips(&folder).map_err(|e| e.to_string());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(good.unwrap(), 1);
+        assert!(bad.unwrap_err().contains("b.wav"));
+    }
 
     #[test]
     fn a_folder_without_recordings_is_an_error() {

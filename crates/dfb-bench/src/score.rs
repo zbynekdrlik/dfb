@@ -549,6 +549,24 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_to_a_place_that_returns_more_rings_far_below_the_first_one() {
+        let mut room = test_room(2);
+        room.places[1] = room.start().iter().map(|h| h * from_db(12.0)).collect();
+        let voice = syllables(2);
+        let case = Case {
+            room: &room,
+            voice: &voice,
+            delay: 500,
+            level_db: -44.0,
+            moving: true,
+            band: Vec::new(),
+        };
+        let first = crate::limit::critical_gain_db(room.start(), 500);
+        let over = today_rings_at(&case) - first;
+        assert!((-13.0..=-7.0).contains(&over), "{over} dB");
+    }
+
+    #[test]
     fn voice_lost_of_a_half_gain_is_6_db() {
         let voice = syllables(1);
         let half: Vec<f32> = voice.iter().map(|v| v * 0.5).collect();

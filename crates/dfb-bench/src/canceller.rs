@@ -368,6 +368,13 @@ mod tests {
     }
 
     #[test]
+    fn a_shift_inside_is_told_to_the_score() {
+        let inside = crate::filter::PlainShift::new(3.0);
+        let p = Canceller::new(inside, Settings::default());
+        assert_eq!(p.shift_hz(), 3.0);
+    }
+
+    #[test]
     fn a_whitened_tone_is_nearly_gone() {
         let x: Vec<f32> = (0..2048).map(|n| (n as f32 * 0.07).sin()).collect();
         let y = whiten(&x, &whitener(&x[..LOOK]));

@@ -10,7 +10,7 @@ use dfb_bench::{
     rms,
     room::{Room, read_bank},
     score::{Case, LOUDER_DB, Report, band_for, hall_hears, quantile, report, today_rings_at},
-    voices::{read_wav, wav_files, write_wav},
+    voices::{read_clips, read_wav, wav_files, write_wav},
 };
 use dfb_core::{Network, Stft};
 use std::{
@@ -211,19 +211,6 @@ fn print(name: &str, r: &Report) {
         curve(&r.pauses_db),
         curve(&r.pauses_db_worst_tenth)
     );
-}
-
-fn read_clips(folder: &Path) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
-    wav_files(folder)?
-        .iter()
-        .map(|f| {
-            let (x, rate) = read_wav(f)?;
-            if rate != RATE as u32 {
-                return Err(format!("{} has the rate {rate}", f.display()).into());
-            }
-            Ok(x)
-        })
-        .collect()
 }
 
 /// Room k with voice k. Delays of 4 to 25 ms and three voice levels, mixed so

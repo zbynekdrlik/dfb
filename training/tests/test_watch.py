@@ -1,7 +1,10 @@
 import itertools
+import os
+import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -103,3 +106,23 @@ def test_work_that_ends_itself_when_asked_is_not_cut_off(tmp_path):
     command = [sys.executable, "-c", code, str(files[2])]
     assert watch.watch(command, *files, read=after(3, asked), pause=0.2, grace=20) == watch.ASKED
     assert "saved" in files[0].read_text()
+
+
+@pytest.mark.parametrize("heat", [60, 80])
+def test_a_watch_that_is_ended_leaves_no_work_behind(tmp_path, heat):
+    """Without the watch nobody would look at the card, and a resting work would rest for good."""
+    code = f"from dfbtrain import watch\nwatch.watch({LONG!r}, *{[str(tmp_path / n) for n in 'ab']!r}, "
+    code += f"__import__('pathlib').Path({str(tmp_path / 'c')!r}), read=lambda: ({heat}, ['80']), pause=0.2)"
+    guard = subprocess.Popen([sys.executable, "-c", code])
+    children = Path(f"/proc/{guard.pid}/task/{guard.pid}/children")
+    until = time.monotonic() + 60
+    while not (work := children.read_text().split()) and time.monotonic() < until:
+        time.sleep(0.05)
+    time.sleep(1)
+    guard.terminate()
+    guard.wait(20)
+    state = Path(f"/proc/{work[0]}")
+    left = state.exists() and "sleep(60)" in (state / "cmdline").read_text()
+    if left:
+        os.kill(int(work[0]), signal.SIGKILL)
+    assert not left

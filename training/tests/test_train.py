@@ -1,0 +1,40 @@
+import numpy as np
+import pytest
+import torch
+from test_mix import make_stage
+
+from dfbtrain import features as F
+from dfbtrain import rooms, train
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    rng = np.random.default_rng(0)
+    (tmp_path / "rooms").mkdir()
+    for k, part in enumerate(("train", "valid")):
+        voices = tmp_path / "voices" / part
+        voices.mkdir(parents=True)
+        for name in ("vctk_p1", "vocalset_male1"):
+            np.save(voices / f"{name}.npy", (rng.standard_normal(6 * F.RATE) * 1000).astype(np.int16))
+        make_stage(tmp_path / "stage" / part)
+        rooms.make_bank(tmp_path / "rooms" / f"{part}.dfir", 3, seed=k)
+    monkeypatch.setattr(train, "HOME", tmp_path)
+    return tmp_path
+
+
+def test_a_training_that_goes_on_fills_its_pool_with_what_it_has_learned(home, monkeypatch):
+    """Loops around an untrained network would teach it mistakes that it has long unlearned."""
+    seen = []
+
+    def heard(batch, kind, net):
+        seen.append({name: value.clone() for name, value in net.state_dict().items()})
+        return batch.source, torch.zeros_like(batch.source)
+
+    monkeypatch.setattr(train, "heard", heard)
+    run = ["a", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8"]
+    run += ["--batch", "2", "--rooms", "", "--device", "cpu", "--every", "3"]
+    train.main([*run, "--steps", "3"])
+    saved = torch.load(home / "runs" / "a" / "checkpoint.pt", weights_only=True)
+    seen.clear()
+    train.main([*run, "--steps", "4"])
+    assert all(seen[0][name].equal(value) for name, value in saved["steady"].items())
