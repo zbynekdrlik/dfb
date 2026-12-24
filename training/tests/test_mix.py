@@ -99,7 +99,7 @@ def test_target_is_everything_the_microphone_hears_without_the_pa(material, monk
     """Tones included: only the expected return tells feedback from a note played on the stage."""
     seen = []
     batch = material.batch
-    monkeypatch.setattr(material, "batch", lambda n, gain: seen.append(batch(n, gain)) or seen[-1])
+    monkeypatch.setattr(material, "batch", lambda *asked: seen.append(batch(*asked)) or seen[-1])
     pool = train.Pool(24)
     train.fill(pool, material, VoiceNet(8, 2), 24, train.ALONE["bare"])
     source, target = seen[0].source, pool.kept[1].float()
