@@ -296,6 +296,21 @@ mod tests {
     }
 
     #[test]
+    fn a_number_that_is_no_sound_is_invalid_input() {
+        for bad in [3e19, -1e10, 1e3] {
+            let mut stft = Stft::new(1024, 64, Pass(0.0));
+            let mut block = [0.1; 64];
+            block[7] = bad;
+            assert_eq!(stft.process_hop(&mut block), Fault::Input);
+            for _ in 0..20 {
+                let mut block = [0.1; 64];
+                assert_eq!(stft.process_hop(&mut block), Fault::None);
+                assert!(block.iter().all(|v| v.abs() < 0.2), "{bad}");
+            }
+        }
+    }
+
+    #[test]
     fn invalid_input_gives_silence_and_recovers() {
         for bad in [f32::NAN, f32::INFINITY] {
             let mut stft = Stft::new(1024, 64, Pass(0.0));

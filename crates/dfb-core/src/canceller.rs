@@ -748,6 +748,38 @@ mod tests {
         }
     }
 
+    /// A broken driver sends bits, and most of those that are no sound are
+    /// numbers all the same. Squared, the largest ones are infinite.
+    #[test]
+    fn a_number_that_is_no_sound_leaves_nothing_behind() {
+        let sound = noise(64 * 600, 5);
+        let run = |bad: f32| {
+            let mut c = Canceller::new(1024, 64, Trusting);
+            let mut all = Vec::new();
+            for (k, b) in sound.as_chunks::<64>().0.iter().enumerate() {
+                let mut block = b.map(|v| 0.1 * v);
+                if k == 200 {
+                    block[9] = bad;
+                }
+                let fault = c.process_hop(&mut block);
+                assert_eq!(fault == Fault::Input, k == 200, "{bad}, step {k}");
+                assert!(k != 200 || block == [0.0; 64], "{bad}");
+                all.extend_from_slice(&block);
+                for h in [&c.mic, &c.kept, &c.sent, &c.clean] {
+                    assert!(h.iter().all(|v| v.abs() < 2.0), "{bad}, step {k}");
+                }
+                for average in [c.heard, c.taken, c.wrong] {
+                    assert!(average.is_finite(), "{bad}, step {k}");
+                }
+            }
+            all
+        };
+        let nothing = run(f32::NAN);
+        for bad in [f32::INFINITY, 3e19, -1e10, 1e3] {
+            assert!(run(bad) == nothing, "{bad} is remembered");
+        }
+    }
+
     /// Switched on again, the microphone hears the same hall as before.
     #[test]
     fn a_muted_microphone_teaches_nothing() {

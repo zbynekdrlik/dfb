@@ -75,6 +75,14 @@ mod tests {
         testing::{noise, test_room},
     };
 
+    /// It would cancel nothing at all, and nobody would be told.
+    #[test]
+    fn the_live_version_refuses_a_network_that_does_not_hear_the_return() {
+        let weights = include_bytes!("../../dfb-core/tests/data/small.dfnn");
+        assert!(VoiceFilter::new(weights).is_ok());
+        assert!(Live::new(weights, 0.0).is_err());
+    }
+
     /// The one the training is tested against, and the one that will ship.
     #[test]
     fn the_live_version_equals_the_one_of_the_benchmark() {

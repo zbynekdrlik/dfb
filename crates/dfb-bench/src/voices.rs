@@ -53,6 +53,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_folder_without_recordings_is_an_error() {
+        let folder = std::env::temp_dir().join(format!("dfb-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let found = wav_files(&folder);
+        std::fs::remove_dir(&folder).unwrap();
+        assert!(found.is_err(), "nothing measured would count as passed");
+    }
+
+    #[test]
     fn wav_round_trip() {
         let folder = std::env::temp_dir().join(format!("dfb-wav-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();

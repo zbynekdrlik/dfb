@@ -502,6 +502,53 @@ mod tests {
         assert!(useful.abs() <= 1.0, "{useful} dB");
     }
 
+    /// The compressor behind it would have less to do, which is no merit.
+    #[test]
+    fn turning_down_by_any_amount_scores_zero() {
+        for down in [-6.0, -12.0, -20.0] {
+            for s in scores(&mut Quieter(from_db(down))) {
+                assert!(s.useful_db.abs() <= 0.5, "{down} dB: {s:?}");
+            }
+        }
+    }
+
+    /// Level of what the loudspeaker still plays one and a half seconds after
+    /// the voice, against the voice, `over` today's ringing point.
+    fn left_after_the_voice_db(room: u64, over: f32) -> f32 {
+        let (room, voice) = (test_room(room), syllables(room));
+        let and_silence = [voice.clone(), vec![0.0; 2 * 48_000]].concat();
+        let case = |voice| Case {
+            room: &room,
+            voice,
+            delay: 500,
+            level_db: -44.0,
+            moving: false,
+            band: Vec::new(),
+        };
+        let today = today_rings_at(&case(&voice[..]));
+        let heard = hall_hears(&case(&and_silence[..]), today + over, &mut Nothing);
+        db(rms(&heard[voice.len() + 72_000..]) / rms(&heard[..voice.len()]))
+    }
+
+    /// The compressor holds a howl at a few decibels above the voice, where it
+    /// is as unbearable as a louder one.
+    #[test]
+    fn a_loop_below_its_ringing_point_falls_silent_after_the_voice() {
+        for room in 0..6 {
+            let left = left_after_the_voice_db(room, -1.0);
+            assert!(left < -20.0, "room {room} rings on at {left} dB");
+            let left = left_after_the_voice_db(room, 1.0);
+            assert!(left > -20.0, "room {room} is silent at {left} dB");
+        }
+    }
+
+    #[test]
+    fn todays_channel_rings_where_the_calculation_says() {
+        for s in scores(&mut Nothing) {
+            assert!((s.gain_off_db - s.limit_db).abs() <= 1.5, "{s:?}");
+        }
+    }
+
     #[test]
     fn voice_lost_of_a_half_gain_is_6_db() {
         let voice = syllables(1);
