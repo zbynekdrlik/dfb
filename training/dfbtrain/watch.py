@@ -1,19 +1,23 @@
-"""Runs a training and stops it when the graphics card gets hot or does not answer, or when somebody
-needs the computer: a file `<name>.stop` beside the log is enough. The training goes on from its last
-checkpoint when it is started again. Works on Linux and Windows.
+"""Runs a training, lets it rest while the graphics card is warm, and stops it when the card gets hot or
+does not answer, or when somebody needs the computer: a file `<name>.stop` beside the log is enough. The
+training goes on from its last checkpoint when it is started again. A rest changes nothing in the
+training, it only takes longer. For Linux.
 
     python -m dfbtrain.watch <name> <what dfbtrain.train takes>
 """
 
+import signal
 import subprocess
 import sys
 import time
 
 from dfbtrain.train import ASKED, HOME
 
-#: Degrees at which the training stops, seconds between two looks, and seconds a training that is asked
-#: to end has for saving its state.
-HOT, PAUSE, GRACE = 82, 10, 60
+#: Degrees at which the training stops, at which it rests, and at which it goes on after a rest.
+HOT, WARM, COOL = 82, 78, 70
+#: Seconds between two looks, and seconds a training that is asked to end has for saving its state. A card
+#: under full load gains almost half a degree in a second.
+PAUSE, GRACE = 2, 60
 DONE, SILENT, TOO_HOT = 0, 3, 4
 QUERY = "temperature.gpu,power.draw,clocks.gr,utilization.gpu,memory.used"
 
@@ -45,7 +49,7 @@ def watch(command, log, notes, stop, read=card, pause=PAUSE, grace=GRACE):
     note(f"start, card {read()}")
     with open(log, "a", encoding="utf-8") as out:
         work = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT)
-        why = None
+        why, rests = None, False
         try:
             while why is None and work.poll() is None:
                 try:
@@ -53,17 +57,21 @@ def watch(command, log, notes, stop, read=card, pause=PAUSE, grace=GRACE):
                 except (OSError, subprocess.SubprocessError, ValueError, IndexError) as e:
                     why = SILENT, f"the card does not answer: {e}"
                     break
-                note(f"{heat} {' '.join(rest)}")
+                note(f"{heat} {' '.join(rest)}{' rests' if rests else ''}")
                 if heat >= HOT:
                     why = TOO_HOT, f"too hot, {heat} degrees"
                 elif stop.exists():
                     why = ASKED, "somebody needs the computer"
                 else:
+                    if heat >= WARM or heat <= COOL:
+                        rests = heat >= WARM
+                        work.send_signal(signal.SIGSTOP if rests else signal.SIGCONT)
                     try:
                         work.wait(pause)
                     except subprocess.TimeoutExpired:
                         pass
             if why and why[0] == ASKED:
+                work.send_signal(signal.SIGCONT)
                 try:
                     work.wait(grace)
                 except subprocess.TimeoutExpired:

@@ -1,3 +1,4 @@
+import itertools
 import subprocess
 import sys
 import time
@@ -64,7 +65,7 @@ def test_warm_card_lets_the_work_rest_until_it_is_cool_again(tmp_path):
     files = [tmp_path / name for name in ("a.log", "a.guard", "a.stop")]
     command = [sys.executable, "-c", code, str(marks), str(files[2])]
     assert watch.watch(command, *files, read=read, pause=0.3, grace=20) == watch.ASKED
-    grown = [b - a for a, b in zip(sizes, sizes[1:])]
+    grown = [b - a for a, b in itertools.pairwise(sizes)]
     assert grown[2] > 0, "it works while the card is cool"
     assert grown[5:8] == [0, 0, 0], "it rests while the card is warm"
     assert min(grown[10:12]) > 0, "it goes on when the card is cool"
