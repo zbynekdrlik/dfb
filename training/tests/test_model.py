@@ -88,3 +88,19 @@ def test_a_new_second_input_changes_nothing_at_first(net):
                     assert (o[0] - w[0, k]).abs().max() < 1e-4
     again, _ = export.unpack(export.pack(pair, {}))
     assert again.inputs == 2 and torch.equal(again.out.weight, pair.out.weight)
+
+
+def test_a_wider_network_does_the_same_at_first_and_can_learn_more(net):
+    pair = net.with_return()
+    wide = pair.wider(2 * pair.hidden)
+    assert (wide.hidden, wide.inputs) == (2 * pair.hidden, 2)
+    power, back = (F.power_of(F.spectra(sound(0.5, seed), WINDOW), WINDOW) for seed in (0, 1))
+    with torch.no_grad():
+        for w, p in zip(wide(power, back), pair(power, back)):
+            assert (w - p).abs().max() < 1e-5
+    # The new part is heard from the first step of learning on.
+    sum(o.sum() for o in wide(power, back)).backward()
+    new = torch.cat([wide.out.weight.grad[:, a : a + pair.hidden] for a in (pair.hidden, 3 * pair.hidden)])
+    assert (new.abs().amax(0) > 0).float().mean() > 0.2
+    again, _ = export.unpack(export.pack(wide, {}))
+    assert again.hidden == wide.hidden and torch.equal(again.first.weight_hh_l0, wide.first.weight_hh_l0)
