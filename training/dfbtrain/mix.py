@@ -13,6 +13,9 @@ SECONDS = 4
 SAMPLES = SECONDS * F.RATE // F.HOP * F.HOP
 #: Share of examples without any voice, and with a steady sung note instead of a recorded one.
 SILENT, STEADY = 0.05, 0.06
+#: Share of examples whose voice ends early. The prepared voices have no long pauses, and a howl that
+#: rings on in silence would be a sound the network never met.
+ENDS = 0.25
 #: How often a recorded voice comes from each collection; those that are missing are left out.
 SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadito": 0.06, "emvd": 0.06}
 #: What stands behind the voice, and how often. `played` are recorded instruments.
@@ -195,6 +198,12 @@ class Material:
         there = self.behind.uniform(n, 0, 1) < SHIFTED
         return there * self.behind.uniform(n, *SHIFTS)
 
+    def until(self, n):
+        """One while the voice is there, zero after it, with a fade of 20 ms."""
+        end = self.behind.uniform(n, 0.3, 0.75) * SAMPLES
+        end = torch.where(self.behind.uniform(n, 0, 1) < ENDS, end, float("inf"))[:, None]
+        return ((end - torch.arange(SAMPLES, device=self.device)) / (0.02 * F.RATE)).clamp(0, 1)
+
     def batch(self, n, gain_db):
         """`n` examples whose loop gain ends between the two values of `gain_db`."""
         voice = torch.tensor(np.stack([self._voice() for _ in range(n)]), device=self.device)
@@ -202,6 +211,7 @@ class Material:
         level = self.behind.uniform(n, -55, -20)
         voice = voice / loud.clamp(min=1e-6)[:, None] * 10 ** (level / 20)[:, None]
         behind = self.behind.draw(n) * 10 ** ((level - self.behind.uniform(n, 5, 40)) / 20)[:, None]
+        voice = voice * self.until(n)
         room = (self.behind.uniform(n, 0, 1) < 0.6)[:, None]
         source = voice + room * self.behind.own_room(voice) + behind
 
