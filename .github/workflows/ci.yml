@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [dev]
+    branches: [dev, main]
   pull_request:
     branches: [main]
 
@@ -24,6 +24,8 @@ env:
 
 jobs:
   version:
+    # On main itself the version is the one of main.
+    if: github.ref != 'refs/heads/main'
     runs-on: [self-hosted, dev1-dfb]
     timeout-minutes: 5
     steps:
