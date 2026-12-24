@@ -73,17 +73,19 @@ mod tests {
         source[90_000..120_000].fill(0.0);
         let gain = critical_gain_db(room.start(), 500) + 3.0;
         let run = |p: &mut dyn Processor| ClosedLoop::new(&room, 500, gain, false).run(&source, p);
-        let net = VoiceFilter::new(weights).unwrap();
-        let bench = run(&mut Bench::guided(net, Settings::default())).mic;
-        let mut live = Live::new(weights).unwrap();
-        let first = run(&mut live).mic;
         let far = |a: &[f32], b: &[f32]| {
             let d = a.iter().zip(b).map(|(a, b)| (a - b).abs());
             d.fold(0.0f32, f32::max)
         };
-        assert!(far(&bench, &source) > 0.01, "the loop is not felt");
-        assert!(far(&first, &bench) < 1e-4, "{}", far(&first, &bench));
-        live.reset();
-        assert_eq!(far(&run(&mut live).mic, &first), 0.0);
+        for shift in [0.0, 3.0] {
+            let net = VoiceFilter::new(weights, shift).unwrap();
+            let bench = run(&mut Bench::guided(net, Settings::default())).mic;
+            let mut live = Live::new(weights, shift).unwrap();
+            let first = run(&mut live).mic;
+            assert!(far(&bench, &source) > 0.01, "the loop is not felt");
+            assert!(far(&first, &bench) < 1e-4, "{}", far(&first, &bench));
+            live.reset();
+            assert_eq!(far(&run(&mut live).mic, &first), 0.0);
+        }
     }
 }

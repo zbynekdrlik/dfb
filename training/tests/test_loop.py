@@ -32,9 +32,9 @@ def setting(bank, gain, delay, walk=0.0):
 
 
 @pytest.mark.parametrize("walk", [0.0, 1.0])
-@pytest.mark.parametrize("inputs", [0, 1, 2])
+@pytest.mark.parametrize(("inputs", "shift"), [(0, 0.0), (1, 0.0), (2, 0.0), (1, 3.0), (2, 3.0)])
 @pytest.mark.parametrize("cancel", ["", "cancel", "guided"])
-def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel):
+def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel, shift):
     rooms.make_bank(tmp_path / "bank.dfir", 2, seed=8)
     bank = rooms.read_bank(tmp_path / "bank.dfir")
     n = 48_000
@@ -48,9 +48,9 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel):
         # Gains near one, so that the loop is felt.
         torch.nn.init.constant_(net.out.bias, 3.0)
         (tmp_path / "net.dfnn").write_bytes(export.pack(net, {}))
-        inner = f"net:{tmp_path / 'net.dfnn'}"
+        inner = f"net={shift}:{tmp_path / 'net.dfnn'}"
     stays = torch.full((2,), 0.99) if cancel else None
-    got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net, stays, cancel == "guided")[
+    got = loop.run(torch.tensor(x), setting(bank, gain, delay, walk), net, stays, cancel == "guided", shift)[
         0
     ].numpy()
     if cancel:

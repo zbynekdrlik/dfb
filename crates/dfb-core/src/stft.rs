@@ -296,6 +296,49 @@ mod tests {
     }
 
     #[test]
+    fn a_shift_moves_a_tone_and_the_sound_without_it_stays_at_hand() {
+        for (n_fft, hop, rate) in [(1024, 64, 48_000.0), (2048, 128, 96_000.0)] {
+            let mut stft = Stft::new(n_fft, hop, Pass(0.0));
+            stft.shift(3.0);
+            let tone =
+                |hz: f32, n: usize| (std::f64::consts::TAU * hz as f64 * n as f64 / rate).sin();
+            // Two seconds, so that tones 0.5 Hz apart can be told apart.
+            let len = (2.0 * rate) as usize + n_fft;
+            let x: Vec<f32> = (0..len / hop * hop)
+                .map(|n| 0.1 * tone(1000.0, n) as f32)
+                .collect();
+            let (mut y, mut plain) = (x.clone(), Vec::new());
+            for b in y.chunks_mut(hop) {
+                assert_eq!(stft.process_hop(b), Fault::None);
+                plain.extend_from_slice(stft.unshifted());
+            }
+            let level = |y: &[f32], hz: f64| {
+                let part = &y[n_fft..n_fft + (2.0 * rate) as usize];
+                let sum: realfft::num_complex::Complex<f64> = part
+                    .iter()
+                    .enumerate()
+                    .map(|(n, v)| {
+                        realfft::num_complex::Complex::from_polar(
+                            f64::from(*v),
+                            -std::f64::consts::TAU * hz * n as f64 / rate,
+                        )
+                    })
+                    .sum();
+                2.0 * sum.norm() / part.len() as f64
+            };
+            assert!(
+                (level(&y, 1003.0) - 0.1).abs() < 0.001,
+                "{}",
+                level(&y, 1003.0)
+            );
+            assert!(level(&y, 1000.0) < 0.001, "{}", level(&y, 1000.0));
+            for n in hop..x.len() {
+                assert!((plain[n] - x[n - hop]).abs() < 1e-5, "{n_fft}: sample {n}");
+            }
+        }
+    }
+
+    #[test]
     fn invalid_input_gives_silence_and_recovers() {
         for bad in [f32::NAN, f32::INFINITY] {
             let mut stft = Stft::new(1024, 64, Pass(0.0));

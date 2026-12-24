@@ -497,12 +497,12 @@ mod tests {
     fn voice_lost_of_a_half_gain_is_6_db() {
         let voice = syllables(1);
         let half: Vec<f32> = voice.iter().map(|v| v * 0.5).collect();
-        assert!((voice_level_db(&voice, &half, 0) + 6.02).abs() < 0.05);
+        assert!((voice_level_db(&voice, &half, 0, 0.0) + 6.02).abs() < 0.05);
         // Foreign noise on top does not hide the loss.
         let hum = noise(voice.len(), 77);
         let covered: Vec<f32> = half.iter().zip(&hum).map(|(v, n)| v + 0.5 * n).collect();
-        assert!((voice_level_db(&voice, &covered, 0) + 6.0).abs() < 0.5);
-        assert!(voice_level_db(&voice, &voice, 0).abs() < 0.01);
+        assert!((voice_level_db(&voice, &covered, 0, 0.0) + 6.0).abs() < 0.5);
+        assert!(voice_level_db(&voice, &voice, 0, 0.0).abs() < 0.01);
     }
 
     #[test]
@@ -536,6 +536,30 @@ mod tests {
         for s in scores(&mut Nothing) {
             assert_eq!(s.stop_howl_s, None);
         }
+    }
+
+    #[test]
+    fn a_known_shift_of_a_few_hertz_is_no_lost_voice() {
+        let voice = syllables(4);
+        let mut shifted = voice.clone();
+        let mut shift = dfb_core::Stft::new(1024, HOP, All);
+        shift.shift(3.0);
+        for b in shifted.as_chunks_mut::<HOP>().0 {
+            let _ = shift.process_hop(b);
+        }
+        let level = voice_level_db(&voice, &shifted, HOP, 3.0);
+        assert!(level.abs() < 0.1, "{level} dB");
+        // The wrong shift finds no voice, so a howl cannot pose as one.
+        assert!(voice_level_db(&voice, &shifted, HOP, 0.0) < -10.0);
+    }
+
+    /// Lets everything through.
+    struct All;
+    impl dfb_core::FrameGain for All {
+        fn gains(&mut self, _: &[f32], out: &mut [f32]) {
+            out.fill(1.0);
+        }
+        fn reset(&mut self) {}
     }
 
     #[test]
