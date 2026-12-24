@@ -9,6 +9,7 @@
 //! learns from them (prediction error method, Spriet et al. 2005).
 
 use crate::{HOP, closed_loop::Processor, fir::PartitionedFir};
+use dfb_core::Shift;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::sync::Arc;
 
@@ -27,6 +28,8 @@ pub struct Settings {
     pub stays: f32,
     /// Uncertainty at the start.
     pub open: f32,
+    /// How far everything that goes out is moved, hertz.
+    pub shift: f32,
 }
 
 impl Default for Settings {
@@ -35,6 +38,7 @@ impl Default for Settings {
             taps: 12288,
             stays: 0.9995,
             open: 0.01,
+            shift: 0.0,
         }
     }
 }
@@ -199,6 +203,7 @@ pub struct Canceller<P> {
     heard: f32,
     before: f32,
     after: f32,
+    shift: Shift,
 }
 
 impl<P: Processor> Canceller<P> {
@@ -218,6 +223,7 @@ impl<P: Processor> Canceller<P> {
             heard: 0.0,
             before: 0.0,
             after: 0.0,
+            shift: Shift::new(s.shift, HOP),
             learner: Learner::new(s),
         }
     }
@@ -307,11 +313,19 @@ impl<P: Processor> Processor for Canceller<P> {
             self.way.replace(&self.next);
             self.next = self.learner.taps();
         }
+        if self.learner.s.shift != 0.0 {
+            self.shift.process(block);
+        }
         push(&mut self.sent, block);
+    }
+
+    fn shift_hz(&self) -> f32 {
+        self.learner.s.shift
     }
 
     fn reset(&mut self) {
         self.inner.reset();
+        self.shift.reset();
         self.learner.forget();
         self.next.fill(0.0);
         self.way = PartitionedFir::new(&vec![0.0; self.learner.s.taps], HOP);

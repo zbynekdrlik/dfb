@@ -14,7 +14,7 @@ A neural network on a microphone channel that lets only the voice through, so th
 | `crates/dfb-bench` | the loop microphone, processing, loudspeaker, room; the score every version is judged by |
 | `training/` | rooms, voices, training (Python, PyTorch, `uv`) |
 
-The Rust and the Python side compute the same thing. Three tests hold them together: `crates/dfb-core/tests/parity.rs`, `training/tests/test_loop.py`, `training/tests/test_model.py`. After a change of the network's input or shape, make the parity files again: `uv run python -m dfbtrain.export ../crates/dfb-core/tests/data`.
+The Rust and the Python side compute the same thing. Three tests hold them together: `crates/dfb-core/tests/parity.rs`, `training/tests/test_loop.py`, `training/tests/test_model.py`. On a busy computer run the Python ones with `OMP_NUM_THREADS=1`; with a thread for every core they take many times longer. After a change of the network's input or shape, make the parity files again: `uv run python -m dfbtrain.export ../crates/dfb-core/tests/data`.
 
 ## Commands
 
@@ -29,7 +29,8 @@ uv run python -m dfbtrain.watch <name>  # training with a watch over the card; w
                                         # ~/data/dfb/runs/<name>, a file <name>.stop there ends it
 cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
   --voices ~/data/dfb/bench/valid --processor net:<weights>
-# with the canceller, for a network with two inputs: `live:<weights>`
+# with the canceller, for a network with two inputs: `live:<weights>`, or `live=3:<weights>`
+#   with everything that goes out moved up by 3 Hz
 # `harm` must pass before any gain counts
 cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
 #   and the same with ~/data/dfb/bench/stage-valid
@@ -43,6 +44,8 @@ cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/ow
 - Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.
 - The network is no gate: stage sound and pauses stay as they are (owner, 22.12.2026). Limits of `harm`: voice 0.5 dB, pauses 1 dB. `~/data/dfb/own` holds passages of our own microphones and never leaves this machine.
 - `useful` in the score is what the hall hears: how much louder the voice comes out of the loudspeaker just before the ringing point. A processing that only turns down scores zero.
+- `left in the pauses` is what still rings on while nobody speaks, against the voice. A gain counts only as far as the pauses stay quiet; `useful` alone hides a quiet ringing.
+- The shift of the output is a setting of each microphone in hertz, 0 is off. How much of it singing bears is for the owner's ears, not for a number.
 - **No training on dev1**, not even a short one (owner, 23.12.2026). Twice within a day its graphics card fell off the bus during our training and the whole machine had to be restarted, with everybody's work on it. Tests and the benchmark on the processor may run there.
 - On dev2 a training runs only inside a pause that the project using its card has confirmed, the short test included, and with an end (`--minutes`).
 - What the network must leave alone belongs into the target of the training: stage sound, room, held notes. Only the expected return tells feedback from a held note.

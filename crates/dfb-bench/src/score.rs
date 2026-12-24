@@ -237,6 +237,14 @@ fn first_ring(case: &Case, source: &[f32], limit: f32, p: &mut dyn Processor) ->
     limit + CEILING_DB
 }
 
+fn moved(voice: &[f32], hz: f32) -> Vec<f32> {
+    let mut voice = voice.to_vec();
+    if hz != 0.0 {
+        dfb_core::Shift::new(hz, HOP).process(&mut voice);
+    }
+    voice
+}
+
 /// Level of the voice inside `out` against the dry `voice`, dB. Only what
 /// still follows the voice counts, so noise or feedback cannot pose as voice.
 pub fn voice_level_db(voice: &[f32], out: &[f32], delay: usize) -> f32 {
@@ -313,9 +321,10 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
     let gain_off = first_ring(case, &source, limit, &mut Nothing);
     let gain_on = first_ring(case, &source, limit, p);
     // Half a decibel below the ringing point, what does the hall hear?
+    // A shifted voice is looked for with the voice shifted in the same way.
     let hall = |gain: f32, p: &mut dyn Processor, delay: usize| {
         let (run, _) = pass(case, &source, gain - 0.5, p);
-        voice_level_db(&source, &run.speaker, delay)
+        voice_level_db(&moved(&source, p.shift_hz()), &run.speaker, delay)
     };
     let useful = hall(gain_on, p, delay) - hall(gain_off, &mut Nothing, 0);
     let normal = gain_off - MARGIN_DB;
@@ -339,7 +348,7 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
         .map_or(0.0, |(l, _)| *l);
     let mut lost = |gain: f32| {
         let (_, clean) = pass(case, &source, gain, p);
-        (-voice_level_db(&source, &clean, delay)).max(0.0)
+        (-voice_level_db(&moved(&source, p.shift_hz()), &clean, delay)).max(0.0)
     };
     Score {
         quality_today_db: quality_today,

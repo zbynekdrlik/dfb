@@ -34,23 +34,34 @@ impl Processor for VoiceFilter {
 }
 
 /// The network with its canceller, as it will ship.
-pub struct Live(Canceller<Network>);
+pub struct Live {
+    canceller: Canceller<Network>,
+    shift_hz: f32,
+}
 
 impl Live {
-    pub fn new(weights: &[u8]) -> Result<Self, LoadError> {
+    pub fn new(weights: &[u8], shift_hz: f32) -> Result<Self, LoadError> {
         let net = Network::load(weights)?;
         let (window, hop) = net.window();
         assert_eq!(hop, HOP, "the benchmark works in steps of {HOP}");
-        Ok(Self(Canceller::new(window, hop, net)))
+        let mut canceller = Canceller::new(window, hop, net);
+        canceller.shift(shift_hz);
+        Ok(Self {
+            canceller,
+            shift_hz,
+        })
     }
 }
 
 impl Processor for Live {
     fn process(&mut self, block: &mut [f32]) {
-        self.0.process_hop(block);
+        self.canceller.process_hop(block);
+    }
+    fn shift_hz(&self) -> f32 {
+        self.shift_hz
     }
     fn reset(&mut self) {
-        self.0.reset();
+        self.canceller.reset();
     }
 }
 

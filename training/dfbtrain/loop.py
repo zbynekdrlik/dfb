@@ -22,6 +22,7 @@ class Setting:
     gain_db: torch.Tensor  # at the start and at the end, (batch, 2)
     walk: torch.Tensor  # how much of the way to the second place the microphone goes, 0 to 1
     channel_db: torch.Tensor  # voice level for gate and compressor; NaN for none
+    shift: torch.Tensor | None = None  # how far a canceller moves what goes out, hertz; None for not at all
 
 
 class Streaming:
@@ -120,7 +121,7 @@ def run(source, setting, net=None, stays=None, guided=False):
     rows = torch.arange(batch, device=device)[:, None]
     reach = torch.arange(-hop, hop, device=device)[None] + longest - setting.delay[:, None]
     process = Streaming(net, batch, device) if net is not None else _nothing
-    canceller = Canceller(process, stays, guided) if stays is not None else None
+    canceller = Canceller(process, stays, guided, setting.shift) if stays is not None else None
     process = canceller or process
     channel = Channel(setting.channel_db)
     ramp = torch.linspace(0, 1, steps, device=device)[:, None]

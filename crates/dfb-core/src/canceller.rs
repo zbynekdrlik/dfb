@@ -10,7 +10,7 @@
 //! A look at a block of four steps is more work than one step may take, so it
 //! is cut into pieces and done over the four steps until the next one.
 
-use crate::{Fault, PairGain, Stft};
+use crate::{Fault, PairGain, Shift, Stft};
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::sync::Arc;
 
@@ -369,6 +369,8 @@ pub struct Canceller<G> {
     off: usize,
     /// The prediction of the step before.
     back_before: Vec<f32>,
+    /// What goes out may be moved by a few hertz.
+    shift: Option<Shift>,
     /// Smoothed power of the microphone, of what the network took away, and of
     /// what the prediction missed of it.
     heard: f32,
@@ -391,11 +393,17 @@ impl<G: PairGain> Canceller<G> {
             fresh: 0,
             off: 0,
             back_before: vec![0.0; hop],
+            shift: None,
             heard: 0.0,
             taken: 0.0,
             wrong: 0.0,
             learner,
         }
+    }
+
+    /// Moves everything that goes out by `hz`; 0 for not at all.
+    pub fn shift(&mut self, hz: f32) {
+        self.shift = (hz != 0.0).then(|| Shift::new(hz, self.back.len()));
     }
 
     /// One step in place, as `Stft::process_hop`.
@@ -409,7 +417,11 @@ impl<G: PairGain> Canceller<G> {
         }
         self.expect(block);
         let fault = self.stft.process_hop_with(block, &self.back);
+        // It learns from what the network did, not from what the shift did.
         self.learn_from(block);
+        if let Some(shift) = &mut self.shift {
+            shift.process(block);
+        }
         if !good {
             block.fill(0.0);
         }
@@ -495,6 +507,9 @@ impl<G: PairGain> Canceller<G> {
 
     pub fn reset(&mut self) {
         self.stft.reset();
+        if let Some(shift) = &mut self.shift {
+            shift.reset();
+        }
         self.forget();
         self.convolver.past.fill(Complex32::default());
         self.convolver.input.fill(0.0);

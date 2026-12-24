@@ -14,6 +14,10 @@ pub trait Processor: Send {
         }
         self.process(block);
     }
+    /// How far the output is moved, hertz.
+    fn shift_hz(&self) -> f32 {
+        0.0
+    }
     fn reset(&mut self);
 }
 
@@ -23,6 +27,9 @@ impl<P: Processor + ?Sized> Processor for Box<P> {
     }
     fn process_with(&mut self, block: &mut [f32], back: &[f32]) {
         (**self).process_with(block, back);
+    }
+    fn shift_hz(&self) -> f32 {
+        (**self).shift_hz()
     }
     fn reset(&mut self) {
         (**self).reset();

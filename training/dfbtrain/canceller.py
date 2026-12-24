@@ -9,6 +9,7 @@ import math
 import torch
 
 from dfbtrain import features as F
+from dfbtrain.shift import Shift
 
 BLOCK, ORDER, LOOK = 256, 32, 1024
 SIZE = 2 * BLOCK
@@ -37,10 +38,12 @@ def whiten(x, a):
 
 class Canceller:
     """`inner` is what comes after it. `stays` (batch): how far the way is trusted to stay. `guided`:
-    learn only from what `inner` took away, so that a voice is not mistaken for its own return."""
+    learn only from what `inner` took away, so that a voice is not mistaken for its own return. `shift`
+    (batch): how far everything that goes out is moved, hertz."""
 
-    def __init__(self, inner, stays, guided=False):
+    def __init__(self, inner, stays, guided=False, shift=None):
         self.guided = guided
+        self.shift = Shift(shift) if shift is not None else None
         batch, device = len(stays), stays.device
         self.inner, self.keep = inner, (stays**2)[:, None, None]
         self.parts = TAPS // BLOCK
@@ -136,5 +139,7 @@ class Canceller:
         if self.count % (BLOCK // F.HOP) == 0:
             self._learn()
             self._use()
+        if self.shift is not None:
+            out = self.shift(out)
         self.sent = torch.cat([self.sent[:, F.HOP :], out], 1)
         return out
