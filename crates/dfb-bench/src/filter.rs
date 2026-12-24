@@ -1,7 +1,7 @@
 //! The code that will ship, as one processor in the loop.
 
 use crate::{HOP, closed_loop::Processor};
-use dfb_core::{Canceller, LoadError, Network, Stft};
+use dfb_core::{Canceller, LoadError, Network, Shift, Stft};
 
 pub struct VoiceFilter(Stft<Network>);
 
@@ -62,15 +62,58 @@ impl Processor for Live {
     }
 }
 
+/// A frequency shift and nothing else, as any workstation has it among its own effects. What the network
+/// is worth is what it brings beyond this.
+pub struct PlainShift {
+    shift: Shift,
+    hz: f32,
+}
+
+impl PlainShift {
+    pub fn new(hz: f32) -> Self {
+        let shift = Shift::new(hz, HOP);
+        Self { shift, hz }
+    }
+}
+
+impl Processor for PlainShift {
+    fn process(&mut self, block: &mut [f32]) {
+        self.shift.process(block);
+    }
+    fn shift_hz(&self) -> f32 {
+        self.hz
+    }
+    fn reset(&mut self) {
+        self.shift.reset();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         canceller::{Canceller as Bench, Settings},
-        closed_loop::ClosedLoop,
+        closed_loop::{ClosedLoop, Nothing},
+        db,
         limit::critical_gain_db,
+        rms,
         testing::{noise, test_room},
     };
+
+    /// What is said there never comes to an end without it.
+    #[test]
+    fn a_plain_shift_keeps_a_loop_quiet_a_little_above_its_limit() {
+        let room = test_room(3);
+        let mut source: Vec<f32> = noise(6 * 48_000, 9).iter().map(|v| v * 0.02).collect();
+        source[48_000..].fill(0.0);
+        let gain = critical_gain_db(room.start(), 500) + 1.0;
+        let left = |p: &mut dyn Processor| {
+            let mic = ClosedLoop::new(&room, 500, gain, false).run(&source, p).mic;
+            db(rms(&mic[5 * 48_000..]) / rms(&mic[..48_000]))
+        };
+        let (without, with) = (left(&mut Nothing), left(&mut PlainShift::new(3.0)));
+        assert!(without > -10.0 && with < -40.0, "{without} and {with} dB");
+    }
 
     /// It would cancel nothing at all, and nobody would be told.
     #[test]

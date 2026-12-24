@@ -3,7 +3,7 @@ use dfb_bench::{
     HOP, RATE,
     canceller::{Canceller, Settings},
     closed_loop::{ClosedLoop, Nothing, Processor},
-    filter::{Live, VoiceFilter},
+    filter::{Live, PlainShift, VoiceFilter},
     from_db,
     notch::NotchBank,
     quality::harm,
@@ -149,6 +149,11 @@ fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
     match name.split_once(':') {
         None if name == "none" => Ok((Box::new(|| Box::new(Nothing)), 0)),
         None if name == "notch" => Ok((Box::new(|| Box::<NotchBank>::default()), 0)),
+        // The opponent every workstation has among its own effects.
+        None if name.starts_with("shift=") => {
+            let hz = name["shift=".len()..].parse()?;
+            Ok((Box::new(move || Box::new(PlainShift::new(hz))), 0))
+        }
         Some(("net", path)) => {
             let weights = std::fs::read(path)?;
             VoiceFilter::new(&weights)?;
