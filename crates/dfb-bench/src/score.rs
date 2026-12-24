@@ -504,6 +504,29 @@ mod tests {
     }
 
     #[test]
+    fn hears_a_quiet_ringing_in_the_pauses_of_a_voice() {
+        // Half a second on, a second off.
+        let voice: Vec<f32> = noise(6 * 48_000, 3)
+            .iter()
+            .enumerate()
+            .map(|(n, x)| if n % 72_000 < 24_000 { *x } else { 0.0 })
+            .collect();
+        let with = |back: &dyn Fn(usize) -> f32| {
+            let mic: Vec<f32> = voice.iter().enumerate().map(|(n, v)| v + back(n)).collect();
+            left_in_pauses_db(&voice, &mic).unwrap()
+        };
+        let level = rms(&voice);
+        // A tone 20 dB below the voice, far too quiet to count as ringing.
+        let tone = |n: usize| level * 0.1 * 2f32.sqrt() * (n as f32 * 0.2).sin();
+        assert!((with(&tone) + 20.0).abs() < 0.2, "{}", with(&tone));
+        // What the hall itself holds for a moment is no ringing.
+        let hall = |n: usize| if n % 72_000 < 24_000 + 9_600 { level } else { 0.0 };
+        assert!(with(&hall) < -60.0, "{}", with(&hall));
+        // A voice without pauses says nothing about them.
+        assert_eq!(left_in_pauses_db(&noise(48_000, 1), &noise(48_000, 2)), None);
+    }
+
+    #[test]
     fn quantiles() {
         assert_eq!(quantile([3.0, 1.0, 2.0].into_iter(), 0.5), 2.0);
         assert!(quantile(std::iter::empty(), 0.5).is_nan());
