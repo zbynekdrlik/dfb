@@ -46,6 +46,31 @@ def test_a_card_in_trouble_stops_the_work(tmp_path, then, code, words):
     assert words in notes
 
 
+def test_warm_card_lets_the_work_rest_until_it_is_cool_again(tmp_path):
+    """The rest changes nothing in the training, it only takes longer."""
+    marks = tmp_path / "marks"
+    code = "import pathlib, sys, time\nf = open(sys.argv[1], 'a', buffering=1)\n"
+    code += "while not pathlib.Path(sys.argv[2]).exists(): f.write('x'); f.flush(); time.sleep(0.02)\n"
+    code += "f.write('saved')"
+    heats, sizes = iter([60, 60, 60, 60, 80, 77, 75, 73, 71, 69, 60, 60, 60]), []
+
+    def read():
+        sizes.append(marks.stat().st_size if marks.exists() else 0)
+        heat = next(heats, None)
+        if heat is None:
+            (tmp_path / "a.stop").touch()
+        return heat or 80, ["80"]
+
+    files = [tmp_path / name for name in ("a.log", "a.guard", "a.stop")]
+    command = [sys.executable, "-c", code, str(marks), str(files[2])]
+    assert watch.watch(command, *files, read=read, pause=0.3, grace=20) == watch.ASKED
+    grown = [b - a for a, b in zip(sizes, sizes[1:])]
+    assert grown[2] > 0, "it works while the card is cool"
+    assert grown[5:8] == [0, 0, 0], "it rests while the card is warm"
+    assert min(grown[10:12]) > 0, "it goes on when the card is cool"
+    assert marks.read_text().endswith("saved"), "a resting work still saves its state when asked"
+
+
 def test_a_file_stops_the_work_and_keeps_it_stopped(tmp_path):
     def asked():
         (tmp_path / "a.stop").touch()
