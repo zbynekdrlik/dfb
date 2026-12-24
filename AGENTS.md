@@ -51,5 +51,6 @@ cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/ow
 - On dev2 a training runs only inside a pause that the project using its card has confirmed, the short test included, and with an end (`--minutes`).
 - What the network must leave alone belongs into the target of the training: stage sound, room, held notes. Only the expected return tells feedback from a held note.
 - **The quality of the network comes first** (owner, 23.12.2026). The training is not made smaller or changed to fit a computer; the computer is freed for it, by agreement with the projects that use it.
+- **Nor is the network kept small for the processor** (owner, 24.12.2026): the best quality at the least delay decides. If a larger network is clearly better, the hardware for it is asked for, a graphics card included. The limits of time per step in the design are for the computer as it is now.
 - The FOH PC is only read until stage 4. Changes in a Live set go through fohmixer.
 - The version is in `Cargo.toml` (`workspace.package`) and `training/pyproject.toml`; both are the same.
