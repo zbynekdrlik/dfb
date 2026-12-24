@@ -21,9 +21,9 @@ SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadit
 #: What stands behind the voice, and how often. `played` are recorded instruments.
 BEHIND = {"hiss": 0.4, "hum": 0.08, "tones": 0.12, "chords": 0.15, "played": 0.25}
 INSTRUMENTS = ("guitar", "drums")
-#: How far the sound goes out moved, hertz, and the share of loops where it does. Each microphone has
-#: its own setting, and one of them is off.
-SHIFTS, SHIFTED = (1.0, 5.0), 0.7
+#: How far the sound goes out moved, hertz, and the share of loops where it does. It is off unless a
+#: microphone has it switched on, so most loops are without it.
+SHIFTS, SHIFTED = (1.0, 5.0), 0.3
 #: Chords in half tones above the lowest note.
 CHORDS = ((0, 4, 7, 12), (0, 3, 7, 12), (0, 5, 7, 12), (0, 7, 12, 19), (0, 4, 7, 11))
 
