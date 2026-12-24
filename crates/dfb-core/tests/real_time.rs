@@ -1,6 +1,6 @@
 //! The audio thread: no allocation, and silence is not slower than sound.
 
-use dfb_core::{Canceller, Fault, FrameGain, Network, PairGain, Stft};
+use dfb_core::{Canceller, Fault, FrameGain, HowlFilter, Network, PairGain, Stft};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -54,9 +54,10 @@ fn canceller() -> Canceller<Leaky> {
     Canceller::new(1024, 64, Leaky(vec![0.0; 513]))
 }
 
-/// All that will ship: a small network, its canceller and the shift.
+/// All that will ship: a small network, its canceller, the cuts and the shift.
 fn whole() -> Canceller<Network> {
     let mut c = Canceller::load(include_bytes!("data/pair.dfnn")).unwrap();
+    c.cut_howls(true);
     c.shift(3.0);
     c
 }
@@ -101,6 +102,26 @@ fn no_allocation_while_processing() {
         all.process_hop(&mut block);
     }
     assert_eq!(CALLS.with(Cell::get), before);
+}
+
+#[test]
+fn no_allocation_while_a_howl_is_cut() {
+    let mut filter = HowlFilter::new(64);
+    let (mut most, before) = (0, CALLS.with(Cell::get));
+    for k in 0..4_000 {
+        // Tones enough to fill every list, one after the other and all at once.
+        let block: [f32; 64] = std::array::from_fn(|n| {
+            let t = (k * 64 + n) as f32 / 48_000.0;
+            (1..40)
+                .filter(|h| k > 2_000 || k / 50 == *h)
+                .map(|h| 0.01 * (std::f32::consts::TAU * (523.0 * h as f32 * t).fract()).sin())
+                .sum()
+        });
+        filter.process(&block, &mut block.clone());
+        most = most.max(filter.active());
+    }
+    assert_eq!(CALLS.with(Cell::get), before);
+    assert!(most > 0, "nothing was cut");
 }
 
 #[test]

@@ -10,7 +10,9 @@
 //! A look at a block of four steps is more work than one step may take, so it
 //! is cut into pieces and done over the four steps until the next one.
 
-use crate::{Fault, LoadError, Network, PairGain, Shift, Stft, network::bad, stft::is_sound};
+use crate::{
+    Fault, HowlFilter, LoadError, Network, PairGain, Shift, Stft, network::bad, stft::is_sound,
+};
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::sync::Arc;
 
@@ -369,6 +371,8 @@ pub struct Canceller<G> {
     off: usize,
     /// The prediction of the step before.
     back_before: Vec<f32>,
+    /// Cuts out a howl that the network takes for a held note.
+    howls: Option<HowlFilter>,
     /// What goes out may be moved by a few hertz.
     shift: Option<Shift>,
     /// Smoothed power of the microphone, of what the network took away, and of
@@ -407,12 +411,18 @@ impl<G: PairGain> Canceller<G> {
             fresh: 0,
             off: 0,
             back_before: vec![0.0; hop],
+            howls: None,
             shift: None,
             heard: 0.0,
             taken: 0.0,
             wrong: 0.0,
             learner,
         }
+    }
+
+    /// Whether howls that the network leaves alone are cut out.
+    pub fn cut_howls(&mut self, on: bool) {
+        self.howls = on.then(|| HowlFilter::new(self.back.len()));
     }
 
     /// Moves everything that goes out by `hz`; 0 for not at all.
@@ -431,7 +441,10 @@ impl<G: PairGain> Canceller<G> {
         }
         self.expect(block);
         let fault = self.stft.process_hop_with(block, &self.back);
-        // It learns from what the network did, not from what the shift did.
+        if let Some(howls) = &mut self.howls {
+            howls.process(&self.mic[self.mic.len() - hop..], block);
+        }
+        // It learns from what the network and the cuts did, not from what the shift did.
         self.learn_from(block);
         if let Some(shift) = &mut self.shift {
             shift.process(block);
@@ -521,6 +534,9 @@ impl<G: PairGain> Canceller<G> {
 
     pub fn reset(&mut self) {
         self.stft.reset();
+        if let Some(howls) = &mut self.howls {
+            howls.reset();
+        }
         if let Some(shift) = &mut self.shift {
             shift.reset();
         }
@@ -760,6 +776,48 @@ mod tests {
                 power(&block).sqrt()
             );
         }
+    }
+
+    /// The network lets a steady tone through as a held note, and the canceller learns only from what is
+    /// taken away: without the cut neither of them ever ends a howl.
+    #[test]
+    fn a_howl_that_the_network_leaves_alone_is_learned_from_the_cut() {
+        let voice: Vec<f32> = noise(6 * 48_000, 9).iter().map(|v| v * 1e-3).collect();
+        let run = |cut: bool| {
+            let mut c = Canceller::new(1024, 64, Trusting);
+            c.cut_howls(cut);
+            let mut hall = std::collections::VecDeque::from(vec![0.0f32; 1_000]);
+            // One way back that is loudest around 1000 Hz, 3 dB above the ringing point.
+            let (turn, slow) = (std::f32::consts::TAU * 1000.0 / 48_000.0, 0.99f32);
+            let size = 1.4 * (1.0 - slow) * 2.0 * turn.sin();
+            let mut last = [0.0; 2];
+            let heard: Vec<f32> = voice
+                .as_chunks::<64>()
+                .0
+                .iter()
+                .flat_map(|v| {
+                    let mut block = v.map(|v| {
+                        let back = hall.pop_front().unwrap() * size
+                            + 2.0 * slow * turn.cos() * last[0]
+                            - slow * slow * last[1];
+                        last = [back, last[0]];
+                        v + back
+                    });
+                    let mic = block;
+                    c.process_hop(&mut block);
+                    hall.extend(block.map(|x| x.clamp(-0.3, 0.3)));
+                    mic
+                })
+                .collect();
+            let end = &heard[5 * 48_000..];
+            10.0 * (power(end) / end.len() as f32).log10()
+        };
+        let (without, with) = (run(false), run(true));
+        assert!(without > -25.0, "it does not ring: {without} dB");
+        assert!(
+            with < without - 30.0,
+            "{with} dB, without the cut {without} dB"
+        );
     }
 
     /// A broken driver sends bits, and most of those that are no sound are
