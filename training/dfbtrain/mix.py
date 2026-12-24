@@ -18,6 +18,9 @@ SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadit
 #: What stands behind the voice, and how often. `played` are recorded instruments.
 BEHIND = {"hiss": 0.4, "hum": 0.08, "tones": 0.12, "chords": 0.15, "played": 0.25}
 INSTRUMENTS = ("guitar", "drums")
+#: How far the sound goes out moved, hertz, and the share of loops where it does. Each microphone has
+#: its own setting, and one of them is off.
+SHIFTS, SHIFTED = (1.0, 5.0), 0.7
 #: Chords in half tones above the lowest note.
 CHORDS = ((0, 4, 7, 12), (0, 3, 7, 12), (0, 5, 7, 12), (0, 7, 12, 19), (0, 4, 7, 11))
 
@@ -188,6 +191,10 @@ class Material:
         at = rng.integers(0, len(x) - SAMPLES)
         return np.asarray(x[at : at + SAMPLES], np.float32) / 32767
 
+    def shift(self, n):
+        there = self.behind.uniform(n, 0, 1) < SHIFTED
+        return there * self.behind.uniform(n, *SHIFTS)
+
     def batch(self, n, gain_db):
         """`n` examples whose loop gain ends between the two values of `gain_db`."""
         voice = torch.tensor(np.stack([self._voice() for _ in range(n)]), device=self.device)
@@ -214,5 +221,6 @@ class Material:
                 gain_db=torch.stack([end - rise, end], 1),
                 walk=walk,
                 channel_db=channel,
+                shift=self.shift(n),
             ),
         )
