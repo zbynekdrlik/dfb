@@ -109,6 +109,17 @@ def test_most_loops_move_the_sound_by_a_few_hertz(material):
     assert shift[moved].min() >= 1 and shift.max() <= 5
 
 
+def test_a_voice_often_ends_and_the_loop_goes_on(material):
+    """The voices have no long pauses. A howl that is left in the silence after them must be heard too."""
+    b = material.batch(64, (-8, 0))
+    voiced = b.voice.std(1) > 0
+    ended = voiced & (b.voice[:, -F.RATE :] == 0).all(1)
+    assert 5 <= ended.sum() <= 28
+    assert (b.voice[:, : F.RATE].std(1)[ended] > 0).all()
+    # The room and the stage are still there.
+    assert (b.source[:, -F.RATE :].std(1)[ended] > 0).all()
+
+
 def test_levels_and_distances_of_the_material(material):
     b = material.batch(48, (-8, 8))
     assert b.source.shape == (48, mix.SAMPLES)
