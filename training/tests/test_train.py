@@ -44,15 +44,21 @@ def test_new_examples_find_room_on_the_card(home, monkeypatch):
     """What the last steps held of the card is given back before every refill. The transforms of a
     refill take their tables from the card itself, and a full card ended a training that way."""
     calls = []
-    batch = train.Material.batch
+    fill, batch = train.fill, train.Material.batch
+
+    def filled(*args):
+        calls.append("refill")
+        return fill(*args)
 
     def drawn(*args, **kwargs):
         calls.append("examples")
         return batch(*args, **kwargs)
 
+    monkeypatch.setattr(train, "fill", filled)
     monkeypatch.setattr(train.Material, "batch", drawn)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("room"))
     run = ["b", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8"]
     train.main([*run, "--batch", "2", "--rooms", "", "--device", "cpu", "--every", "1", "--steps", "1"])
-    fills = " ".join(calls).split("room")
-    assert fills[0] == "" and len(fills) > 2, calls
+    # The checks of a run draw their examples too, once and before the card is full.
+    after = [calls[k + 1 : k + 3] for k, call in enumerate(calls) if call == "refill"]
+    assert after and all(a == ["room", "examples"] for a in after), calls
