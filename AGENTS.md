@@ -29,8 +29,8 @@ uv run python -m dfbtrain.watch <name>  # training with a watch over the card; w
                                         # ~/data/dfb/runs/<name>, a file <name>.stop there ends it
 cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
   --voices ~/data/dfb/bench/valid --processor net:<weights>
-# with the canceller, for a network with two inputs: `live:<weights>`, or `live=3:<weights>`
-#   with everything that goes out moved up by 3 Hz
+# with the canceller and the cuts, for a network with two inputs: `live:<weights>`; `bare:<weights>`
+#   without the cuts, as the training sees it; `live=3:<weights>` with everything moved up by 3 Hz
 # the opponents without a network: `none`, `notch`, and `shift=3`, a frequency shift alone
 # `harm` must pass before any gain counts
 cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own

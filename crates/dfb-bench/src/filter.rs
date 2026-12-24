@@ -33,15 +33,17 @@ impl Processor for VoiceFilter {
     }
 }
 
-/// The network with its canceller, as it will ship.
+/// The network with its canceller and the cuts, as it will ship.
 pub struct Live {
     canceller: Canceller<Network>,
     shift_hz: f32,
 }
 
 impl Live {
-    pub fn new(weights: &[u8], shift_hz: f32) -> Result<Self, LoadError> {
+    /// Without `cut` a howl that the network leaves alone stays: for comparison.
+    pub fn new(weights: &[u8], shift_hz: f32, cut: bool) -> Result<Self, LoadError> {
         let mut canceller = Canceller::load(weights)?;
+        canceller.cut_howls(cut);
         canceller.shift(shift_hz);
         Ok(Self {
             canceller,
@@ -120,10 +122,10 @@ mod tests {
     fn the_live_version_refuses_a_network_that_does_not_hear_the_return() {
         let weights = include_bytes!("../../dfb-core/tests/data/small.dfnn");
         assert!(VoiceFilter::new(weights).is_ok());
-        assert!(Live::new(weights, 0.0).is_err());
+        assert!(Live::new(weights, 0.0, true).is_err());
     }
 
-    /// The one the training is tested against, and the one that will ship.
+    /// The one the training is tested against, and the one that will ship, but for the cuts.
     #[test]
     fn the_live_version_equals_the_one_of_the_benchmark() {
         let weights = include_bytes!("../../dfb-core/tests/data/pair.dfnn");
@@ -143,7 +145,7 @@ mod tests {
                 ..Settings::default()
             };
             let bench = run(&mut Bench::guided(net, settings)).mic;
-            let mut live = Live::new(weights, shift).unwrap();
+            let mut live = Live::new(weights, shift, false).unwrap();
             let first = run(&mut live).mic;
             assert!(far(&bench, &source) > 0.01, "the loop is not felt");
             assert!(far(&first, &bench) < 1e-4, "{}", far(&first, &bench));

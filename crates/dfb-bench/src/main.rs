@@ -118,12 +118,16 @@ enum Command {
 
 type Make = Box<dyn Fn() -> Box<dyn Processor> + Sync>;
 
-/// The shift of `live` or `live=<hertz>`; `None` for anything else.
-fn live_shift(kind: &str) -> Option<f32> {
-    match kind.strip_prefix("live")? {
-        "" => Some(0.0),
-        value => value.strip_prefix('=')?.parse().ok(),
-    }
+/// The shift of `live` or `live=<hertz>` and whether howls are cut out; not with `bare` in place of
+/// `live`. `None` for anything else.
+fn live_kind(kind: &str) -> Option<(f32, bool)> {
+    let (name, shift) = kind.split_once('=').unwrap_or((kind, "0"));
+    let cut = match name {
+        "live" => true,
+        "bare" => false,
+        _ => return None,
+    };
+    Some((shift.parse().ok()?, cut))
 }
 
 /// A maker of processors and the delay they add, in samples.
@@ -163,12 +167,12 @@ fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
             Ok((Box::new(make), HOP))
         }
         // The canceller and a network that hears the return, as they will ship.
-        Some((kind, path)) if live_shift(kind).is_some() => {
-            let shift = live_shift(kind).unwrap_or_default();
+        Some((kind, path)) if live_kind(kind).is_some() => {
+            let (shift, cut) = live_kind(kind).unwrap_or_default();
             let weights = std::fs::read(path)?;
-            Live::new(&weights, shift)?;
+            Live::new(&weights, shift, cut)?;
             let make = move || -> Box<dyn Processor> {
-                Box::new(Live::new(&weights, shift).expect("the same weights loaded before"))
+                Box::new(Live::new(&weights, shift, cut).expect("the same weights loaded before"))
             };
             Ok((Box::new(make), HOP))
         }
@@ -367,8 +371,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             let mut p = processor(&name)?.0();
             print(48, &step_times(HOP, seconds, |b| p.process(b)));
             let (kind, weights) = name.split_once(':').unwrap_or_default();
-            let shift = live_shift(kind);
-            if kind == "net" || shift.is_some() {
+            let live = live_kind(kind);
+            if kind == "net" || live.is_some() {
                 let net = Network::load(&std::fs::read(weights)?)?;
                 let times = if kind == "net" {
                     let mut stft = Stft::new(2048, 2 * HOP, net);
@@ -376,8 +380,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                         let _ = stft.process_hop(b);
                     })
                 } else {
+                    let (shift, cut) = live.unwrap_or_default();
                     let mut live = dfb_core::Canceller::new(2048, 2 * HOP, net);
-                    live.shift(shift.unwrap_or_default());
+                    live.shift(shift);
+                    live.cut_howls(cut);
                     step_times(2 * HOP, seconds, |b| {
                         let _ = live.process_hop(b);
                     })
