@@ -192,9 +192,7 @@ fn print(name: &str, r: &Report) {
         all.join(", ")
     };
     println!(
-        "  as good as today up to {:+.1} dB (worst tenth {:+.1}) | quality today {:.1}, with it at {}",
-        r.clean_db,
-        r.clean_db_worst_tenth,
+        "  quality today {:.1}, with it at {}",
         r.quality_today_db,
         curve(&r.quality_db)
     );
@@ -353,11 +351,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             let print = |rate: usize, times: &[f32]| {
                 let at = |share| quantile(times.iter().copied(), share);
                 println!(
-                    "{rate} kHz: mean {:.3} ms, median {:.3} ms, 99 % under {:.3} ms, 99.9 % under {:.3} ms of 1.333 ms",
+                    "{rate} kHz: mean {:.3} ms, median {:.3} ms, 99 % under {:.3} ms, 99.9 % under {:.3} ms, longest {:.3} ms of 1.333 ms",
                     times.iter().sum::<f32>() / times.len() as f32,
                     at(0.5),
                     at(0.99),
-                    at(0.999)
+                    at(0.999),
+                    at(1.0)
                 );
             };
             let mut p = processor(&name)?.0();

@@ -30,10 +30,18 @@ pub trait PairGain: FrameGain {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     None,
-    /// The input held something that is not a number.
+    /// The input held something that is no sound.
     Input,
     /// The gains held something that is not a number.
     Gain,
+}
+
+/// 40 dB above full scale. No sound is louder; what a broken driver sends is.
+const LOUDEST: f32 = 100.0;
+
+/// False also for what is not a number.
+pub(crate) fn is_sound(v: f32) -> bool {
+    v.abs() <= LOUDEST
 }
 
 /// The last window of one signal and its spectrum.
@@ -64,15 +72,15 @@ impl Ear {
         }
     }
 
-    /// Takes the newest step. Says no when it held something that is not a
-    /// number; that counts as zero.
+    /// Takes the newest step. Says no when it held something that is no sound;
+    /// that counts as zero.
     fn hear(&mut self, block: &[f32]) -> bool {
         let (n, hop) = (self.input.len(), block.len());
         self.input.copy_within(hop.., 0);
         let mut good = true;
         for (i, b) in self.input[n - hop..].iter_mut().zip(block) {
-            good &= b.is_finite();
-            *i = if b.is_finite() { *b } else { 0.0 };
+            good &= is_sound(*b);
+            *i = if is_sound(*b) { *b } else { 0.0 };
         }
         for ((t, i), w) in self.time.iter_mut().zip(&self.input).zip(&self.analysis) {
             *t = i * w;

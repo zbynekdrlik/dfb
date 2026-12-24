@@ -18,7 +18,7 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-fn bad(what: impl Into<String>) -> LoadError {
+pub(crate) fn bad(what: impl Into<String>) -> LoadError {
     LoadError(what.into())
 }
 

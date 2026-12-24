@@ -45,6 +45,10 @@ pub fn wav_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect::<Result<_, _>>()?;
     files.retain(|p| p.extension().is_some_and(|e| e == "wav"));
     files.sort();
+    if files.is_empty() {
+        let what = format!("no recordings in {}", folder.display());
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, what));
+    }
     Ok(files)
 }
 

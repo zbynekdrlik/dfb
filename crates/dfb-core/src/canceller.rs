@@ -10,7 +10,7 @@
 //! A look at a block of four steps is more work than one step may take, so it
 //! is cut into pieces and done over the four steps until the next one.
 
-use crate::{Fault, PairGain, Shift, Stft};
+use crate::{Fault, LoadError, Network, PairGain, Shift, Stft, network::bad, stft::is_sound};
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::sync::Arc;
 
@@ -378,6 +378,20 @@ pub struct Canceller<G> {
     wrong: f32,
 }
 
+impl Canceller<Network> {
+    /// The canceller with the network of a weights file, at its own rate.
+    /// Refuses one that does not hear the return: it would trust no
+    /// prediction, and nothing would be cancelled.
+    pub fn load(weights: &[u8]) -> Result<Self, LoadError> {
+        let net = Network::load(weights)?;
+        if !net.hears_return() {
+            return Err(bad("this network does not hear the return"));
+        }
+        let (window, hop) = net.window();
+        Ok(Self::new(window, hop, net))
+    }
+}
+
 impl<G: PairGain> Canceller<G> {
     pub fn new(n_fft: usize, hop: usize, gain: G) -> Self {
         let learner = Learner::new(hop);
@@ -410,7 +424,7 @@ impl<G: PairGain> Canceller<G> {
     pub fn process_hop(&mut self, block: &mut [f32]) -> Fault {
         let hop = self.back.len();
         assert_eq!(block.len(), hop, "one step is {hop} samples");
-        let good = block.iter().all(|v| v.is_finite());
+        let good = block.iter().all(|v| is_sound(*v));
         if !good {
             // One bad sample must not reach what is learned.
             block.fill(0.0);

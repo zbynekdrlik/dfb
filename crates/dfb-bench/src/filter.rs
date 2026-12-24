@@ -41,10 +41,7 @@ pub struct Live {
 
 impl Live {
     pub fn new(weights: &[u8], shift_hz: f32) -> Result<Self, LoadError> {
-        let net = Network::load(weights)?;
-        let (window, hop) = net.window();
-        assert_eq!(hop, HOP, "the benchmark works in steps of {HOP}");
-        let mut canceller = Canceller::new(window, hop, net);
+        let mut canceller = Canceller::load(weights)?;
         canceller.shift(shift_hz);
         Ok(Self {
             canceller,
