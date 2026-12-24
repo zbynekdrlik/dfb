@@ -62,7 +62,7 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel, shift)
         subprocess.run([str(c) for c in [*command, tmp_path / "in.wav", tmp_path / "out.wav"]], check=True)
         want, _ = sf.read(tmp_path / "out.wav", dtype="float32")
         assert np.abs(want - x[k]).max() > 0.002, "the loop is not felt"
-        assert np.abs(got[k] - want).max() < 1e-4
+        assert np.abs(got[k] - want).max() < 1e-6
 
 
 def test_a_loop_above_the_limit_howls_and_one_below_does_not():
