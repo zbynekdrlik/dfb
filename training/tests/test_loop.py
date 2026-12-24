@@ -8,6 +8,8 @@ import soundfile as sf
 import torch
 
 from dfbtrain import export, loop, rooms
+from dfbtrain import features as F
+from dfbtrain.canceller import Canceller
 from dfbtrain.model import VoiceNet
 
 ROOT = Path(__file__).parents[2]
@@ -63,6 +65,26 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel, shift)
         want, _ = sf.read(tmp_path / "out.wav", dtype="float32")
         assert np.abs(want - x[k]).max() > 0.002, "the loop is not felt"
         assert np.abs(got[k] - want).max() < 1e-6
+
+
+def test_a_prediction_that_makes_it_worse_starts_again_and_the_others_go_on():
+    """No loop above comes to that point. The microphone may be carried elsewhere at once."""
+    late = [torch.zeros(2, F.HOP)]
+
+    def lets_all_through(block, _):
+        late.append(block)
+        return late[-2]
+
+    canceller = Canceller(lets_all_through, torch.full((2,), 0.999), guided=True)
+    # A small way for one, for the other one that returns ten times what was sent.
+    canceller.way[:, 0] = torch.tensor([1e-3, 10.0])[:, None]
+    for _ in range(2):
+        canceller._use()
+    for block in (torch.randn(2, 64 * F.HOP, generator=torch.manual_seed(0)) * 0.1).split(F.HOP, 1):
+        canceller(block)
+    way = canceller.way.abs().amax((1, 2))
+    assert way[0] > 1e-4, "it had no reason to start again"
+    assert way[1] < 0.1, "it goes on with a way that is wrong"
 
 
 def test_a_loop_above_the_limit_howls_and_one_below_does_not():
