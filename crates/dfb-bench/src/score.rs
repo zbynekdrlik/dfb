@@ -542,10 +542,11 @@ mod tests {
         }
     }
 
+    /// Its gate and its compressor hold a loop back a little beyond that.
     #[test]
     fn todays_channel_rings_where_the_calculation_says() {
         for s in scores(&mut Nothing) {
-            assert!((s.gain_off_db - s.limit_db).abs() <= 1.5, "{s:?}");
+            assert!((-1.0..=3.0).contains(&(s.gain_off_db - s.limit_db)), "{s:?}");
         }
     }
 

@@ -1,6 +1,6 @@
 //! The audio thread: no allocation, and silence is not slower than sound.
 
-use dfb_core::{Canceller, Fault, FrameGain, PairGain, Stft};
+use dfb_core::{Canceller, Fault, FrameGain, Network, PairGain, Stft};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -54,6 +54,13 @@ fn canceller() -> Canceller<Leaky> {
     Canceller::new(1024, 64, Leaky(vec![0.0; 513]))
 }
 
+/// All that will ship: a small network, its canceller and the shift.
+fn whole() -> Canceller<Network> {
+    let mut c = Canceller::load(include_bytes!("data/pair.dfnn")).unwrap();
+    c.shift(3.0);
+    c
+}
+
 /// A loop: what goes out comes back 500 samples later, half as loud.
 struct Echo(Vec<f32>);
 
@@ -84,12 +91,14 @@ fn no_allocation_while_processing() {
     }
     assert_eq!(CALLS.with(Cell::get), before);
 
-    let mut c = canceller();
+    let (mut c, mut all) = (canceller(), whole());
     let before = CALLS.with(Cell::get);
     for k in 0..400 {
         // The jump makes it start again once, on that path too.
         block.fill(if k == 200 { 0.9 } else { 0.01 });
         c.process_hop(&mut block);
+        block.fill(if k == 200 { f32::NAN } else { 0.01 });
+        all.process_hop(&mut block);
     }
     assert_eq!(CALLS.with(Cell::get), before);
 }
@@ -131,14 +140,21 @@ fn own_time() -> Duration {
 #[test]
 fn silence_stays_fast() {
     let (mut a, mut b) = (filter(), filter());
+    warm_up(|x| b.process_hop(x));
     compare("filter", |x| a.process_hop(x), |x| b.process_hop(x));
     let (mut a, mut b) = (canceller(), canceller());
-    // Silence after sound, so that there is something that can die away.
-    for k in 0..2000 {
-        let mut block = [0.1 * (k as f32).sin(); 64];
-        b.process_hop(&mut block);
-    }
+    warm_up(|x| b.process_hop(x));
     compare("canceller", |x| a.process_hop(x), |x| b.process_hop(x));
+    let (mut a, mut b) = (whole(), whole());
+    warm_up(|x| b.process_hop(x));
+    compare("all of it", |x| a.process_hop(x), |x| b.process_hop(x));
+}
+
+/// Sound before the silence, so that there is something that can die away.
+fn warm_up(mut step: impl FnMut(&mut [f32]) -> Fault) {
+    for k in 0..2000 {
+        step(&mut [0.1 * (k as f32).sin(); 64]);
+    }
 }
 
 fn compare(
