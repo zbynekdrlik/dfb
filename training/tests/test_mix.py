@@ -125,10 +125,12 @@ def test_levels_and_distances_of_the_material(material):
     assert b.source.shape == (48, mix.SAMPLES)
     voiced = b.voice.std(1) > 0
     rest = b.source - b.voice
-    distance = 20 * torch.log10(b.voice.std(1) / rest.std(1))[voiced]
+    # The level of a voice is the one it has while it is there; some end early.
+    loud = b.voice.std(1) / (b.voice != 0).float().mean(1).clamp(min=1e-3).sqrt()
+    distance = 20 * torch.log10(loud / rest.std(1))[voiced]
     assert (distance > 2).all() and (distance < 45).all()
     assert (b.setting.delay >= F.HOP).all() and (b.setting.gain_db.amax(1) <= 8).all()
-    level = 20 * torch.log10(b.voice.std(1)[voiced])
+    level = 20 * torch.log10(loud[voiced])
     assert (level > -56).all() and (level < -19).all()
 
 
