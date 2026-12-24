@@ -100,6 +100,15 @@ def test_a_network_that_hears_the_return_learns_what_it_will_meet(material):
     assert (added < 0.1).all(), added
 
 
+def test_most_loops_move_the_sound_by_a_few_hertz(material):
+    """Each microphone has its own shift, and some have none."""
+    assert material.batch(2, (-8, 0)).setting.shift.shape == (2,)
+    shift = material.shift(1000)
+    moved = shift != 0
+    assert 0.6 < moved.float().mean() < 0.8
+    assert shift[moved].min() >= 1 and shift.max() <= 5
+
+
 def test_levels_and_distances_of_the_material(material):
     b = material.batch(48, (-8, 8))
     assert b.source.shape == (48, mix.SAMPLES)
