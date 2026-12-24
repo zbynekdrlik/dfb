@@ -107,6 +107,36 @@ def test_target_is_everything_the_microphone_hears_without_the_pa(material, monk
     assert (likeness > 0.999).all(), likeness
 
 
+def test_every_refill_has_all_kinds_in_their_shares(material, monkeypatch):
+    """Of one kind at a time, the pool would often lack another, and the network forget it."""
+    seen = []
+    heard = lambda b, kind, net: seen.append(b) or (b.source, torch.zeros_like(b.source))
+    monkeypatch.setattr(train, "heard", heard)
+    pool = train.Pool(40)
+    train.fill(pool, material, None, 40, *train.PAIR.values())
+    (b,) = seen
+    end = b.setting.gain_db[:, 1]
+    count = {
+        name: int(((end >= k.gain_db[0]) & (end <= k.gain_db[1])).sum()) for name, k in train.PAIR.items()
+    }
+    assert count == {"both": 22, "normal": 12, "apart": 6}
+    assert pool.filled == 40
+    # The place in a batch decides how quickly the canceller of a loop forgets, so no kind has its own.
+    both = end >= 2
+    assert 5 <= both[:20].sum() <= 17
+
+
+def test_joined_batches_keep_each_example_together(material):
+    a, b = material.batch(2, (-8, 0)), material.batch(3, (2, 8))
+    order = torch.tensor([4, 0, 3, 1, 2])
+    both = mix.join([a, b], order)
+    for row, k in enumerate(order.tolist()):
+        whole, at = (a, k) if k < 2 else (b, k - 2)
+        assert both.source[row].equal(whole.source[at]) and both.voice[row].equal(whole.voice[at])
+        for name, value in vars(both.setting).items():
+            assert value[row].allclose(getattr(whole.setting, name)[at], equal_nan=True), name
+
+
 def test_a_network_that_hears_the_return_learns_what_it_will_meet(material):
     """The canceller runs in every loop, and in some of them nothing comes back."""
     assert all(kind.canceller and kind.net for kind in train.PAIR.values())
