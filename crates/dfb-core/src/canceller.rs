@@ -443,6 +443,17 @@ impl<G: PairGain> Canceller<G> {
         self.wanted = [amount.clamp(0.0, 1.0), level.clamp(0.0, 1.0)];
     }
 
+    /// From now on everything goes out one step later than it is made: the host's blocks are no whole
+    /// steps any more. `first` is what goes out in the meantime.
+    pub fn late(&mut self, first: &[f32]) {
+        assert_eq!(first.len(), self.back.len());
+    }
+
+    /// After a break in the sound. What was under way is gone, what was learned of the hall stays.
+    pub fn pause(&mut self) {
+        self.reset();
+    }
+
     /// Between what came in one step ago and what is left of it.
     fn mix(&mut self, block: &mut [f32]) {
         const ALL: [f32; 2] = [1.0, 1.0];
@@ -486,8 +497,12 @@ impl<G: PairGain> Canceller<G> {
             block.fill(0.0);
         }
         // What really goes out, also when it is silence after a fault.
-        push(&mut self.sent, block);
+        self.goes_out(block);
         if good { fault } else { Fault::Input }
+    }
+
+    fn goes_out(&mut self, block: &[f32]) {
+        push(&mut self.sent, block);
     }
 
     /// Makes `back`, the part of this step that is expected to be the return.
@@ -957,6 +972,132 @@ mod tests {
                 .fold(0.0f32, |a, v| a.max(v.abs()))
         };
         assert!((loud(200) - 0.25).abs() < 1e-3 && (loud(350) - 1.0).abs() < 1e-3);
+    }
+
+    /// The way it has learned, against the real one, dB; the sound goes out `late` steps later from
+    /// two thirds on, after `event`.
+    fn learned_through_db(late: usize, event: impl Fn(&mut Canceller<Takes>, &[f32])) -> f32 {
+        const HOP: usize = 64;
+        let voice = voice(9 * 48_000);
+        let room = room();
+        // The network takes away nothing, so the return is taught by hand: the voice is known.
+        let mut c = Canceller::new(16 * HOP, HOP, Takes(1.0));
+        let mut out = vec![0.0f32; room.len() + HOP];
+        let mut waits = std::collections::VecDeque::new();
+        let steps = voice.len() / HOP;
+        let (mut all, mut wrong) = (0.0, 1e-20);
+        let mut before = [0.0; HOP];
+        for (k, v) in voice.as_chunks::<HOP>().0.iter().enumerate() {
+            let ret: Vec<f32> = (0..HOP)
+                .map(|n| {
+                    let end = out.len() - HOP + n;
+                    (room.iter().step_by(37).enumerate())
+                        .map(|(t, r)| 4.0 * r * out[end - 37 * t.min(end / 37)])
+                        .sum()
+                })
+                .collect();
+            let mic: Vec<f32> = v.iter().zip(&ret).map(|(v, r)| v + r).collect();
+            if k == steps / 3 * 2 {
+                event(&mut c, &out[out.len() - HOP..]);
+                (0..late).for_each(|_| waits.push_back(out[out.len() - HOP..].to_vec()));
+            }
+            c.expect(&mic);
+            // Half a second right after it.
+            if (steps / 3 * 2 + 40..steps / 3 * 2 + 400).contains(&k) {
+                all += power(&ret);
+                let miss = ret.iter().zip(&c.back).map(|(r, b)| (r - b).powi(2));
+                wrong += miss.sum::<f32>();
+            }
+            c.learn_from(&before);
+            c.goes_out(&before);
+            waits.push_back(before.to_vec());
+            push(&mut out, &waits.pop_front().unwrap());
+            before = *v;
+        }
+        10.0 * (all / wrong).log10()
+    }
+
+    /// One block of the host that is no whole step, and everything goes out one step later from there on.
+    #[test]
+    fn what_goes_out_later_is_expected_later() {
+        let on = learned_through_db(0, |_, _| {});
+        let later = learned_through_db(1, |c, first| c.late(first));
+        println!("learned {on:.1} dB, one step later {later:.1} dB");
+        assert!(on > 10.0 && later > on - 2.0, "{on}, then {later} dB");
+    }
+
+    /// The host stops and starts again, the hall is the same.
+    #[test]
+    fn a_break_in_the_sound_forgets_nothing_of_the_hall() {
+        let on = learned_through_db(0, |_, _| {});
+        let again = learned_through_db(0, |c, _| c.pause());
+        println!("learned {on:.1} dB, after a break {again:.1} dB");
+        assert!(again > on - 3.0, "{on}, then {again} dB");
+    }
+
+    /// Without a number from the network the microphone goes out lower. Silence would lose the preacher.
+    #[test]
+    fn a_network_that_fails_leaves_the_microphone_lower() {
+        let mut c = Canceller::new(1024, 64, Takes(f32::NAN));
+        c.cut_howls(true);
+        let sound: Vec<f32> = noise(64 * 100, 7).iter().map(|v| 0.1 * v).collect();
+        let mut before = [0.0; 64];
+        for b in sound.as_chunks::<64>().0 {
+            let mut block = *b;
+            assert_eq!(c.process_hop(&mut block), Fault::Gain);
+            let lower = before.map(|m| 10f32.powf(-12.0 / 20.0) * m);
+            for (o, l) in block.iter().zip(lower) {
+                assert!((o - l).abs() < 1e-6, "{o} instead of {l}");
+            }
+            before = *b;
+        }
+    }
+
+    /// The gain was raised with the network on, so its first step must not be louder than it was set.
+    #[test]
+    fn switched_on_while_off_it_is_low_from_the_first_step() {
+        let mut c = Canceller::new(1024, 64, Takes(1.0));
+        c.blend(0.0, 0.25);
+        let mut before = [0.0; 64];
+        for b in noise(64 * 20, 7).as_chunks::<64>().0 {
+            let mut block = *b;
+            c.process_hop(&mut block);
+            assert_eq!(block, before.map(|v| 0.25 * v));
+            before = *b;
+        }
+    }
+
+    /// While it is off a cut does nothing, so a howl looks like a held note. It must not be remembered as one.
+    #[test]
+    fn a_howl_while_switched_off_is_cut_as_soon_as_it_is_on() {
+        let seconds_until_quiet = |off: f32| {
+            let mut c = Canceller::new(1024, 64, Trusting);
+            c.cut_howls(true);
+            let hiss = noise(20 * 48_000, 9);
+            let mut hall = std::collections::VecDeque::from(vec![0.0f32; 1_000]);
+            let (turn, slow) = (std::f32::consts::TAU * 1000.0 / 48_000.0, 0.99f32);
+            let size = 1.2 * (1.0 - slow) * 2.0 * turn.sin();
+            let mut last = [0.0; 2];
+            let on = (off * 750.0) as usize;
+            let mut loud = on;
+            for (k, v) in hiss.as_chunks::<64>().0.iter().enumerate() {
+                c.blend(if k < on { 0.0 } else { 1.0 }, 1.0);
+                let mut block = v.map(|v| {
+                    let back = hall.pop_front().unwrap() * size + 2.0 * slow * turn.cos() * last[0]
+                        - slow * slow * last[1];
+                    last = [back, last[0]];
+                    1e-4 * v + back
+                });
+                c.process_hop(&mut block);
+                hall.extend(block.map(|x| x.clamp(-0.3, 0.3)));
+                if power(&block) / 64.0 > 1e-3 {
+                    loud = k;
+                }
+            }
+            (loud - on) as f32 / 750.0
+        };
+        let later = seconds_until_quiet(8.0);
+        assert!(later < 1.5, "it howls for {later} s more");
     }
 
     /// Switched on again, the microphone hears the same hall as before.

@@ -137,6 +137,26 @@ mod tests {
         );
     }
 
+    /// A dropout in the second hour must not drown in the steps of the first one.
+    #[test]
+    fn every_report_is_about_the_time_since_the_one_before() {
+        let watch = Watch::default();
+        watch.step(Duration::from_millis(2));
+        for _ in 0..100_000 {
+            watch.step(Duration::from_micros(302));
+        }
+        assert_eq!(watch.read().longest_ms, 2.0);
+        for _ in 0..1_000 {
+            watch.step(Duration::from_micros(1_902));
+        }
+        watch.block(64);
+        let r = watch.read();
+        assert_eq!((r.steps, r.longest_ms, r.median_ms), (1_000, 1.902, 1.905));
+        assert!(r.to_string().contains("1000 over the limit"), "{r}");
+        assert_eq!(r.sizes, [(64, 1)]);
+        assert_eq!(watch.read().steps, 0);
+    }
+
     #[test]
     fn nothing_counted_is_no_time_at_all() {
         let r = Watch::default().read();

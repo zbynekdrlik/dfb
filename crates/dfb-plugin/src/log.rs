@@ -99,35 +99,41 @@ fn new_file(folder: &Path) -> io::Result<File> {
 mod tests {
     use super::*;
 
+    /// The lines in between are all that is left when the host has crashed.
     #[test]
-    fn it_writes_what_was_counted_and_a_last_line_at_the_end() {
+    fn it_writes_while_it_runs_and_a_last_line_at_the_end() {
         let folder = std::env::temp_dir().join(format!("dfb-log-{}", std::process::id()));
-        let watch = Arc::new(Watch::default());
-        let start = |about| {
-            let time = Duration::from_millis(5);
-            Log::every(time, &folder, about, watch.clone()).unwrap()
+        let watches = [(); 2].map(|_| Arc::new(Watch::default()));
+        let time = Duration::from_millis(5);
+        let start =
+            |about, watch: &Arc<Watch>| Log::every(time, &folder, about, watch.clone()).unwrap();
+        let logs = (start("first", &watches[0]), start("second", &watches[1]));
+        let read = || -> Vec<String> {
+            let files = fs::read_dir(&folder).unwrap();
+            let mut texts: Vec<String> = files
+                .map(|f| fs::read_to_string(f.unwrap().path()).unwrap())
+                .collect();
+            texts.sort_by_key(|t| t.contains("second"));
+            texts
         };
-        let (one, two) = (start("first"), start("second"));
-        watch.block(128);
-        std::thread::sleep(Duration::from_millis(50));
-        watch.block(64);
-        drop((one, two));
-        let mut texts: Vec<String> = fs::read_dir(&folder)
-            .unwrap()
-            .map(|f| fs::read_to_string(f.unwrap().path()).unwrap())
-            .collect();
+        watches.iter().for_each(|w| w.block(128));
+        let began = std::time::Instant::now();
+        while !read().iter().all(|t| t.contains("blocks 128x1")) {
+            assert!(began.elapsed() < Duration::from_secs(20), "{:?}", read());
+            std::thread::sleep(time);
+        }
+        watches.iter().for_each(|w| w.block(64));
+        drop(logs);
+        let texts = read();
         fs::remove_dir_all(&folder).unwrap();
-        texts.sort_by_key(|t| t.contains("second"));
         assert_eq!(texts.len(), 2, "each has its own file");
         for (text, about) in texts.iter().zip(["first", "second"]) {
             let lines: Vec<&str> = text.lines().collect();
-            assert!(lines[0].ends_with(about), "{text}");
-            assert!(
-                lines.last().unwrap().ends_with("blocks 64x1 128x1"),
-                "{text}"
-            );
             // Nothing new is not written again and again.
-            assert!(lines.len() <= 4, "{text}");
+            assert_eq!(lines.len(), 3, "{text}");
+            assert!(lines[0].ends_with(about), "{text}");
+            assert!(lines[1].ends_with("blocks 128x1"), "{text}");
+            assert!(lines[2].ends_with("blocks 64x1"), "{text}");
         }
     }
 }

@@ -173,5 +173,10 @@ mod tests {
         assert_eq!(steps.delay(), 0);
         let out = through(&mut steps, &[STEP], 10 * STEP);
         assert_eq!(out, late_by(STEP, out.len()));
+        // Nothing of the sound before is left in the step that is collected.
+        through(&mut steps, &[100], 10 * STEP + 30);
+        steps.reset();
+        let out = through(&mut steps, &[100], 10 * STEP);
+        assert_eq!(out, late_by(2 * STEP, out.len()));
     }
 }

@@ -9,7 +9,7 @@ pub mod watch;
 use channel::Channel;
 use log::Log;
 use nice_plug::prelude::*;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 use watch::Watch;
 
 /// Trained on public voices only, see `models/README.md`.
@@ -62,6 +62,55 @@ const fn layout(channels: u32) -> AudioIOLayout {
     }
 }
 
+impl Dfb {
+    /// Ready for a rate and for blocks of up to `most` samples. False when it cannot work at that rate.
+    fn prepare(&mut self, rate: f32, most: usize, folder: Option<&Path>) -> bool {
+        let watch = Arc::new(Watch::default());
+        self.log = None;
+        self.channel = match Channel::new(rate, WEIGHTS, watch.clone()) {
+            Ok(channel) => Some(channel),
+            Err(e) => {
+                nice_error!("dfb: {e}");
+                return false;
+            }
+        };
+        self.mono = vec![0.0; most];
+        let version = Self::VERSION;
+        let about = format!("dfb {version} at {rate} Hz, blocks up to {most}");
+        self.log = folder.and_then(|folder| {
+            Log::start(folder, &about, watch)
+                .map_err(|e| nice_error!("dfb: no log in {}: {e}", folder.display()))
+                .ok()
+        });
+        true
+    }
+
+    /// The sides of a track in place, all with the same sound afterwards.
+    fn run(&mut self, sides: &mut [&mut [f32]]) {
+        let Some(channel) = &mut self.channel else {
+            return;
+        };
+        let s = &self.settings;
+        channel.set(s.amount.value(), s.off.value(), s.drop.value());
+        let share = 1.0 / sides.len().max(1) as f32;
+        // A host that hands over more than it said still gets all of it back.
+        for from in (0..sides.first().map_or(0, |s| s.len())).step_by(self.mono.len().max(1)) {
+            let n = (sides[0].len() - from).min(self.mono.len());
+            let mono = &mut self.mono[..n];
+            mono.fill(0.0);
+            for side in sides.iter() {
+                for (m, s) in mono.iter_mut().zip(&side[from..]) {
+                    *m += share * s;
+                }
+            }
+            channel.run(mono);
+            for side in sides.iter_mut() {
+                side[from..from + n].copy_from_slice(mono);
+            }
+        }
+    }
+}
+
 impl Plugin for Dfb {
     const NAME: &'static str = "dfb";
     const VENDOR: &'static str = "zbynekdrlik";
@@ -86,28 +135,8 @@ impl Plugin for Dfb {
         _: &mut impl ActivateContext<Self>,
     ) -> bool {
         // It does not tell the host its delay: the host would hold back all the other tracks.
-        let watch = Arc::new(Watch::default());
-        self.log = None;
-        self.channel = match Channel::new(config.sample_rate, WEIGHTS, watch.clone()) {
-            Ok(channel) => Some(channel),
-            Err(e) => {
-                nice_error!("dfb: {e}");
-                return false;
-            }
-        };
-        self.mono = vec![0.0; config.max_buffer_size as usize];
-        let about = format!(
-            "dfb {} at {} Hz, blocks up to {}",
-            Self::VERSION,
-            config.sample_rate,
-            config.max_buffer_size
-        );
-        self.log = log::folder().and_then(|folder| {
-            Log::start(&folder, &about, watch)
-                .map_err(|e| nice_error!("dfb: no log in {}: {e}", folder.display()))
-                .ok()
-        });
-        true
+        let most = config.max_buffer_size as usize;
+        self.prepare(config.sample_rate, most, log::folder().as_deref())
     }
 
     fn deactivate(&mut self) {
@@ -126,28 +155,7 @@ impl Plugin for Dfb {
         _: &mut AuxiliaryBuffers,
         _: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        let Some(channel) = &mut self.channel else {
-            return ProcessStatus::Error("not switched on");
-        };
-        let s = &self.settings;
-        channel.set(s.amount.value(), s.off.value(), s.drop.value());
-        let share = 1.0 / buffer.channels().max(1) as f32;
-        let sides = buffer.as_slice();
-        // A host that hands over more than it said still gets all of it back.
-        for from in (0..sides.first().map_or(0, |s| s.len())).step_by(self.mono.len().max(1)) {
-            let n = (sides[0].len() - from).min(self.mono.len());
-            let mono = &mut self.mono[..n];
-            mono.fill(0.0);
-            for side in sides.iter() {
-                for (m, s) in mono.iter_mut().zip(&side[from..]) {
-                    *m += share * s;
-                }
-            }
-            channel.run(mono);
-            for side in sides.iter_mut() {
-                side[from..from + n].copy_from_slice(mono);
-            }
-        }
+        self.run(buffer.as_slice());
         // It keeps working in silence: Windows would move its memory out to the disk.
         ProcessStatus::KeepAlive
     }
@@ -160,3 +168,78 @@ impl Vst3Plugin for Dfb {
 }
 
 nice_export_vst3!(Dfb);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sound(samples: usize, hz: f32) -> Vec<f32> {
+        let turn = std::f32::consts::TAU * hz / 48_000.0;
+        (0..samples)
+            .map(|n| 0.1 * (turn * n as f32).sin() * (0.0004 * n as f32).sin())
+            .collect()
+    }
+
+    /// Both sides, or the one, through the plug-in in blocks of 256.
+    fn through(dfb: &mut Dfb, sides: &mut [Vec<f32>]) {
+        let blocks = sides[0].len() / 256;
+        for k in 0..blocks {
+            let part = k * 256..(k + 1) * 256;
+            let mut now: Vec<&mut [f32]> = sides.iter_mut().map(|s| &mut s[part.clone()]).collect();
+            dfb.run(&mut now);
+        }
+    }
+
+    fn silent_folder(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("dfb-lib-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn both_sides_of_a_track_get_what_the_channel_makes_of_their_mean() {
+        let (left, right) = (sound(48_128, 180.0), sound(48_128, 410.0));
+        let mut mean: Vec<f32> = left
+            .iter()
+            .zip(&right)
+            .map(|(l, r)| 0.5 * (l + r))
+            .collect();
+        let mut alone = vec![mean.clone()];
+        let mut channel = Channel::new(48_000.0, WEIGHTS, Arc::default()).unwrap();
+        mean.chunks_mut(256).for_each(|b| channel.run(b));
+        let mut track = vec![left, right];
+        for sides in [&mut track, &mut alone] {
+            let mut dfb = Dfb::default();
+            dfb.prepare(48_000.0, 512, None);
+            through(&mut dfb, sides);
+            assert!(sides.iter().all(|s| *s == mean), "{} sides", sides.len());
+        }
+        assert!(mean.iter().any(|s| s.abs() > 0.01), "nothing came out");
+    }
+
+    /// The host asks for sound also after a plug-in has said no, and nice-plug then ends the whole host.
+    #[test]
+    fn at_a_rate_it_does_not_know_the_microphone_goes_through_lower() {
+        let folder = silent_folder("rate");
+        let mut dfb = Dfb::default();
+        // It has worked before, at a rate it knows.
+        dfb.prepare(96_000.0, 512, None);
+        for rate in [44_100.0, 192_000.0] {
+            dfb.prepare(rate, 512, Some(&folder));
+            let microphone = sound(4_096, 300.0);
+            let mut sides = vec![microphone.clone(), microphone.clone()];
+            through(&mut dfb, &mut sides);
+            for (o, m) in sides.iter().flat_map(|s| s.iter().zip(&microphone)) {
+                assert!((o - 10f32.powf(-12.0 / 20.0) * m).abs() < 1e-6, "{rate} Hz");
+            }
+        }
+        dfb.log = None;
+        let texts: Vec<String> = std::fs::read_dir(&folder)
+            .expect("somebody has to learn why nothing is filtered")
+            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+            .collect();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(
+            texts.iter().any(|t| t.contains("not at 44100 Hz")),
+            "{texts:?}"
+        );
+    }
+}

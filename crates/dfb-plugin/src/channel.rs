@@ -91,6 +91,7 @@ mod tests {
             .collect()
     }
 
+    /// Blocks of whole steps, and those that are none, which come out one step later.
     #[test]
     fn any_blocks_give_the_same_sound() {
         for (rate, hop) in [(48_000.0, 64), (96_000.0, 128)] {
@@ -103,12 +104,49 @@ mod tests {
                 }
                 (out, channel.delay())
             };
-            let (whole, delay) = run(2 * hop);
-            assert_eq!(delay, hop);
-            let (odd, late) = run(100);
-            assert_eq!(late, 2 * hop);
-            assert_eq!(odd[hop..], whole[..whole.len() - hop], "{rate} Hz");
+            let same = |sizes: [usize; 2], delay: usize| {
+                let [one, other] = sizes.map(run);
+                assert_eq!((one.1, other.1), (delay, delay), "{sizes:?}");
+                assert!(one.0 == other.0, "{rate} Hz, {sizes:?}");
+            };
+            same([hop, 4 * hop], hop);
+            same([100, 37], 2 * hop);
         }
+    }
+
+    /// What the canceller has to be told of the host: that everything goes out later from an odd block on, and
+    /// that a new start is a break, no other hall.
+    #[test]
+    fn the_canceller_knows_of_an_odd_block_and_of_a_break() {
+        const HOP: usize = 64;
+        let sound = sound(48_000.0, 3.0);
+        let (one, two) = (1_000 * HOP, 1_500 * HOP);
+        let (mut channel, _) = channel(48_000.0);
+        let mut out = sound.clone();
+        channel.run(&mut out[..one]);
+        channel.run(&mut out[one..one + 48]);
+        channel.run(&mut out[one + 48..two]);
+        channel.reset();
+        channel.run(&mut out[two..]);
+
+        let mut canceller = Canceller::load(WEIGHTS).unwrap();
+        canceller.cut_howls(true);
+        let mut wanted = sound;
+        for k in 0..wanted.len() / HOP {
+            let at = k * HOP;
+            if at == one {
+                let last = &wanted[one - HOP / 2..one];
+                let meanwhile: Vec<f32> = last.iter().rev().chain(last).copied().collect();
+                canceller.late(&meanwhile);
+            }
+            if at == two {
+                canceller.pause();
+            }
+            canceller.process_hop(&mut wanted[at..at + HOP]);
+        }
+        assert!(out[..one] == wanted[..one], "before the odd block");
+        assert!(out[one + HOP..two] == wanted[one..two - HOP], "after it");
+        assert!(out[two..] == wanted[two..], "after the break");
     }
 
     #[test]
