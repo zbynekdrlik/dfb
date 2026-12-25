@@ -6,6 +6,7 @@ pub mod chain;
 pub mod closed_loop;
 pub mod filter;
 pub mod fir;
+pub mod hang;
 pub mod limit;
 pub mod notch;
 pub mod quality;

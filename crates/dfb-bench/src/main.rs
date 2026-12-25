@@ -10,7 +10,8 @@ use dfb_bench::{
     rms,
     room::{Room, read_bank},
     score::{
-        Case, LOUDER_DB, Report, band_for, clean, hall_hears, quantile, report, today_rings_at,
+        Beside, Case, Clean, LOUDER_DB, Report, band_for, clean, hall_hears, quantile, report,
+        today_rings_at,
     },
     voices::{read_clips, read_wav, wav_files, write_wav},
 };
@@ -361,21 +362,44 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .enumerate()
                 .map(|(k, c)| clean(c, &heard_before(&clips, k, known), make().as_mut(), delay))
                 .collect();
-            for (k, (louder, today, swells)) in all.iter().enumerate() {
+            let hangs = |b: &Beside| b.hangs_db.unwrap_or(f32::NAN);
+            for (k, c) in all.iter().enumerate() {
+                let swells: Vec<f32> = c.with.iter().map(|b| b.swell_db).collect();
                 println!(
-                    "{k:3} {louder:+6.1} dB, swells {today:.1} today, with it at {}",
-                    curve(swells)
+                    "{k:3} {:+6.1} dB, swells {:.1} today, with it at {}",
+                    c.louder_db,
+                    c.today.swell_db,
+                    curve(&swells)
                 );
             }
-            let at = |k: usize| quantile(all.iter().map(|c| c.2[k]), 0.5);
-            let swells: Vec<f32> = (0..LOUDER_DB.len()).map(at).collect();
+            for (k, c) in all.iter().enumerate() {
+                let behind: Vec<f32> = c.with.iter().map(hangs).collect();
+                println!(
+                    "{k:3} hangs {:.1} today, with it at {}",
+                    hangs(&c.today),
+                    curve(&behind)
+                );
+            }
+            let middle = |of: &dyn Fn(&Clean) -> f32| {
+                quantile(all.iter().map(of).filter(|v| v.is_finite()), 0.5)
+            };
+            let curves = |of: &dyn Fn(&Beside) -> f32| -> Vec<f32> {
+                (0..LOUDER_DB.len())
+                    .map(|k| middle(&|c| of(&c.with[k])))
+                    .collect()
+            };
+            println!(
+                "behind the words 200 to 800 Hz against the words: {:.1} dB today, with it at {}",
+                middle(&|c| hangs(&c.today)),
+                curve(&curves(&hangs))
+            );
             println!(
                 "{name}: {} cases | clean {:+.1} dB (worst tenth {:+.1}) | swells {:.1} today, with it at {}",
                 all.len(),
-                quantile(all.iter().map(|c| c.0), 0.5),
-                quantile(all.iter().map(|c| c.0), 0.1),
-                quantile(all.iter().map(|c| c.1), 0.5),
-                curve(&swells)
+                quantile(all.iter().map(|c| c.louder_db), 0.5),
+                quantile(all.iter().map(|c| c.louder_db), 0.1),
+                middle(&|c| c.today.swell_db),
+                curve(&curves(&|b| b.swell_db))
             );
         }
         Command::Listen {

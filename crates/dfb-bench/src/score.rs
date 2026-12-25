@@ -12,6 +12,7 @@ use crate::{
     chain::Chain,
     closed_loop::{ClosedLoop, Nothing, Processor, Run},
     from_db,
+    hang::hangs_db,
     quality::quality_db,
     rms,
     room::Room,
@@ -348,6 +349,14 @@ impl<'a> Trial<'a> {
         self.swell(&clean, delay)
     }
 
+    fn beside(&mut self, gain_db: f32, delay: usize) -> Beside {
+        let (_, clean) = self.pass(gain_db, false, &Event::Nothing);
+        Beside {
+            swell_db: self.swell(&clean, delay),
+            hangs_db: hangs_db(&self.voice, &clean, delay),
+        }
+    }
+
     /// Highest gain, from `normal` on, up to which no more than `limit` swells
     /// beside the voice; `swells` are the values at [`LOUDER_DB`]. Below
     /// `normal` when it is too much there already.
@@ -460,29 +469,45 @@ pub fn hall_hears(case: &Case, before: &[f32], gain_db: f32, p: &mut dyn Process
         .speaker
 }
 
+/// What is to be heard beside the voice at one gain: what swells with the
+/// words, and what hangs behind them ([`hangs_db`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Beside {
+    pub swell_db: f32,
+    pub hangs_db: Option<f32>,
+}
+
+/// The result of [`clean`]: `with` is the processing at each of [`LOUDER_DB`].
+#[derive(Clone, Debug)]
+pub struct Clean {
+    pub louder_db: f32,
+    pub today: Beside,
+    pub with: Vec<Beside>,
+}
+
 /// Only [`Score::clean_db`], [`Score::swell_today_db`] and [`Score::swell_db`],
-/// in a quarter of the time. `before` is what the processing has heard in the
-/// same loop until then; with nothing it was switched on just now.
-pub fn clean(
-    case: &Case,
-    before: &[f32],
-    p: &mut dyn Processor,
-    delay: usize,
-) -> (f32, f32, Vec<f32>) {
+/// in a quarter of the time, and what hangs behind the words. `before` is what
+/// the processing has heard in the same loop until then; with nothing it was
+/// switched on just now.
+pub fn clean(case: &Case, before: &[f32], p: &mut dyn Processor, delay: usize) -> Clean {
     let mut nothing = Nothing;
     let (mut today, mut with) = (
         Trial::new(case, &mut nothing),
         Trial::new(case, p).after(before),
     );
     let normal = today.first_ring() - MARGIN_DB;
-    let limit = today.swell_at(normal, 0);
-    let swells: Vec<f32> = LOUDER_DB
+    let now = today.beside(normal, 0);
+    let louder: Vec<Beside> = LOUDER_DB
         .iter()
-        .map(|louder| with.swell_at(normal + louder, delay))
+        .map(|louder| with.beside(normal + louder, delay))
         .collect();
-    let gain = with.clean_up_to(normal, &swells, limit, delay);
-    let louder = with.hall(gain, delay) - today.hall(normal, 0);
-    (louder, limit, swells)
+    let swells: Vec<f32> = louder.iter().map(|b| b.swell_db).collect();
+    let gain = with.clean_up_to(normal, &swells, now.swell_db, delay);
+    Clean {
+        louder_db: with.hall(gain, delay) - today.hall(normal, 0),
+        today: now,
+        with: louder,
+    }
 }
 
 pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
