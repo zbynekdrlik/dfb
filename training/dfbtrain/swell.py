@@ -1,0 +1,65 @@
+"""What the ear hears of a mistake: how far something stands out beside the voice.
+
+The same idea as `crates/dfb-bench/src/swell.rs`, on the spectra of the network and with a slope that a
+training can follow. A band hides sound 12 dB below it, less and less in the bands beside it and still a
+little after it has ended.
+"""
+
+import math
+
+import torch
+
+from dfbtrain import features as F
+
+BANDS = 78
+#: Two bands for each width of the ear's own filters, from 60 Hz to 16 kHz.
+PER_WIDTH = 2.0
+HIDES_DB = -12.0
+#: How fast the hiding falls towards higher and lower bands, dB for each band, and with every step.
+UP_DB, DOWN_DB = 8.0 / PER_WIDTH, 22.0 / PER_WIDTH
+AFTER_DB = 2.0 * F.STEP_S / 0.01
+#: A look at every fourth step is enough, they overlap by far more, and a card holds only so much.
+EVERY = 4
+#: Quieter than this against the loud moments nobody hears it in a hall.
+FLOOR_DB = -50.0
+
+
+def _bands(device):
+    """The band of each bin; the bins outside of all bands go to one more at the end."""
+    hz = torch.arange(F.BINS, device=device) * F.RATE / F.N_FFT
+    ear = 21.4 * torch.log10(1 + 0.00437 * hz) - 21.4 * math.log10(1 + 0.00437 * 60)
+    band = torch.floor(ear * PER_WIDTH).long()
+    return torch.where((band >= 0) & (band < BANDS), band, BANDS)
+
+
+def _in_bands(power):
+    out = torch.zeros(*power.shape[:-1], BANDS + 1, device=power.device, dtype=power.dtype)
+    return out.index_add(-1, _bands(power.device), power)[..., :BANDS]
+
+
+def _falling(level, db, dim):
+    """The highest of all levels before, each lower by `db` for every place it lies back."""
+    shape = [1] * level.dim()
+    shape[dim] = -1
+    slope = db * torch.arange(level.shape[dim], device=level.device, dtype=level.dtype).view(shape)
+    return (level + slope).cummax(dim).values - slope
+
+
+@torch.no_grad()
+def hidden_db(voice):
+    """The level under which the voice hides everything else, for the sizes of its spectra
+    (batch, looks, bins): (batch, looks, bands)."""
+    power = _in_bands(voice**2)
+    loud = 10 * torch.log10(power.sum(-1).quantile(0.9, 1) + 1e-20)
+    level = 10 * torch.log10(power + 1e-20) + HIDES_DB
+    up = _falling(level, UP_DB, 2)
+    down = _falling(level.flip(2), DOWN_DB, 2).flip(2)
+    return _falling(torch.maximum(up, down), AFTER_DB * EVERY, 1).maximum(loud[:, None, None] + FLOOR_DB)
+
+
+def stands_out_db(voice, got):
+    """How far more than the voice stands out in every look and band, dB; zero where the voice hides it
+    all. Both are the sizes of the spectra of all steps, (batch, steps, bins)."""
+    voice, got = voice[:, ::EVERY], got[:, ::EVERY]
+    added = _in_bands((got - voice).clamp(min=0) ** 2)
+    return 10 / math.log(10) * torch.log1p(added / 10 ** (hidden_db(voice) / 10))

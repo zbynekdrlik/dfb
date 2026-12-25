@@ -31,6 +31,7 @@ from dfbtrain import export, loop, mix
 from dfbtrain import features as F
 from dfbtrain.mix import SAMPLES, Material
 from dfbtrain.model import VoiceNet
+from dfbtrain.swell import stands_out_db
 
 DATA = (
     "voices: VCTK, VocalSet, LM-SSD, vocadito, Jingju a cappella, EMVD; halls: ChurchIR, Detmold, "
@@ -78,9 +79,13 @@ LOOPS, REFILL = 512, 64
 ASKED = 5
 
 
-def loss_of(net, mic, target, window, lost=2.0, back=None):
+def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02):
     """Difference of the compressed magnitudes. Lost voice counts `lost` times as much. `back` is the
-    expected return for a network that hears it."""
+    expected return for a network that hears it.
+
+    That difference asks for the right level everywhere, however quiet; it keeps the stage and the pauses
+    as they are. Alone it counts a hiss that nobody hears more than a whistle with every word. So what
+    stands out beside the voice (dB, squared) counts as well, `beside` times."""
     scale = 1 / target.std(1).clamp(min=1e-4)[:, None]
     heard, voice = F.spectra(mic, window), F.spectra(target * scale, window).abs()
     if back is None:
@@ -90,10 +95,10 @@ def loss_of(net, mic, target, window, lost=2.0, back=None):
         gains, shares = net(F.power_of(heard, window), F.power_of(wrong, window))
         heard = heard - shares * wrong
     # Not `abs`: its slope at zero is not a number.
-    size = (heard.real**2 + heard.imag**2 + 1e-20).sqrt() * scale[..., None]
-    got, want = (gains * size + 1e-6) ** 0.3, (voice + 1e-6) ** 0.3
+    size = gains * (heard.real**2 + heard.imag**2 + 1e-20).sqrt() * scale[..., None]
+    got, want = (size + 1e-6) ** 0.3, (voice + 1e-6) ** 0.3
     weight = torch.where(got < want, lost, 1.0)
-    return (weight * (got - want) ** 2).mean()
+    return (weight * (got - want) ** 2).mean() + beside * (stands_out_db(voice, size) ** 2).mean()
 
 
 class Pool:
@@ -195,6 +200,7 @@ def main(argv=None):
         "--rooms", nargs="*", default=["", "measured-"], help="banks, by the start of their names"
     )
     ap.add_argument("--lost", type=float, default=3.0, help="how much more lost voice costs than left noise")
+    ap.add_argument("--beside", type=float, default=0.02, help="how much whistling beside the voice costs")
     ap.add_argument("--loops", type=int, default=LOOPS, help="loops made at once")
     ap.add_argument("--every", type=int, default=1000, help="steps between checks and checkpoints")
     ap.add_argument("--minutes", type=float, default=math.inf, help="time after which the run ends itself")
@@ -275,7 +281,7 @@ def main(argv=None):
         if step % REFILL == 0:
             fill(pool, material, steady, args.loops, *kinds_at(step))
         mic, target, back = pool.draw(args.batch, device)
-        loss = loss_of(net, mic, target, window, args.lost, back if args.pair else None)
+        loss = loss_of(net, mic, target, window, args.lost, back if args.pair else None, args.beside)
         for group in optimiser.param_groups:
             group["lr"] = args.rate * share_of_rate(step / args.steps)
         optimiser.zero_grad(set_to_none=True)
@@ -297,7 +303,7 @@ def main(argv=None):
                     mic, back = heard(b, kinds[name], steady)
                     parts = zip(mic.split(32), b.source.split(32), back.split(32))
                     values = [
-                        loss_of(steady, m, v, window, args.lost, r if args.pair else None).item()
+                        loss_of(steady, m, v, window, args.lost, r if args.pair else None, args.beside).item()
                         for m, v, r in parts
                     ]
                     row[name] = round(sum(values) / len(values), 5)
