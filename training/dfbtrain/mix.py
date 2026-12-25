@@ -21,6 +21,9 @@ SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadit
 #: What stands behind the voice, and how often. `played` are recorded instruments.
 BEHIND = {"hiss": 0.4, "hum": 0.08, "tones": 0.12, "chords": 0.15, "played": 0.25}
 INSTRUMENTS = ("guitar", "drums")
+#: How often what stands behind the voice comes from the loudspeakers and through the hall, as the music the
+#: PA plays does, and not from close by.
+THROUGH_HALL = 0.5
 #: How far the sound goes out moved, hertz, and the share of loops where it does. It is off unless a
 #: microphone has it switched on, so most loops are without it.
 SHIFTS, SHIFTED = (1.0, 5.0), 0.3
@@ -176,6 +179,13 @@ class Behind:
         return wet[:, : voice.shape[1]] * 10 ** (self.uniform(n, -22, -6)[:, None] / 20)
 
 
+def through(x, halls):
+    """Each sound as it is heard through its hall, as loud as before."""
+    size = x.shape[1] + halls.shape[1]
+    wet = torch.fft.irfft(torch.fft.rfft(x, size) * torch.fft.rfft(halls, size), size)[:, : x.shape[1]]
+    return wet * x.std(1, keepdim=True) / wet.std(1, keepdim=True).clamp(min=1e-9)
+
+
 class Material:
     def __init__(self, voices, bank, stage, device, seed):
         self.rng = np.random.default_rng(seed)
@@ -225,7 +235,12 @@ class Material:
         loud = (voice**2).mean(1).sqrt()
         level = self.behind.uniform(n, -55, -20)
         voice = voice / loud.clamp(min=1e-6)[:, None] * 10 ** (level / 20)[:, None]
-        behind = self.behind.draw(n) * 10 ** ((level - self.behind.uniform(n, 5, 40)) / 20)[:, None]
+        chosen = self.rng.integers(0, len(self.rooms), n)
+        halls = torch.tensor(np.stack([self.rooms[k] for k in chosen]), device=self.device)
+        behind = self.behind.draw(n)
+        played = (self.behind.uniform(n, 0, 1) < THROUGH_HALL)[:, None]
+        behind = torch.where(played, through(behind, halls[:, 0]), behind)
+        behind = behind * 10 ** ((level - self.behind.uniform(n, 5, 40)) / 20)[:, None]
         voice = voice * self.until(n)
         room = (self.behind.uniform(n, 0, 1) < 0.6)[:, None]
         source = voice + room * self.behind.own_room(voice) + behind
@@ -234,14 +249,13 @@ class Material:
         rise = (self.behind.uniform(n, 0, 1) < 0.5) * self.behind.uniform(n, 3, 10)
         channel = torch.where(self.behind.uniform(n, 0, 1) < 0.5, level, float("nan"))
         walk = (self.behind.uniform(n, 0, 1) < 0.3) * self.behind.uniform(n, 0.2, 1)
-        chosen = self.rng.integers(0, len(self.rooms), n)
         return Batch(
             # The stage and the room belong to the sound; taking them away in the pauses only would
             # sound like a gate. Tones too: whether one is feedback, only the expected return tells.
             source=source,
             voice=voice,
             setting=loop.Setting(
-                rooms=torch.tensor(np.stack([self.rooms[k] for k in chosen]), device=self.device),
+                rooms=halls,
                 delay=self.behind.uniform(n, 192, 1200).long(),
                 gain_db=torch.stack([end - rise, end], 1),
                 walk=walk,
