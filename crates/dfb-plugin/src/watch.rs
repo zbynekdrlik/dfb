@@ -11,12 +11,15 @@ use std::{
 const CLASS_US: usize = 5;
 /// Up to 4 ms, three times what a step lasts. The last class holds everything longer.
 const CLASSES: usize = 800;
+/// What one step lasts, at 48 and at 96 kHz. A step that takes longer is a dropout.
+const LIMIT: Duration = Duration::from_nanos(64 * 1_000_000_000 / 48_000);
 /// Sizes of blocks that are told apart. The last place holds everything larger.
 const SIZES: usize = 4097;
 
 pub struct Watch {
     times: Vec<AtomicU32>,
     longest_ns: AtomicU64,
+    over: AtomicU32,
     sizes: Vec<AtomicU32>,
     faults: AtomicU32,
 }
@@ -27,6 +30,7 @@ impl Default for Watch {
         Self {
             times: zeros(CLASSES),
             longest_ns: AtomicU64::new(0),
+            over: AtomicU32::new(0),
             sizes: zeros(SIZES),
             faults: AtomicU32::new(0),
         }
@@ -42,15 +46,17 @@ impl Watch {
         let class = took.as_micros() as usize / CLASS_US;
         self.times[class.min(CLASSES - 1)].fetch_add(1, Relaxed);
         self.longest_ns.fetch_max(took.as_nanos() as u64, Relaxed);
+        self.over.fetch_add(u32::from(took > LIMIT), Relaxed);
     }
 
     pub fn fault(&self) {
         self.faults.fetch_add(1, Relaxed);
     }
 
-    /// What has been counted so far.
+    /// What has been counted since the last time this was asked for. Counted from the start, a dropout in the
+    /// second hour would drown in the steps of the first one.
     pub fn read(&self) -> Report {
-        let times: Vec<u32> = self.times.iter().map(|c| c.load(Relaxed)).collect();
+        let times: Vec<u32> = self.times.iter().map(|c| c.swap(0, Relaxed)).collect();
         let steps = times.iter().map(|c| u64::from(*c)).sum();
         // The upper end of the class in which this share of all steps is reached.
         let under = |share: f64| {
@@ -66,12 +72,13 @@ impl Watch {
             steps,
             median_ms: under(0.5),
             most_ms: under(0.999),
-            longest_ms: self.longest_ns.load(Relaxed) as f32 / 1e6,
+            longest_ms: self.longest_ns.swap(0, Relaxed) as f32 / 1e6,
+            over: self.over.swap(0, Relaxed),
             sizes: (self.sizes.iter().enumerate())
-                .map(|(size, c)| (size, c.load(Relaxed)))
+                .map(|(size, c)| (size, c.swap(0, Relaxed)))
                 .filter(|(_, c)| *c > 0)
                 .collect(),
-            faults: self.faults.load(Relaxed),
+            faults: self.faults.swap(0, Relaxed),
         }
     }
 }
@@ -83,6 +90,8 @@ pub struct Report {
     pub median_ms: f32,
     pub most_ms: f32,
     pub longest_ms: f32,
+    /// Steps that took longer than a step lasts.
+    pub over: u32,
     /// Size of a block and how often it came.
     pub sizes: Vec<(usize, u32)>,
     pub faults: u32,
@@ -92,8 +101,8 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "{} steps: median {:.3} ms, 99.9 % under {:.3} ms, longest {:.3} ms; faults {}; blocks",
-            self.steps, self.median_ms, self.most_ms, self.longest_ms, self.faults
+            "{} steps: median {:.3} ms, 99.9 % under {:.3} ms, longest {:.3} ms, {} over the limit; faults {}; blocks",
+            self.steps, self.median_ms, self.most_ms, self.longest_ms, self.over, self.faults
         )?;
         for (size, times) in &self.sizes {
             write!(f, " {size}x{times}")?;

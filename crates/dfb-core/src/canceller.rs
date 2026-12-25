@@ -41,6 +41,11 @@ const FAR_BELOW: f32 = 0.01;
 const NOTHING: f32 = 1e-25;
 /// Largest change of amount and level in one step of 1.33 ms: from nothing to all in 20 ms.
 const BLEND_STEP: f32 = 1.0 / 15.0;
+/// 12 dB lower, until somebody sets it.
+const FALLBACK: f32 = 0.251_188_64;
+/// With less of everything taken away than this a cut takes less than 6 dB. A howl may not fall from that, and
+/// would be remembered as a held note.
+const CUTS_FROM: f32 = 0.5;
 
 /// Forward and back, with their memory.
 struct Fourier {
@@ -375,9 +380,15 @@ pub struct Canceller<G> {
     back_before: Vec<f32>,
     /// Cuts out a howl that the network takes for a held note.
     howls: Option<HowlFilter>,
-    /// Amount and level: what they are now and what they are to become.
+    /// Amount and level: what they are now and what they are to become. The first setting holds at once.
     blend: [f32; 2],
     wanted: [f32; 2],
+    begun: bool,
+    /// How loud the microphone goes out when the network fails.
+    fallback: f32,
+    /// What is made now goes out one step later, after this.
+    waits: Vec<f32>,
+    late: bool,
     /// What goes out may be moved by a few hertz.
     shift: Option<Shift>,
     /// Smoothed power of the microphone, of what the network took away, and of
@@ -419,6 +430,10 @@ impl<G: PairGain> Canceller<G> {
             howls: None,
             blend: [1.0; 2],
             wanted: [1.0; 2],
+            begun: false,
+            fallback: FALLBACK,
+            waits: vec![0.0; hop],
+            late: false,
             shift: None,
             heard: 0.0,
             taken: 0.0,
@@ -441,17 +456,51 @@ impl<G: PairGain> Canceller<G> {
     /// and how loud everything goes out. A new setting is reached within 20 ms.
     pub fn blend(&mut self, amount: f32, level: f32) {
         self.wanted = [amount.clamp(0.0, 1.0), level.clamp(0.0, 1.0)];
+        if !self.begun {
+            self.blend = self.wanted;
+        }
+    }
+
+    /// How loud the microphone goes out when the network fails. Silence would lose the preacher, and at
+    /// full level it could howl.
+    pub fn fallback(&mut self, level: f32) {
+        self.fallback = level.clamp(0.0, 1.0);
     }
 
     /// From now on everything goes out one step later than it is made: the host's blocks are no whole
     /// steps any more. `first` is what goes out in the meantime.
     pub fn late(&mut self, first: &[f32]) {
-        assert_eq!(first.len(), self.back.len());
+        self.waits.copy_from_slice(first);
+        self.late = true;
     }
 
     /// After a break in the sound. What was under way is gone, what was learned of the hall stays.
     pub fn pause(&mut self) {
-        self.reset();
+        self.stft.reset();
+        if let Some(howls) = &mut self.howls {
+            howls.reset();
+        }
+        if let Some(shift) = &mut self.shift {
+            shift.reset();
+        }
+        // A look that is under way has lost its sound.
+        self.learner.piece = PIECES;
+        self.learner.next.copy_from_slice(&self.convolver.way);
+        self.convolver.past.fill(Complex32::default());
+        self.convolver.input.fill(0.0);
+        for h in [
+            &mut self.mic,
+            &mut self.kept,
+            &mut self.sent,
+            &mut self.clean,
+            &mut self.back,
+            &mut self.back_before,
+        ] {
+            h.fill(0.0);
+        }
+        (self.fresh, self.off) = (0, 0);
+        (self.heard, self.taken, self.wrong) = (0.0, 0.0, 0.0);
+        (self.begun, self.late) = (false, false);
     }
 
     /// Between what came in one step ago and what is left of it.
@@ -477,6 +526,7 @@ impl<G: PairGain> Canceller<G> {
     pub fn process_hop(&mut self, block: &mut [f32]) -> Fault {
         let hop = self.back.len();
         assert_eq!(block.len(), hop, "one step is {hop} samples");
+        self.begun = true;
         let good = block.iter().all(|v| is_sound(*v));
         if !good {
             // One bad sample must not reach what is learned.
@@ -484,8 +534,16 @@ impl<G: PairGain> Canceller<G> {
         }
         self.expect(block);
         let fault = self.stft.process_hop_with(block, &self.back);
+        if fault == Fault::Gain {
+            let late = &self.mic[self.mic.len() - 2 * hop..];
+            (block.iter_mut().zip(late)).for_each(|(b, m)| *b = self.fallback * m);
+        }
         if let Some(howls) = &mut self.howls {
-            howls.process(&self.mic[self.mic.len() - hop..], block);
+            if self.blend[0] < CUTS_FROM {
+                howls.reset();
+            } else {
+                howls.process(&self.mic[self.mic.len() - hop..], block);
+            }
         }
         // It learns from what the network and the cuts did, not from what is done to it afterwards.
         self.learn_from(block);
@@ -502,7 +560,12 @@ impl<G: PairGain> Canceller<G> {
     }
 
     fn goes_out(&mut self, block: &[f32]) {
-        push(&mut self.sent, block);
+        if self.late {
+            push(&mut self.sent, &self.waits);
+            self.waits.copy_from_slice(block);
+        } else {
+            push(&mut self.sent, block);
+        }
     }
 
     /// Makes `back`, the part of this step that is expected to be the return.
@@ -580,28 +643,10 @@ impl<G: PairGain> Canceller<G> {
         self.back_before.fill(0.0);
     }
 
+    /// As new: another microphone or another hall.
     pub fn reset(&mut self) {
-        self.stft.reset();
-        if let Some(howls) = &mut self.howls {
-            howls.reset();
-        }
-        if let Some(shift) = &mut self.shift {
-            shift.reset();
-        }
         self.forget();
-        self.convolver.past.fill(Complex32::default());
-        self.convolver.input.fill(0.0);
-        for h in [
-            &mut self.mic,
-            &mut self.kept,
-            &mut self.sent,
-            &mut self.clean,
-        ] {
-            h.fill(0.0);
-        }
-        self.back_before.fill(0.0);
-        (self.fresh, self.off) = (0, 0);
-        (self.heard, self.taken, self.wrong) = (0.0, 0.0, 0.0);
+        self.pause();
     }
 }
 

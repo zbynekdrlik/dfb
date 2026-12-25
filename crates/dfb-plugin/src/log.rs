@@ -43,14 +43,12 @@ impl Log {
         let thread = std::thread::Builder::new()
             .name("dfb log".into())
             .spawn(move || {
-                let mut last = None;
                 loop {
                     let ending = ended.recv_timeout(time) != Err(RecvTimeoutError::Timeout);
                     let now = watch.read();
-                    if last.as_ref() != Some(&now) {
+                    if !now.sizes.is_empty() {
                         // A full disk must not end the sound; the next line tries again.
                         let _ = line(&mut file, &now.to_string());
-                        last = Some(now);
                     }
                     if ending {
                         return;

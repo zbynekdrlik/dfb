@@ -31,25 +31,32 @@ impl Steps {
         if self.whole { 0 } else { self.queue.len() }
     }
 
+    /// To be called with the size of every block before it is run. When everything goes out one step later from
+    /// this block on, it gives the step that goes out in between.
+    pub fn next(&mut self, samples: usize) -> Option<&[f32]> {
+        if !self.whole || samples.is_multiple_of(self.queue.len()) {
+            return None;
+        }
+        self.whole = false;
+        // One step has to come from somewhere. Back and forth over what went out last has no edge on either side.
+        let (back, forth) = self.queue.split_at_mut(self.last.len());
+        for (b, l) in back.iter_mut().zip(self.last.iter().rev()) {
+            *b = *l;
+        }
+        forth.copy_from_slice(&self.last);
+        Some(&self.queue)
+    }
+
     /// Works on a block in place.
     pub fn run(&mut self, mut sound: &mut [f32], mut work: impl FnMut(&mut [f32])) {
         let step = self.queue.len();
-        if self.whole && sound.len().is_multiple_of(step) {
+        self.next(sound.len());
+        if self.whole {
             for block in sound.chunks_exact_mut(step) {
                 work(block);
                 self.last.copy_from_slice(&block[step / 2..]);
             }
             return;
-        }
-        if self.whole {
-            self.whole = false;
-            // One step has to come from somewhere. Back and forth over what went out last has no edge on
-            // either side.
-            let (back, forth) = self.queue.split_at_mut(self.last.len());
-            for (b, l) in back.iter_mut().zip(self.last.iter().rev()) {
-                *b = *l;
-            }
-            forth.copy_from_slice(&self.last);
         }
         while !sound.is_empty() {
             let n = sound.len().min(step - self.at);

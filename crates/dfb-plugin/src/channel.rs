@@ -7,6 +7,11 @@ use std::{error::Error, sync::Arc, time::Instant};
 /// The rate the network was trained at. At twice that rate its window and its step have twice the samples.
 const RATE: u32 = 48_000;
 
+/// The factor for so many decibels less.
+pub fn lower(db: f32) -> f32 {
+    10f32.powf(-db / 20.0)
+}
+
 pub struct Channel {
     steps: Steps,
     canceller: Canceller<Network>,
@@ -42,8 +47,9 @@ impl Channel {
     /// `amount` from 0 to 1. Switched off, the microphone goes out `drop_db` lower: at full level it could
     /// howl, because the gain was raised with the network on.
     pub fn set(&mut self, amount: f32, off: bool, drop_db: f32) {
+        self.canceller.fallback(lower(drop_db));
         if off {
-            self.canceller.blend(0.0, 10f32.powf(-drop_db / 20.0));
+            self.canceller.blend(0.0, lower(drop_db));
         } else {
             self.canceller.blend(amount, 1.0);
         }
@@ -51,6 +57,9 @@ impl Channel {
 
     pub fn run(&mut self, sound: &mut [f32]) {
         self.watch.block(sound.len());
+        if let Some(meanwhile) = self.steps.next(sound.len()) {
+            self.canceller.late(meanwhile);
+        }
         let (canceller, watch) = (&mut self.canceller, &self.watch);
         self.steps.run(sound, |step| {
             let start = Instant::now();
@@ -61,9 +70,10 @@ impl Channel {
         });
     }
 
+    /// After a break in the sound. The host makes one whenever it starts, and the hall is still the same.
     pub fn reset(&mut self) {
         self.steps.reset();
-        self.canceller.reset();
+        self.canceller.pause();
     }
 }
 

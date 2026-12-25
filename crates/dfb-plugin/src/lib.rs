@@ -6,7 +6,7 @@ pub mod log;
 pub mod steps;
 pub mod watch;
 
-use channel::Channel;
+use channel::{Channel, lower};
 use log::Log;
 use nice_plug::prelude::*;
 use std::{path::Path, sync::Arc};
@@ -63,34 +63,40 @@ const fn layout(channels: u32) -> AudioIOLayout {
 }
 
 impl Dfb {
-    /// Ready for a rate and for blocks of up to `most` samples. False when it cannot work at that rate.
-    fn prepare(&mut self, rate: f32, most: usize, folder: Option<&Path>) -> bool {
+    /// Ready for a rate and for blocks of up to `most` samples. It never says no: the host asks for sound
+    /// all the same, and nice-plug would end the whole host. Where it cannot work, the microphone goes
+    /// through lower.
+    fn prepare(&mut self, rate: f32, most: usize, folder: Option<&Path>) {
         let watch = Arc::new(Watch::default());
-        self.log = None;
-        self.channel = match Channel::new(rate, WEIGHTS, watch.clone()) {
-            Ok(channel) => Some(channel),
-            Err(e) => {
-                nice_error!("dfb: {e}");
-                return false;
-            }
-        };
+        // First of all the old ones: a channel for another rate must not go on.
+        (self.log, self.channel) = (None, None);
         self.mono = vec![0.0; most];
         let version = Self::VERSION;
-        let about = format!("dfb {version} at {rate} Hz, blocks up to {most}");
+        let mut about = format!("dfb {version} at {rate} Hz, blocks up to {most}");
+        match Channel::new(rate, WEIGHTS, watch.clone()) {
+            Ok(channel) => self.channel = Some(channel),
+            Err(e) => {
+                about += &format!("; NOTHING IS FILTERED, the microphone goes through lower: {e}")
+            }
+        }
         self.log = folder.and_then(|folder| {
             Log::start(folder, &about, watch)
                 .map_err(|e| nice_error!("dfb: no log in {}: {e}", folder.display()))
                 .ok()
         });
-        true
     }
 
     /// The sides of a track in place, all with the same sound afterwards.
     fn run(&mut self, sides: &mut [&mut [f32]]) {
+        let s = &self.settings;
         let Some(channel) = &mut self.channel else {
+            let level = lower(s.drop.value());
+            sides
+                .iter_mut()
+                .flat_map(|side| side.iter_mut())
+                .for_each(|v| *v *= level);
             return;
         };
-        let s = &self.settings;
         channel.set(s.amount.value(), s.off.value(), s.drop.value());
         let share = 1.0 / sides.len().max(1) as f32;
         // A host that hands over more than it said still gets all of it back.
@@ -136,7 +142,8 @@ impl Plugin for Dfb {
     ) -> bool {
         // It does not tell the host its delay: the host would hold back all the other tracks.
         let most = config.max_buffer_size as usize;
-        self.prepare(config.sample_rate, most, log::folder().as_deref())
+        self.prepare(config.sample_rate, most, log::folder().as_deref());
+        true
     }
 
     fn deactivate(&mut self) {
