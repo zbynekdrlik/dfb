@@ -63,13 +63,16 @@ ALONE = {
     "alone": Kind((0.0, 14.0), net=True, canceller=False, share=0.6),
     "normal": Kind((-12.0, -2.0), net=True, canceller=False, share=0.3),
 }
-#: For a network that hears the return, as it is used: the canceller always runs. A howl without any
+#: For a network that hears the return, as it is used: the canceller always runs. Today's working gain is
+#: 6 dB below the ringing point, and what counts is how much louder it gets without whistling: so the
+#: gains are those from there to 10 dB above the ringing point. Far above it every loop runs away, whatever
+#: the network does, and those loops had most of the cost and taught it little. A howl without any
 #: expected return would teach it to take away held notes on sight. `apart` is a microphone that the
 #: loudspeakers do not reach, where the canceller finds a return in a held note that is none. That
 #: happens most in singing, in the first seconds after switching on, so those two sing more.
 PAIR = {
-    "both": Kind((2.0, 20.0), net=True, canceller=True, share=0.55),
-    "normal": Kind((-12.0, -2.0), net=True, canceller=True, share=0.3, sung=0.8),
+    "both": Kind((-4.0, 10.0), net=True, canceller=True, share=0.55),
+    "normal": Kind((-14.0, -4.0), net=True, canceller=True, share=0.3, sung=0.8),
     "apart": Kind((-60.0, -25.0), net=True, canceller=True, share=0.15, sung=0.8),
 }
 #: How far the canceller trusts the way to stay, from quick to slow.

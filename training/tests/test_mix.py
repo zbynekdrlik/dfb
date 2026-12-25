@@ -123,7 +123,7 @@ def test_every_refill_has_all_kinds_in_their_shares(material, monkeypatch):
     assert count == {"both": 22, "normal": 12, "apart": 6}
     assert pool.filled == 40
     # The place in a batch decides how quickly the canceller of a loop forgets, so no kind has its own.
-    both = end >= 2
+    both = end > -4
     assert 5 <= both[:20].sum() <= 17
 
 
@@ -184,6 +184,20 @@ def test_a_network_that_hears_the_return_learns_what_it_will_meet(material):
     mic, _ = train.heard(b, train.PAIR["apart"], VoiceNet(8, 2))
     added = (mic - b.source).std(1) / b.source.std(1)
     assert (added < 0.1).all(), added
+
+
+def test_the_training_is_aimed_at_where_the_network_will_work():
+    """From today's working gain, 6 dB below the ringing point, to 12 dB more. It once had most loops far
+    above that, where everything howls, and none from 2 dB below to 2 dB above the ringing point."""
+
+    def share(low, high):
+        """Of all loops, how many end between these gains."""
+        within = lambda a, b: max(0.0, min(b, high) - max(a, low)) / (b - a)
+        return sum(kind.share * within(*kind.gain_db) for kind in train.PAIR.values())
+
+    assert share(-6, 6) > 0.4
+    assert all(share(g, g + 2) > 0.03 for g in range(-6, 6, 2))
+    assert share(12, 100) == 0
 
 
 def test_some_loops_move_the_sound_by_a_few_hertz(material):
