@@ -80,6 +80,8 @@ GOES_ON, FADER = 0.75, 4.0
 #: Loops made at once, and the steps between two refills. A step of 64 samples takes the GPU about
 #: the same time for 64 loops and for 512.
 LOOPS, REFILL = 512, 64
+#: Steps between two checkpoints, at most: about two minutes. A run may be ended by others at any time.
+SAVED = 100
 #: Exit code of a run that was asked to end before its last step.
 ASKED = 5
 
@@ -405,6 +407,8 @@ def main(argv=None):
             if score < best:
                 best = score
                 (out / "best.dfnn").write_bytes(export.pack(steady, about))
+            save(step)
+        elif step % SAVED == 0:
             save(step)
         if step < args.steps and (stop.exists() or time.monotonic() - began >= 60 * args.minutes):
             save(step)

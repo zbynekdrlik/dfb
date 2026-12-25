@@ -451,6 +451,27 @@ def test_an_interrupted_run_goes_on(tmp_path, small, capsys, kind):
     assert len(last) > 1000 and last != first
 
 
+def test_a_run_that_is_killed_loses_little(small, monkeypatch, capsys):
+    """Long before the next checks, whoever needs the memory ends it without a word."""
+    monkeypatch.setattr(train, "SAVED", 2)
+    draw, drawn = train.Pool.draw, []
+
+    def killed(*args):
+        drawn.append(1)
+        # Eight for the statistics of the input, then one for each step.
+        if len(drawn) == 8 + 4:
+            raise KeyboardInterrupt
+        return draw(*args)
+
+    command = [*small, "--alone", "--every", "1000"]
+    monkeypatch.setattr(train.Pool, "draw", killed)
+    with pytest.raises(KeyboardInterrupt):
+        train.main([*command, "--steps", "1000"])
+    monkeypatch.setattr(train.Pool, "draw", draw)
+    train.main([*command, "--steps", "3"])
+    assert "goes on after step 2" in capsys.readouterr().out
+
+
 def test_a_run_whose_time_is_over_keeps_every_step(small, capsys):
     """Far from the next checkpoint, so that only the end itself can have saved the step."""
     command = [*small, "--alone", "--every", "1000", "--steps", "1000"]
