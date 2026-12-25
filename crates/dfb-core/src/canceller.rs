@@ -39,6 +39,8 @@ const FAR_BELOW: f32 = 0.01;
 /// Numbers below this are nothing. Without it silence would end in the
 /// smallest numbers a processor knows, which are slow to work with.
 const NOTHING: f32 = 1e-25;
+/// Largest change of amount and level in one step of 1.33 ms: from nothing to all in 20 ms.
+const BLEND_STEP: f32 = 1.0 / 15.0;
 
 /// Forward and back, with their memory.
 struct Fourier {
@@ -373,6 +375,9 @@ pub struct Canceller<G> {
     back_before: Vec<f32>,
     /// Cuts out a howl that the network takes for a held note.
     howls: Option<HowlFilter>,
+    /// Amount and level: what they are now and what they are to become.
+    blend: [f32; 2],
+    wanted: [f32; 2],
     /// What goes out may be moved by a few hertz.
     shift: Option<Shift>,
     /// Smoothed power of the microphone, of what the network took away, and of
@@ -412,6 +417,8 @@ impl<G: PairGain> Canceller<G> {
             off: 0,
             back_before: vec![0.0; hop],
             howls: None,
+            blend: [1.0; 2],
+            wanted: [1.0; 2],
             shift: None,
             heard: 0.0,
             taken: 0.0,
@@ -430,6 +437,31 @@ impl<G: PairGain> Canceller<G> {
         self.shift = (hz != 0.0).then(|| Shift::new(hz, self.back.len()));
     }
 
+    /// How much of what the network and the cuts take away is really taken (0 for nothing, 1 for all of it),
+    /// and how loud everything goes out. A new setting is reached within 20 ms.
+    pub fn blend(&mut self, amount: f32, level: f32) {
+        self.wanted = [amount.clamp(0.0, 1.0), level.clamp(0.0, 1.0)];
+    }
+
+    /// Between what came in one step ago and what is left of it.
+    fn mix(&mut self, block: &mut [f32]) {
+        const ALL: [f32; 2] = [1.0, 1.0];
+        let from = self.blend;
+        if from == ALL && self.wanted == ALL {
+            return;
+        }
+        for (now, wanted) in self.blend.iter_mut().zip(self.wanted) {
+            *now += (wanted - *now).clamp(-BLEND_STEP, BLEND_STEP);
+        }
+        let hop = block.len();
+        let late = &self.mic[self.mic.len() - 2 * hop..];
+        for (k, (b, m)) in block.iter_mut().zip(late).enumerate() {
+            let t = (k + 1) as f32 / hop as f32;
+            let [amount, level] = std::array::from_fn(|i| from[i] + t * (self.blend[i] - from[i]));
+            *b = level * (m + amount * (*b - m));
+        }
+    }
+
     /// One step in place, as `Stft::process_hop`.
     pub fn process_hop(&mut self, block: &mut [f32]) -> Fault {
         let hop = self.back.len();
@@ -444,8 +476,9 @@ impl<G: PairGain> Canceller<G> {
         if let Some(howls) = &mut self.howls {
             howls.process(&self.mic[self.mic.len() - hop..], block);
         }
-        // It learns from what the network and the cuts did, not from what the shift did.
+        // It learns from what the network and the cuts did, not from what is done to it afterwards.
         self.learn_from(block);
+        self.mix(block);
         if let Some(shift) = &mut self.shift {
             shift.process(block);
         }
@@ -752,6 +785,19 @@ mod tests {
         }
     }
 
+    /// The same gain for everything, and nothing is expected to return.
+    struct Takes(f32);
+    impl FrameGain for Takes {
+        fn gains(&mut self, _: &[f32], _: &mut [f32]) {}
+        fn reset(&mut self) {}
+    }
+    impl PairGain for Takes {
+        fn gains_and_shares(&mut self, _: &[f32], _: &[f32], g: &mut [f32], s: &mut [f32]) {
+            g.fill(self.0);
+            s.fill(0.0);
+        }
+    }
+
     #[test]
     fn a_muted_microphone_sends_nothing() {
         let mut c = Canceller::new(1024, 64, Trusting);
@@ -850,6 +896,67 @@ mod tests {
         for bad in [f32::INFINITY, 3e19, -1e10, 1e3] {
             assert!(run(bad) == nothing, "{bad} is remembered");
         }
+    }
+
+    /// What the engineer sets: how much is taken away, and how loud everything goes out.
+    #[test]
+    fn switched_off_the_microphone_goes_out_one_step_late_and_lower() {
+        let mut c = Canceller::new(1024, 64, Takes(0.0));
+        c.blend(0.0, 0.25);
+        let sound = noise(64 * 200, 7);
+        let mut before = [0.0; 64];
+        for (k, b) in sound.as_chunks::<64>().0.iter().enumerate() {
+            let mut block = *b;
+            c.process_hop(&mut block);
+            if k > 50 {
+                assert_eq!(block, before.map(|v| 0.25 * v), "step {k}");
+                assert_eq!(
+                    c.sent[c.sent.len() - 64..],
+                    block,
+                    "it must know what went out"
+                );
+            }
+            before = *b;
+        }
+    }
+
+    #[test]
+    fn half_the_amount_takes_half_away() {
+        let mut c = Canceller::new(1024, 64, Takes(0.2));
+        c.blend(0.5, 1.0);
+        let sound = noise(64 * 200, 7);
+        let mut out = sound.clone();
+        for block in out.as_chunks_mut::<64>().0 {
+            c.process_hop(block);
+        }
+        for (o, m) in out[64 * 100..].iter().zip(&sound[64 * 99..]) {
+            assert!((o - 0.6 * m).abs() < 1e-4, "{o} of {m}");
+        }
+    }
+
+    #[test]
+    fn a_new_setting_comes_without_a_click() {
+        let mut c = Canceller::new(1024, 64, Takes(1.0));
+        let tone = |n: usize| (std::f32::consts::TAU * 100.0 / 48_000.0 * n as f32).sin();
+        let mut out: Vec<f32> = (0..64 * 400).map(tone).collect();
+        for (k, block) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            match k {
+                150 => c.blend(1.0, 0.25),
+                250 => c.blend(1.0, 1.0),
+                _ => {}
+            }
+            c.process_hop(block);
+        }
+        // The tone itself moves by 0.0131 at most from one sample to the next.
+        let jump = |w: &[f32]| (w[1] - w[0]).abs();
+        let most = out[64 * 100..].windows(2).map(jump).fold(0.0, f32::max);
+        assert!(most < 0.0145, "{most}");
+        let loud = |from: usize| {
+            out[64 * from..64 * (from + 40)]
+                .iter()
+                .fold(0.0f32, |a, v| a.max(v.abs()))
+        };
+        assert!((loud(200) - 0.25).abs() < 1e-3 && (loud(350) - 1.0).abs() < 1e-3);
     }
 
     /// Switched on again, the microphone hears the same hall as before.
