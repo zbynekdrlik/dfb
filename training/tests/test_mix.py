@@ -419,6 +419,8 @@ def test_an_interrupted_run_goes_on(tmp_path, small, capsys, kind):
     train.main([*command, "--steps", "4"])
     said = capsys.readouterr().out
     assert "goes on after step 2" in said and '"step": 4' in said
+    # With a canceller every check is made twice, the second time in halls that it knows.
+    assert ('"both known": ' in said) == (kind == "--return")
     last = (tmp_path / "runs" / "run" / "last.dfnn").read_bytes()
     assert len(last) > 1000 and last != first
 

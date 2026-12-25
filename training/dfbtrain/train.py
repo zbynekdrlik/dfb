@@ -26,6 +26,7 @@ from itertools import accumulate, pairwise
 from pathlib import Path
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from dfbtrain import export, loop, mix
 from dfbtrain import features as F
@@ -94,17 +95,25 @@ def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02):
     the voice down."""
     scale = 1 / target.std(1).clamp(min=1e-4)[:, None]
     heard, voice = F.spectra(mic, window), F.spectra(target * scale, window).abs()
+    wrong = shares = None
     if back is None:
         gains = net(F.power_of(heard, window))
     else:
         wrong = F.spectra(back, window)
         gains, shares = net(F.power_of(heard, window), F.power_of(wrong, window))
-        heard = heard - shares * wrong
-    # Not `abs`: its slope at zero is not a number.
-    size = gains * (heard.real**2 + heard.imag**2 + 1e-20).sqrt() * scale[..., None]
-    got, want = (size + 1e-6) ** 0.3, (voice + 1e-6) ** 0.3
-    weight = torch.where(got < want, lost, 1.0)
-    return (weight * (got - want) ** 2).mean() + beside * (stands_out_db(voice, size, lost) ** 2).mean()
+
+    def cost(rows):
+        left = heard[rows] if shares is None else heard[rows] - shares[rows] * wrong[rows]
+        # Not `abs`: its slope at zero is not a number.
+        size = gains[rows] * (left.real**2 + left.imag**2 + 1e-20).sqrt() * scale[rows][..., None]
+        got, want = (size + 1e-6) ** 0.3, (voice[rows] + 1e-6) ** 0.3
+        weight = torch.where(got < want, lost, 1.0)
+        level = (weight * (got - want) ** 2).mean((1, 2)).sum()
+        return level + beside * (stands_out_db(voice[rows], size, lost) ** 2).mean((1, 2)).sum()
+
+    # A few examples at a time, each time made again for the way back: a card has no room for all of them.
+    parts = [slice(k, k + 8) for k in range(0, len(mic), 8)]
+    return sum(checkpoint(cost, rows, use_reentrant=False) for rows in parts) / len(mic)
 
 
 class Pool:
@@ -141,8 +150,8 @@ class Halls:
     where it was, and what the canceller has learned there, right or wrong, but another voice. In a
     service it has listened for minutes; an example lasts four seconds."""
 
-    def __init__(self, seed=0):
-        self.dice = torch.Generator().manual_seed(seed)
+    def __init__(self, seed=0, share=None):
+        self.dice, self.share = torch.Generator().manual_seed(seed), share or GOES_ON
         self.order = self.setting = self.learned = None
 
     def go_on(self, new, lowest, highest):
@@ -157,7 +166,7 @@ class Halls:
 
     def _take_over(self, old, new, lowest, highest):
         n = len(new.delay)
-        same = torch.rand(n, generator=self.dice) < GOES_ON
+        same = torch.rand(n, generator=self.dice) < self.share
         # Where the microphone came to, and as the other place the one it came from.
         walk = old.walk[:, None]
         here, there = old.rooms[:, 0], old.rooms[:, 1]
@@ -176,6 +185,15 @@ class Halls:
             torch.where(same.view(-1, *[1] * (x.dim() - 1)), x, b.to(x.dtype))
             for x, b in zip(self.learned, begin)
         ]
+
+
+def in_known_halls(name, batch):
+    """The loops of a check, and then the same ones with the voice of another example, in the halls that
+    the canceller knows by then: name, batch and halls of each."""
+    halls, end = Halls(share=1.0), batch.setting.gain_db[:, 1].cpu()
+    yield name, replace(batch, setting=halls.go_on(replace(batch.setting), end, end)), halls
+    source, voice = batch.source.roll(1, 0), batch.voice.roll(1, 0)
+    yield name, mix.Batch(source, voice, halls.go_on(replace(batch.setting), end, end)), halls
 
 
 def heard(batch, kind, net, halls=None):
@@ -359,15 +377,19 @@ def main(argv=None):
                 "loss": round(total / count, 5),
                 "hours": round((time.time() - started) / 3600, 2),
             }
+            checked = [(name, b, None) for name, b in held.items()]
+            if halls:
+                # One after the other: the second look begins with what the first one has learned.
+                checked = (one for name, b in held.items() for one in in_known_halls(name, b))
             with torch.no_grad():
-                for name, b in held.items():
-                    mic, back = heard(b, kinds[name], steady)
+                for name, b, again in checked:
+                    mic, back = heard(b, kinds[name], steady, again)
                     parts = zip(mic.split(32), b.source.split(32), back.split(32))
                     values = [
                         loss_of(steady, m, v, window, args.lost, r if args.pair else None, args.beside).item()
                         for m, v, r in parts
                     ]
-                    row[name] = round(sum(values) / len(values), 5)
+                    row[f"{name} known" if name in row else name] = round(sum(values) / len(values), 5)
             print(json.dumps(row), flush=True)
             total, count = 0.0, 0
             about = {
@@ -376,7 +398,7 @@ def main(argv=None):
                 "data": DATA,
             } | row
             (out / "last.dfnn").write_bytes(export.pack(steady, about))
-            score = sum(row[name] for name in kinds)
+            score = sum(value for name, value in row.items() if name.split()[0] in kinds)
             if score < best:
                 best = score
                 (out / "best.dfnn").write_bytes(export.pack(steady, about))
