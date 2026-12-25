@@ -90,9 +90,9 @@ def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02):
 
     That difference asks for the right level everywhere, however quiet; it keeps the stage and the pauses
     as they are. Alone it counts a hiss that nobody hears more than a whistle with every word. So what the
-    ear hears of the difference (dB, squared) counts as well, `beside` times. In both directions: a return
-    makes a voice louder in one moment and quieter in the next, and whoever counts only the first turns
-    the voice down."""
+    ear hears of the difference (dB, squared) counts as well, `beside` times. In both directions: whoever
+    counts only what is too much turns the voice down. But a return also takes from a voice where the two
+    cancel each other, and that no gain brings back: only what the network took is held against it."""
     scale = 1 / target.std(1).clamp(min=1e-4)[:, None]
     heard, voice = F.spectra(mic, window), F.spectra(target * scale, window).abs()
     wrong = shares = None
@@ -105,11 +105,14 @@ def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02):
     def cost(rows):
         left = heard[rows] if shares is None else heard[rows] - shares[rows] * wrong[rows]
         # Not `abs`: its slope at zero is not a number.
-        size = gains[rows] * (left.real**2 + left.imag**2 + 1e-20).sqrt() * scale[rows][..., None]
+        size = (left.real**2 + left.imag**2 + 1e-20).sqrt() * scale[rows][..., None]
+        with torch.no_grad():
+            most = torch.maximum(size, heard[rows].abs() * scale[rows][..., None])
+        size = gains[rows] * size
         got, want = (size + 1e-6) ** 0.3, (voice[rows] + 1e-6) ** 0.3
         weight = torch.where(got < want, lost, 1.0)
         level = (weight * (got - want) ** 2).mean((1, 2)).sum()
-        return level + beside * (stands_out_db(voice[rows], size, lost) ** 2).mean((1, 2)).sum()
+        return level + beside * (stands_out_db(voice[rows], size, lost, most) ** 2).mean((1, 2)).sum()
 
     # A few examples at a time, each time made again for the way back: a card has no room for all of them.
     parts = [slice(k, k + 8) for k in range(0, len(mic), 8)]
