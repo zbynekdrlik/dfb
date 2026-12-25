@@ -292,6 +292,32 @@ def test_a_weak_return_is_no_reason_to_turn_the_voice_down():
     assert min(cost, key=cost.get) >= -0.5, cost
 
 
+def test_what_the_return_took_of_the_voice_is_no_fault_of_the_network():
+    """No gain brings it back. Counted against the network it was half of all the cost in singing, and
+    whoever turned nothing down was right."""
+    window = torch.tensor(F.windows()[0], dtype=torch.float32)
+    t = torch.arange(48_000) / F.RATE
+    voice = 0.05 * sum(torch.sin(2 * torch.pi * 200 * h * t) / h for h in range(1, 20))[None]
+    # For 0.1 s out of 0.3 s the return cancels most of it.
+    mic = voice * torch.where(t % 0.3 < 0.1, 0.3, 1.0)
+
+    class Even(torch.nn.Module):
+        def __init__(self, gain):
+            super().__init__()
+            self.gain = gain
+
+        def forward(self, power):
+            return torch.full_like(power, self.gain)
+
+    def by_ear(gain):
+        with_, without = (train.loss_of(Even(gain), mic, voice, window, 3.0, beside=b) for b in (0.02, 0.0))
+        return (with_ - without).item()
+
+    # At the edges a look hears both, so a little is left.
+    assert by_ear(1.0) < 0.02, by_ear(1.0)
+    assert by_ear(0.7) > 0.05, by_ear(0.7)
+
+
 def test_the_loss_needs_little_memory_and_is_the_mean_of_its_examples():
     """The card of the training has no room for all of its intermediate results at once: runs ended for it."""
     window = torch.tensor(F.windows()[0], dtype=torch.float32)
