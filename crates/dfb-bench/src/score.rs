@@ -88,6 +88,11 @@ pub const LOUDER_DB: [f32; 8] = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 15.0];
 /// How far below today's working gain a clean sound is looked for, dB.
 const LOWEST_DB: f32 = 12.0;
 
+/// The most that may swell beside the words, dB: at 3.9 and 4.0 the owner found
+/// a hall fine, at 5.3 unpleasant (25.12.2026). Unlike what today's channel has
+/// in each case, it is the same for all.
+pub const BEARABLE_DB: f32 = 4.0;
+
 /// How much more the place returns to which the microphone jumps, dB. Today's
 /// working gain is 4 dB above the ringing point there.
 pub const JUMP_DB: f32 = 10.0;
@@ -480,7 +485,11 @@ pub struct Beside {
 /// The result of [`clean`]: `with` is the processing at each of [`LOUDER_DB`].
 #[derive(Clone, Debug)]
 pub struct Clean {
+    /// See [`Score::clean_db`].
     pub louder_db: f32,
+    /// The same up to where [`BEARABLE_DB`] swells beside the words, however
+    /// much it is today.
+    pub bearable_db: f32,
     pub today: Beside,
     pub with: Vec<Beside>,
 }
@@ -502,9 +511,14 @@ pub fn clean(case: &Case, before: &[f32], p: &mut dyn Processor, delay: usize) -
         .map(|louder| with.beside(normal + louder, delay))
         .collect();
     let swells: Vec<f32> = louder.iter().map(|b| b.swell_db).collect();
-    let gain = with.clean_up_to(normal, &swells, now.swell_db, delay);
+    let loud = today.hall(normal, 0);
+    let mut louder_up_to = |limit| {
+        let gain = with.clean_up_to(normal, &swells, limit, delay);
+        with.hall(gain, delay) - loud
+    };
     Clean {
-        louder_db: with.hall(gain, delay) - today.hall(normal, 0),
+        louder_db: louder_up_to(now.swell_db),
+        bearable_db: louder_up_to(BEARABLE_DB),
         today: now,
         with: louder,
     }
@@ -717,6 +731,34 @@ mod tests {
                 .collect();
             let gain = with.clean_up_to(normal, &swells, limit, 0) - normal;
             assert!((5.5..=6.5).contains(&gain), "room {k}: {gain} dB");
+        }
+    }
+
+    /// What the ear bears does not depend on the channel: as it is, today's may
+    /// be louder only where less swells, and turning down changes nothing.
+    #[test]
+    fn what_the_ear_bears_is_the_same_for_all() {
+        for k in 0..4 {
+            let (room, voice) = (test_room(k), syllables(k));
+            let case = Case {
+                room: &room,
+                voice: &voice,
+                delay: 400,
+                level_db: -44.0,
+                moving: false,
+                band: Vec::new(),
+            };
+            let as_it_is = clean(&case, &[], &mut Nothing, 0);
+            assert_eq!(
+                as_it_is.bearable_db > 0.0,
+                as_it_is.today.swell_db < BEARABLE_DB,
+                "{as_it_is:?}"
+            );
+            for down in [-6.0, 6.0] {
+                let turned = clean(&case, &[], &mut Quieter(from_db(down)), 0);
+                let moved = turned.bearable_db - as_it_is.bearable_db;
+                assert!(moved.abs() <= 0.5, "{down} dB: {moved}, {as_it_is:?}");
+            }
         }
     }
 

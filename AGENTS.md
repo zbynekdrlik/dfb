@@ -35,7 +35,10 @@ cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
   --voices ~/data/dfb/bench/valid --processor net:<weights>
 # with the canceller and the cuts, for a network with two inputs: `live:<weights>`; `bare:<weights>`
 #   without the cuts, as the training sees it; `live=3:<weights>` with everything moved up by 3 Hz
-# `clean` in place of `score` makes only the number that counts, in a quarter of the time
+# `clean` in place of `score` makes only the number that counts, in a quarter of the time. With `--known 2`
+#   the hall was heard for 16 s before, which is how a microphone lives; without it, it was just switched on.
+#   `--moving` walks while it is measured. `listen --known 2` writes the sound of a case
+uv run python -m dfbtrain.judge <weights>  # rough, on the card of dev2, only to compare steps of one training
 # the opponents without a network: `none`, `notch`, and `shift=3`, a frequency shift alone
 # `harm` must pass before any gain counts
 cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
@@ -49,7 +52,10 @@ cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/ow
 - Training data: only licences that allow any use. No EARS, GTSinger, OpenSinger or Vocal92, and no URSing (artificial reverb). No code from No-Feed, it has no licence.
 - Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.
 - The network is no gate: stage sound and pauses stay as they are (owner, 22.12.2026). Limits of `harm`: voice 0.5 dB, pauses 1 dB. `~/data/dfb/own` holds passages of our own microphones and never leaves this machine.
-- **`clean` is the number that counts** (owner, 25.12.2026): how much louder the voice is in the hall with no more whistling beside the words than today's channel has at its working gain. A tone that swells with every word is as unacceptable as a howl. A processing that only turns down scores zero.
+- **`clean` is the number that counts** (owner, 25.12.2026): how much louder the voice is in the hall with no more whistling beside the words than today's channel has at its working gain. A tone that swells with every word is as unacceptable as a howl. A processing that only turns down scores zero. Below it stands how far one can go until 4 dB swell beside the words, where the owner still found a hall fine.
+- `hangs` is what stays behind the words at 200 to 800 Hz, the "bathroom" the owner heard on 25.12.2026. It has no limit yet.
+- Speech and singing are reported apart, and speech also in the halls `front-*`: there the microphone stands in front of the loudspeaker, as in our hall.
+- **A training is judged at its end.** The rate falls to zero only with the last step; halfway its weights are worse, and that once looked as if longer were worse. The mean of several steps is better than each of them.
 - `useful` says when the loop runs away, no more. At that level it whistles long since, so it is never given as the gain.
 - `left in the pauses` is what still rings on while nobody speaks, against the voice. A gain counts only as far as the pauses stay quiet; `useful` alone hides a quiet ringing.
 - The shift of the output is a setting of each microphone in hertz, 0 is off. How much of it singing bears is for the owner's ears, not for a number.

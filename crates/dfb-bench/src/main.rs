@@ -10,8 +10,8 @@ use dfb_bench::{
     rms,
     room::{Room, read_bank},
     score::{
-        Beside, Case, Clean, LOUDER_DB, Report, band_for, clean, hall_hears, quantile, report,
-        today_rings_at,
+        BEARABLE_DB, Beside, Case, Clean, LOUDER_DB, Report, band_for, clean, hall_hears, quantile,
+        report, today_rings_at,
     },
     voices::{read_clips, read_wav, wav_files, write_wav},
 };
@@ -392,6 +392,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "behind the words 200 to 800 Hz against the words: {:.1} dB today, with it at {}",
                 middle(&|c| hangs(&c.today)),
                 curve(&curves(&hangs))
+            );
+            println!(
+                "up to {BEARABLE_DB:.1} dB beside the words: {:+.1} dB (worst tenth {:+.1}, worst {:+.1})",
+                middle(&|c| c.bearable_db),
+                quantile(all.iter().map(|c| c.bearable_db), 0.1),
+                quantile(all.iter().map(|c| c.bearable_db), 0.0),
             );
             println!(
                 "{name}: {} cases | clean {:+.1} dB (worst tenth {:+.1}) | swells {:.1} today, with it at {}",
