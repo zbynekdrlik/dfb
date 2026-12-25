@@ -161,7 +161,7 @@ class Halls:
         """`new` with the halls of the loops that go on in place of its own. `lowest` and `highest`
         (batch): the gains at which each loop may end."""
         old = self.setting
-        if old is not None:
+        if old is not None and self.learned is not None:
             self._take_over(old, new, lowest, highest)
         # Not on the card: the halls of a refill take 0.2 GB, and the steps between two refills need all of it.
         self.setting = replace(new, **{f.name: getattr(new, f.name).cpu() for f in fields(new)})

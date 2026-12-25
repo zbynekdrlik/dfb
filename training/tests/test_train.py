@@ -4,7 +4,7 @@ import torch
 from test_mix import make_stage
 
 from dfbtrain import features as F
-from dfbtrain import rooms, train
+from dfbtrain import mix, rooms, train
 
 
 @pytest.fixture
@@ -19,6 +19,9 @@ def home(tmp_path, monkeypatch):
         make_stage(tmp_path / "stage" / part)
         rooms.make_bank(tmp_path / "rooms" / f"{part}.dfir", 3, seed=k)
     monkeypatch.setattr(train, "HOME", tmp_path)
+    # Half a second is long enough for these tests; a loop of four takes a minute.
+    for module in (mix, train):
+        monkeypatch.setattr(module, "SAMPLES", 24_000)
     return tmp_path
 
 
@@ -26,7 +29,7 @@ def test_a_training_that_goes_on_fills_its_pool_with_what_it_has_learned(home, m
     """Loops around an untrained network would teach it mistakes that it has long unlearned."""
     seen = []
 
-    def heard(batch, kind, net):
+    def heard(batch, kind, net, halls=None):
         seen.append({name: value.clone() for name, value in net.state_dict().items()})
         return batch.source, torch.zeros_like(batch.source)
 
@@ -46,9 +49,9 @@ def test_new_examples_find_room_on_the_card(home, monkeypatch):
     calls = []
     fill, batch = train.fill, train.Material.batch
 
-    def filled(*args):
+    def filled(*args, **kwargs):
         calls.append("refill")
-        return fill(*args)
+        return fill(*args, **kwargs)
 
     def drawn(*args, **kwargs):
         calls.append("examples")
