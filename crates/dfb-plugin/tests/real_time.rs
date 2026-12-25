@@ -1,5 +1,6 @@
 //! The audio thread never asks for memory, whatever the host hands over and whatever is being set.
 
+use dfb_core::Network;
 use dfb_plugin::{channel::Channel, watch::Watch};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -32,7 +33,8 @@ static ALLOCATOR: Counting = Counting;
 fn a_channel_never_allocates() {
     let weights = include_bytes!("../../dfb-core/tests/data/pair.dfnn");
     let watch = Arc::new(Watch::default());
-    let mut channel = Channel::new(96_000.0, weights, watch.clone()).unwrap();
+    let net = Network::load(weights).unwrap();
+    let mut channel = Channel::new(96_000.0, net, watch.clone()).unwrap();
     let mut sound = vec![0.0f32; 5_000];
     let before = CALLS.with(Cell::get);
     for k in 0..400usize {

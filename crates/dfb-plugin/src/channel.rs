@@ -2,7 +2,7 @@
 
 use crate::{steps::Steps, watch::Watch};
 use dfb_core::{Canceller, Fault, Network};
-use std::{error::Error, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 
 /// The rate the network was trained at. At twice that rate its window and its step have twice the samples.
 const RATE: u32 = 48_000;
@@ -12,6 +12,10 @@ pub fn lower(db: f32) -> f32 {
     10f32.powf(-db / 20.0)
 }
 
+fn energy(sound: &[f32]) -> f32 {
+    sound.iter().map(|s| s * s).sum()
+}
+
 pub struct Channel {
     steps: Steps,
     canceller: Canceller<Network>,
@@ -19,16 +23,12 @@ pub struct Channel {
 }
 
 impl Channel {
-    pub fn new(rate: f32, weights: &[u8], watch: Arc<Watch>) -> Result<Self, Box<dyn Error>> {
+    pub fn new(rate: f32, net: Network, watch: Arc<Watch>) -> Result<Self, String> {
         let times = match rate as u32 {
             RATE => 1,
             r if r == 2 * RATE => 2,
-            _ => return Err(format!("it works at 48 and 96 kHz, not at {rate} Hz").into()),
+            _ => return Err(format!("it works at 48 and 96 kHz, not at {rate} Hz")),
         };
-        let net = Network::load(weights)?;
-        if !net.hears_return() {
-            return Err("this network does not hear the return".into());
-        }
         let (window, hop) = net.window();
         let mut canceller = Canceller::new(times * window, times * hop, net);
         canceller.cut_howls(true);
@@ -63,8 +63,13 @@ impl Channel {
         let (canceller, watch) = (&mut self.canceller, &self.watch);
         self.steps.run(sound, |step| {
             let start = Instant::now();
+            let mic = energy(step);
             if canceller.process_hop(step) != Fault::None {
                 watch.fault();
+            }
+            watch.levels(mic, energy(canceller.back()), energy(step));
+            if let Some(hz) = canceller.caught() {
+                watch.howl(hz);
             }
             watch.step(start.elapsed());
         });
@@ -85,7 +90,8 @@ mod tests {
 
     fn channel(rate: f32) -> (Channel, Arc<Watch>) {
         let watch = Arc::new(Watch::default());
-        (Channel::new(rate, WEIGHTS, watch.clone()).unwrap(), watch)
+        let net = Network::load(WEIGHTS).unwrap();
+        (Channel::new(rate, net, watch.clone()).unwrap(), watch)
     }
 
     /// A tone with overtones that gets louder and quieter.
@@ -186,10 +192,24 @@ mod tests {
         assert!(r.longest_ms > 0.0);
     }
 
+    /// Switched off it goes out 12 dB lower, and nothing comes back from nowhere.
+    #[test]
+    fn the_levels_are_counted() {
+        let (mut channel, watch) = channel(96_000.0);
+        channel.set(1.0, true, 12.0);
+        for block in sound(96_000.0, 2.0).chunks_mut(256) {
+            channel.run(block);
+        }
+        let r = watch.read();
+        assert!((r.out_db.unwrap() + 12.0).abs() < 0.1, "{r}");
+        assert!(r.back_db.unwrap() < -10.0, "{r}");
+    }
+
     #[test]
     fn a_rate_it_does_not_know_is_refused() {
         for rate in [44_100.0, 88_200.0, 192_000.0] {
-            assert!(Channel::new(rate, WEIGHTS, Arc::default()).is_err());
+            let net = Network::load(WEIGHTS).unwrap();
+            assert!(Channel::new(rate, net, Arc::default()).is_err());
         }
     }
 }

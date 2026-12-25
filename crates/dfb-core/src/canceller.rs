@@ -447,6 +447,16 @@ impl<G: PairGain> Canceller<G> {
         self.howls = on.then(|| HowlFilter::new(self.back.len()));
     }
 
+    /// The frequency (Hz) of a howl that the last step has made sure of.
+    pub fn caught(&self) -> Option<f32> {
+        self.howls.as_ref().and_then(HowlFilter::caught)
+    }
+
+    /// What it expected in the last step to come back from the hall.
+    pub fn back(&self) -> &[f32] {
+        &self.back
+    }
+
     /// Moves everything that goes out by `hz`; 0 for not at all.
     pub fn shift(&mut self, hz: f32) {
         self.shift = (hz != 0.0).then(|| Shift::new(hz, self.back.len()));
@@ -897,6 +907,7 @@ mod tests {
             let (turn, slow) = (std::f32::consts::TAU * 1000.0 / 48_000.0, 0.99f32);
             let size = 1.4 * (1.0 - slow) * 2.0 * turn.sin();
             let mut last = [0.0; 2];
+            let mut caught = Vec::new();
             let heard: Vec<f32> = voice
                 .as_chunks::<64>()
                 .0
@@ -911,14 +922,27 @@ mod tests {
                     });
                     let mic = block;
                     c.process_hop(&mut block);
+                    caught.extend(c.caught());
                     hall.extend(block.map(|x| x.clamp(-0.3, 0.3)));
                     mic
                 })
                 .collect();
             let end = &heard[5 * 48_000..];
-            10.0 * (power(end) / end.len() as f32).log10()
+            // What it expects to come back is what it has learned from the cut.
+            let expected = 10.0 * (power(c.back()) / power(&heard[heard.len() - 64..])).log10();
+            (
+                10.0 * (power(end) / end.len() as f32).log10(),
+                caught,
+                expected,
+            )
         };
-        let (without, with) = (run(false), run(true));
+        let ((without, none, _), (with, caught, expected)) = (run(false), run(true));
+        assert!(none.is_empty(), "{none:?}");
+        assert!(
+            !caught.is_empty() && caught.iter().all(|hz| (700.0..1300.0).contains(hz)),
+            "{caught:?}"
+        );
+        assert!((-20.0..10.0).contains(&expected), "{expected} dB come back");
         assert!(without > -25.0, "it does not ring: {without} dB");
         assert!(
             with < without - 30.0,

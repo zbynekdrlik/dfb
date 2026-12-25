@@ -1,5 +1,5 @@
-//! What the plug-in counts while it runs: the blocks it is given and how long each step takes. The audio thread
-//! writes without a lock, anybody may read.
+//! What the plug-in counts while it runs: the blocks it is given, how long each step takes, how much comes back
+//! from the hall and what rings. The audio thread writes without a lock, anybody may read.
 
 use std::{
     fmt,
@@ -16,12 +16,23 @@ const LIMIT: Duration = Duration::from_nanos(64 * 1_000_000_000 / 48_000);
 /// Sizes of blocks that are told apart. The last place holds everything larger.
 const SIZES: usize = 4097;
 
+/// Howls within so many hertz are told apart no more, up to the highest frequency there is.
+const HERTZ: usize = 10;
+const HIGHEST: usize = 24_000;
+/// Energy is counted in whole parts of this size. One step counts at most as if it were 20 dB over full level:
+/// ten seconds of that still fit.
+const UNIT: f32 = 1.0 / (1u64 << 36) as f32;
+const MOST: f32 = 1e4;
+
 pub struct Watch {
     times: Vec<AtomicU32>,
     longest_ns: AtomicU64,
     over: AtomicU32,
     sizes: Vec<AtomicU32>,
     faults: AtomicU32,
+    /// Energy of the microphone, of what is expected to come back, and of what goes out.
+    levels: [AtomicU64; 3],
+    howls: Vec<AtomicU32>,
 }
 
 impl Default for Watch {
@@ -33,6 +44,8 @@ impl Default for Watch {
             over: AtomicU32::new(0),
             sizes: zeros(SIZES),
             faults: AtomicU32::new(0),
+            levels: Default::default(),
+            howls: zeros(HIGHEST / HERTZ + 1),
         }
     }
 }
@@ -53,6 +66,20 @@ impl Watch {
         self.faults.fetch_add(1, Relaxed);
     }
 
+    /// The energy of one step: at the microphone, expected to come back from the hall, going out.
+    pub fn levels(&self, mic: f32, back: f32, out: f32) {
+        for (sum, energy) in self.levels.iter().zip([mic, back, out]) {
+            if energy.is_finite() {
+                sum.fetch_add((energy.min(MOST) / UNIT) as u64, Relaxed);
+            }
+        }
+    }
+
+    pub fn howl(&self, hz: f32) {
+        let class = (hz / HERTZ as f32).round() as usize;
+        self.howls[class.min(HIGHEST / HERTZ)].fetch_add(1, Relaxed);
+    }
+
     /// What has been counted since the last time this was asked for. Counted from the start, a dropout in the
     /// second hour would drown in the steps of the first one.
     pub fn read(&self) -> Report {
@@ -68,6 +95,8 @@ impl Watch {
             });
             class.map_or(0.0, |k| ((k + 1) * CLASS_US) as f32 / 1000.0)
         };
+        let [mic, back, out] = (self.levels.each_ref()).map(|sum| sum.swap(0, Relaxed) as f32);
+        let against = |part: f32| (mic > 0.0 && part > 0.0).then(|| 10.0 * (part / mic).log10());
         Report {
             steps,
             median_ms: under(0.5),
@@ -79,6 +108,12 @@ impl Watch {
                 .filter(|(_, c)| *c > 0)
                 .collect(),
             faults: self.faults.swap(0, Relaxed),
+            back_db: against(back),
+            out_db: against(out),
+            howls: (self.howls.iter().enumerate())
+                .map(|(class, c)| (class * HERTZ, c.swap(0, Relaxed)))
+                .filter(|(_, c)| *c > 0)
+                .collect(),
         }
     }
 }
@@ -95,15 +130,37 @@ pub struct Report {
     /// Size of a block and how often it came.
     pub sizes: Vec<(usize, u32)>,
     pub faults: u32,
+    /// What is expected to come back from the hall, and what goes out, against the microphone. The nearer the
+    /// first comes to 0, the nearer the loop is to ringing.
+    pub back_db: Option<f32>,
+    pub out_db: Option<f32>,
+    /// Frequency of a howl and how often it was cut.
+    pub howls: Vec<(usize, u32)>,
 }
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "{} steps: median {:.3} ms, 99.9 % under {:.3} ms, longest {:.3} ms, {} over the limit; faults {}; blocks",
+            "{} steps: median {:.3} ms, 99.9 % under {:.3} ms, longest {:.3} ms, {} over the limit; faults {}; ",
             self.steps, self.median_ms, self.most_ms, self.longest_ms, self.over, self.faults
         )?;
+        let level = |name, db: Option<f32>| db.map(|db| format!("{name} {db:.1} dB"));
+        let rang = (self.howls.iter()).fold(String::new(), |all, (hz, n)| {
+            all + &format!(" {hz} Hz x{n}")
+        });
+        let sound: Vec<String> = [
+            level("back", self.back_db),
+            level("out", self.out_db),
+            (!rang.is_empty()).then(|| format!("howls{rang}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !sound.is_empty() {
+            write!(f, "{}; ", sound.join(", "))?;
+        }
+        write!(f, "blocks")?;
         for (size, times) in &self.sizes {
             write!(f, " {size}x{times}")?;
         }
@@ -164,6 +221,45 @@ mod tests {
         assert!(r.to_string().contains("1000 over the limit"), "{r}");
         assert_eq!(r.sizes, [(64, 1)]);
         assert_eq!(watch.read().steps, 0);
+    }
+
+    /// Against what the microphone hears: what comes back from the hall, and what is left of it all.
+    #[test]
+    fn it_says_how_much_comes_back_how_much_goes_out_and_what_rang() {
+        let watch = Watch::default();
+        for _ in 0..7_500 {
+            watch.levels(1.0, 0.1, 0.5);
+        }
+        for hz in [2_930.0, 1_000.4, 2_930.2] {
+            watch.howl(hz);
+        }
+        let r = watch.read();
+        assert!((r.back_db.unwrap() + 10.0).abs() < 0.01, "{r:?}");
+        assert!((r.out_db.unwrap() + 3.01).abs() < 0.01, "{r:?}");
+        assert_eq!(r.howls, [(1_000, 1), (2_930, 2)]);
+        let text = r.to_string();
+        assert!(
+            text.contains("; back -10.0 dB, out -3.0 dB, howls 1000 Hz x1 2930 Hz x2;"),
+            "{text}"
+        );
+        let next = watch.read();
+        assert_eq!((next.back_db, next.howls.len()), (None, 0));
+        assert!(!next.to_string().contains("back"), "{next}");
+    }
+
+    /// The quietest pause and the loudest howl count, a broken number does not.
+    #[test]
+    fn levels_of_any_size_are_counted() {
+        for size in [1e-6, 128.0] {
+            let watch = Watch::default();
+            watch.levels(f32::NAN, f32::INFINITY, -1.0);
+            for _ in 0..7_500 {
+                watch.levels(size, 0.01 * size, size);
+            }
+            let r = watch.read();
+            assert!((r.back_db.unwrap() + 20.0).abs() < 0.1, "{size}: {r:?}");
+            assert!(r.out_db.unwrap().abs() < 0.1, "{size}: {r:?}");
+        }
     }
 
     #[test]

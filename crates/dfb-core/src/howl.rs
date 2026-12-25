@@ -30,6 +30,8 @@ const A_LITTLE: f32 = 1.5;
 /// gets this much louder, dB.
 const REST: [u32; 2] = [94, 470];
 const LOUDER: f32 = 6.0;
+/// Steps of 1.33 ms in a second.
+const STEPS: f32 = 750.0;
 /// Looks for which a howl stays cut, 1 s, twice as long each time it comes back, up to 8 s.
 const CUT: u32 = 47;
 /// Looks after which a place is forgotten, 10 s.
@@ -174,6 +176,8 @@ pub struct HowlFilter {
     places: Vec<Place>,
     suspects: Vec<Suspect>,
     old: Vec<Suspect>,
+    /// Place of the howl that the last step was sure of.
+    caught: Option<usize>,
 }
 
 impl HowlFilter {
@@ -187,12 +191,18 @@ impl HowlFilter {
             places: Vec::with_capacity(PLACES),
             suspects: Vec::with_capacity(PLACES),
             old: Vec::with_capacity(PLACES),
+            caught: None,
         }
     }
 
     /// Cuts that are in the sound now.
     pub fn active(&self) -> usize {
         self.cuts.len()
+    }
+
+    /// The frequency (Hz) of a howl when the last step has made sure that it is one.
+    pub fn caught(&self) -> Option<f32> {
+        self.caught.map(|bin| bin as f32 * STEPS / SIZE as f32)
     }
 
     /// One step: what the microphone heard, and what is about to go out, in place.
@@ -203,6 +213,7 @@ impl HowlFilter {
         self.mic.hear(mic);
         // After the cuts, so a tone that one cut does not end gets a second one.
         self.out.hear(out);
+        self.caught = None;
         self.fresh += 1;
         if self.fresh == EVERY {
             self.fresh = 0;
@@ -220,7 +231,7 @@ impl HowlFilter {
             p.left -= 1;
         }
         self.places.retain(|p| p.left > 0);
-        let (mic, places) = (&self.mic, &mut self.places);
+        let (mic, places, caught) = (&self.mic, &mut self.places, &mut self.caught);
         self.cuts.retain_mut(|cut| {
             cut.age += 1;
             if let Some(left) = &mut cut.left {
@@ -257,6 +268,7 @@ impl HowlFilter {
                 (p.notes, p.howls, p.rest) = (0, p.howls + 1, 0);
                 p.left = stays + FORGET;
                 cut.left = Some(stays);
+                *caught = Some(cut.bin);
             } else {
                 p.rest = REST[p.notes.min(1)];
                 p.notes += 1;
@@ -303,6 +315,7 @@ impl HowlFilter {
         self.mic.past.fill(0.0);
         self.out.past.fill(0.0);
         self.fresh = 0;
+        self.caught = None;
         self.cuts.clear();
         self.places.clear();
         self.suspects.clear();
@@ -428,6 +441,35 @@ mod tests {
         assert!(
             heard[5 * RATE..] == sent[5 * RATE..],
             "changed after the test"
+        );
+    }
+
+    /// Whoever asks after every step learns of each howl once, and never of a note.
+    #[test]
+    fn it_says_which_howl_it_caught() {
+        let caught = |voice: &[f32], gain: f32| -> Vec<f32> {
+            let mut filter = HowlFilter::new(HOP);
+            let (mut hall, mut add) = (hall(gain, 0.999), vec![0.0; HOP]);
+            let steps = voice.as_chunks::<HOP>().0.iter();
+            steps
+                .filter_map(|v| {
+                    let mic: Vec<f32> = v.iter().zip(&add).map(|(v, a)| v + a).collect();
+                    let mut out = mic.clone();
+                    filter.process(&mic, &mut out);
+                    add = hall(&out);
+                    filter.caught()
+                })
+                .collect()
+        };
+        let howls = caught(&noise(1e-3, 3 * RATE), 1.3);
+        assert!((1..=4).contains(&howls.len()), "{howls:?}");
+        assert!(
+            howls.iter().all(|hz| (hz - 1000.0).abs() < 12.0),
+            "{howls:?}"
+        );
+        assert!(
+            caught(&tone(660.0, 0.1, 3 * RATE), 0.0).is_empty(),
+            "a note"
         );
     }
 

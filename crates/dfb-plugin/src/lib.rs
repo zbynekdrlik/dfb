@@ -5,15 +5,13 @@ pub mod channel;
 pub mod log;
 pub mod steps;
 pub mod watch;
+pub mod weights;
 
 use channel::{Channel, lower};
 use log::Log;
 use nice_plug::prelude::*;
 use std::{path::Path, sync::Arc};
 use watch::Watch;
-
-/// Trained on public voices only, see `models/README.md`.
-const WEIGHTS: &[u8] = include_bytes!("../../../models/voice.dfnn");
 
 #[derive(Default)]
 pub struct Dfb {
@@ -72,8 +70,9 @@ impl Dfb {
         (self.log, self.channel) = (None, None);
         self.mono = vec![0.0; most];
         let version = Self::VERSION;
-        let mut about = format!("dfb {version} at {rate} Hz, blocks up to {most}");
-        match Channel::new(rate, WEIGHTS, watch.clone()) {
+        let (net, which) = weights::network(folder);
+        let mut about = format!("dfb {version} at {rate} Hz, blocks up to {most}, {which}");
+        match Channel::new(rate, net, watch.clone()) {
             Ok(channel) => self.channel = Some(channel),
             Err(e) => {
                 about += &format!("; NOTHING IS FILTERED, the microphone goes through lower: {e}")
@@ -210,7 +209,8 @@ mod tests {
             .map(|(l, r)| 0.5 * (l + r))
             .collect();
         let mut alone = vec![mean.clone()];
-        let mut channel = Channel::new(48_000.0, WEIGHTS, Arc::default()).unwrap();
+        let net = weights::network(None).0;
+        let mut channel = Channel::new(48_000.0, net, Arc::default()).unwrap();
         mean.chunks_mut(256).for_each(|b| channel.run(b));
         let mut track = vec![left, right];
         for sides in [&mut track, &mut alone] {
