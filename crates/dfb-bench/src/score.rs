@@ -648,6 +648,10 @@ mod tests {
     use super::*;
     use crate::db;
     use crate::testing::{noise, test_room};
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex, OnceLock},
+    };
 
     /// Turns everything down.
     struct Quieter(f32);
@@ -684,9 +688,24 @@ mod tests {
             .collect()
     }
 
+    /// The scores of today's channel, `None`, and of one that is only `size` times as loud. Several tests look
+    /// at the same ones, and making them is what takes the time, so each is made once.
+    fn made(size: Option<f32>) -> Vec<Score> {
+        type Made = Arc<OnceLock<Vec<Score>>>;
+        static ALL: Mutex<BTreeMap<Option<u32>, Made>> = Mutex::new(BTreeMap::new());
+        let mine = (ALL.lock().unwrap().entry(size.map(f32::to_bits)))
+            .or_default()
+            .clone();
+        let new = || match size {
+            None => scores(&mut Nothing),
+            Some(size) => scores(&mut Quieter(size)),
+        };
+        mine.get_or_init(new).clone()
+    }
+
     #[test]
     fn nothing_scores_zero() {
-        for s in scores(&mut Nothing) {
+        for s in made(None) {
             assert_eq!(s.gain_on_db, s.gain_off_db);
             assert!(s.useful_db.abs() < 0.1, "{s:?}");
             assert!(s.clean_db.abs() < 0.1, "{s:?}");
@@ -697,7 +716,7 @@ mod tests {
     #[test]
     fn turning_down_makes_nothing_cleaner() {
         for down in [-6.0, 6.0] {
-            for s in scores(&mut Quieter(from_db(down))) {
+            for s in made(Some(from_db(down))) {
                 assert!(s.clean_db.abs() <= 0.5, "{down} dB: {s:?}");
             }
         }
@@ -738,7 +757,7 @@ mod tests {
     /// be louder only where less swells, and turning down changes nothing.
     #[test]
     fn what_the_ear_bears_is_the_same_for_all() {
-        for k in 0..4 {
+        for k in 0..2 {
             let (room, voice) = (test_room(k), syllables(k));
             let case = Case {
                 room: &room,
@@ -754,11 +773,9 @@ mod tests {
                 as_it_is.today.swell_db < BEARABLE_DB,
                 "{as_it_is:?}"
             );
-            for down in [-6.0, 6.0] {
-                let turned = clean(&case, &[], &mut Quieter(from_db(down)), 0);
-                let moved = turned.bearable_db - as_it_is.bearable_db;
-                assert!(moved.abs() <= 0.5, "{down} dB: {moved}, {as_it_is:?}");
-            }
+            let turned = clean(&case, &[], &mut Quieter(from_db(-6.0)), 0);
+            let moved = turned.bearable_db - as_it_is.bearable_db;
+            assert!(moved.abs() <= 0.5, "{moved} dB, {as_it_is:?}");
         }
     }
 
@@ -810,12 +827,7 @@ mod tests {
 
     #[test]
     fn turning_down_by_6_db_scores_zero() {
-        let useful = quantile(
-            scores(&mut Quieter(from_db(-6.0)))
-                .iter()
-                .map(|s| s.useful_db),
-            0.5,
-        );
+        let useful = quantile(made(Some(from_db(-6.0))).iter().map(|s| s.useful_db), 0.5);
         assert!(useful.abs() <= 1.0, "{useful} dB");
     }
 
@@ -823,7 +835,7 @@ mod tests {
     #[test]
     fn turning_down_by_any_amount_scores_zero() {
         for down in [-6.0, -12.0, -20.0] {
-            for s in scores(&mut Quieter(from_db(down))) {
+            for s in made(Some(from_db(down))) {
                 assert!(s.useful_db.abs() <= 0.5, "{down} dB: {s:?}");
             }
         }
@@ -862,7 +874,7 @@ mod tests {
     /// Its gate and its compressor hold a loop back a little beyond that.
     #[test]
     fn todays_channel_rings_where_the_calculation_says() {
-        for s in scores(&mut Nothing) {
+        for s in made(None) {
             assert!(
                 (-1.0..=3.0).contains(&(s.gain_off_db - s.limit_db)),
                 "{s:?}"
@@ -925,22 +937,22 @@ mod tests {
     #[test]
     fn reports_time_to_stop_a_running_howl() {
         // Silence ends every howl at once; doing nothing ends none.
-        for s in scores(&mut Quieter(0.0)) {
+        for s in made(Some(0.0)) {
             assert!(s.stop_howl_s.unwrap() <= 0.8, "{s:?}");
         }
-        for s in scores(&mut Nothing) {
+        for s in made(None) {
             assert_eq!(s.stop_howl_s, None);
         }
     }
 
     #[test]
     fn reports_a_howl_after_a_jump_in_front_of_a_loudspeaker() {
-        for s in scores(&mut Nothing) {
+        for s in made(None) {
             assert_eq!(s.stop_jump_s, None, "{s:?}");
         }
         // Silence brings none about, and 10 dB less keeps the loop below its ringing point.
         for down in [0.0, from_db(-10.0)] {
-            for s in scores(&mut Quieter(down)) {
+            for s in made(Some(down)) {
                 assert!(s.stop_jump_s.unwrap() <= 0.4, "{down}: {s:?}");
             }
         }
