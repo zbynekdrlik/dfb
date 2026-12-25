@@ -57,6 +57,8 @@ jobs:
       # The coverage tools are installed for this toolchain, not for the newest one.
       - name: Tests with coverage
         run: nice -n 10 cargo +1.99.1 llvm-cov nextest --workspace --locked --ignore-filename-regex 'main\.rs' --fail-under-lines 90
+      - name: The plug-in in a host
+        run: nice -n 10 crates/dfb-plugin/check.sh
 
   python:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

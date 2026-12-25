@@ -1,0 +1,18 @@
+[package]
+name = "dfb-plugin"
+description = "The voice filter as a VST3 plug-in for one microphone."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dfb-core = { path = "../dfb-core" }
+# Pinned: it is young and looks for a new maintainer. Everything of ours stays outside of it.
+nice-plug = { version = "=0.4.2", default-features = false, features = ["vst3", "unsafe_flush_denormals"] }
+
+[lints]
+workspace = true

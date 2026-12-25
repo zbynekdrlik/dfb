@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dfb-core", "crates/dfb-bench"]
+members = ["crates/dfb-core", "crates/dfb-bench", "crates/dfb-plugin"]
 
 [workspace.package]
 version = "0.1.0"

@@ -12,6 +12,8 @@ A neural network on a microphone channel that lets only the voice through, so th
 |---|---|
 | `crates/dfb-core` | what will ship: windows, network, canceller, fault handling. No allocation while processing |
 | `crates/dfb-bench` | the loop microphone, processing, loudspeaker, room; the score every version is judged by |
+| `crates/dfb-plugin` | the VST3 plug-in around `dfb-core`. Only `lib.rs` knows the framework (`nice-plug`, pinned) |
+| `models/` | the weights that ship, `voice.dfnn`, with how they were made, what they reach and whom to credit |
 | `training/` | rooms, voices, training (Python, PyTorch, `uv`) |
 
 The Rust and the Python side compute the same thing. Three tests hold them together: `crates/dfb-core/tests/parity.rs`, `training/tests/test_loop.py`, `training/tests/test_model.py`. On a busy computer run the Python ones with `OMP_NUM_THREADS=1`; with a thread for every core they take many times longer. After a change of the network's input or shape, make the parity files again: `uv run python -m dfbtrain.export ../crates/dfb-core/tests/data`.
@@ -20,6 +22,8 @@ The Rust and the Python side compute the same thing. Three tests hold them toget
 
 ```bash
 cargo test --workspace                  # Rust
+crates/dfb-plugin/check.sh              # the plug-in in a test host (pluginval)
+cargo build --release -p dfb-plugin --target x86_64-pc-windows-gnu   # dfb_plugin.dll, for Live as dfb.vst3
 cd training && uv run pytest            # Python; builds the benchmark too
 uv run python -m dfbtrain.voices fetch  # then prepare, then clips
 uv run python -m dfbtrain.fetch halls   # and singers; then dfbtrain.measured
@@ -53,4 +57,5 @@ cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/ow
 - **The quality of the network comes first** (owner, 23.12.2026). The training is not made smaller or changed to fit a computer; the computer is freed for it, by agreement with the projects that use it.
 - **Nor is the network kept small for the processor** (owner, 24.12.2026): the best quality at the least delay decides. If a larger network is clearly better, the hardware for it is asked for, a graphics card included. The limits of time per step in the design are for the computer as it is now.
 - The FOH PC is only read until stage 4. Changes in a Live set go through fohmixer.
+- The plug-in writes block sizes, time per step and faults every 10 s to `%LOCALAPPDATA%\dfb` (`DFB_LOG_DIR` elsewhere); a dropout is judged from there. It does not report its delay to the host on purpose.
 - The version is in `Cargo.toml` (`workspace.package`) and `training/pyproject.toml`; both are the same.

@@ -1,0 +1,147 @@
+//! One microphone from the host's blocks to what goes out, without knowing a plug-in framework.
+
+use crate::{steps::Steps, watch::Watch};
+use dfb_core::{Canceller, Fault, Network};
+use std::{error::Error, sync::Arc, time::Instant};
+
+/// The rate the network was trained at. At twice that rate its window and its step have twice the samples.
+const RATE: u32 = 48_000;
+
+pub struct Channel {
+    steps: Steps,
+    canceller: Canceller<Network>,
+    watch: Arc<Watch>,
+}
+
+impl Channel {
+    pub fn new(rate: f32, weights: &[u8], watch: Arc<Watch>) -> Result<Self, Box<dyn Error>> {
+        let times = match rate as u32 {
+            RATE => 1,
+            r if r == 2 * RATE => 2,
+            _ => return Err(format!("it works at 48 and 96 kHz, not at {rate} Hz").into()),
+        };
+        let net = Network::load(weights)?;
+        if !net.hears_return() {
+            return Err("this network does not hear the return".into());
+        }
+        let (window, hop) = net.window();
+        let mut canceller = Canceller::new(times * window, times * hop, net);
+        canceller.cut_howls(true);
+        Ok(Self {
+            steps: Steps::new(times * hop),
+            canceller,
+            watch,
+        })
+    }
+
+    /// Samples from the way in to the way out.
+    pub fn delay(&self) -> usize {
+        self.steps.step() + self.steps.delay()
+    }
+
+    /// `amount` from 0 to 1. Switched off, the microphone goes out `drop_db` lower: at full level it could
+    /// howl, because the gain was raised with the network on.
+    pub fn set(&mut self, amount: f32, off: bool, drop_db: f32) {
+        if off {
+            self.canceller.blend(0.0, 10f32.powf(-drop_db / 20.0));
+        } else {
+            self.canceller.blend(amount, 1.0);
+        }
+    }
+
+    pub fn run(&mut self, sound: &mut [f32]) {
+        self.watch.block(sound.len());
+        let (canceller, watch) = (&mut self.canceller, &self.watch);
+        self.steps.run(sound, |step| {
+            let start = Instant::now();
+            if canceller.process_hop(step) != Fault::None {
+                watch.fault();
+            }
+            watch.step(start.elapsed());
+        });
+    }
+
+    pub fn reset(&mut self) {
+        self.steps.reset();
+        self.canceller.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WEIGHTS: &[u8] = include_bytes!("../../../models/voice.dfnn");
+
+    fn channel(rate: f32) -> (Channel, Arc<Watch>) {
+        let watch = Arc::new(Watch::default());
+        (Channel::new(rate, WEIGHTS, watch.clone()).unwrap(), watch)
+    }
+
+    /// A tone with overtones that gets louder and quieter.
+    fn sound(rate: f32, seconds: f32) -> Vec<f32> {
+        (0..(rate * seconds) as usize)
+            .map(|n| {
+                let t = std::f32::consts::TAU * n as f32 / rate;
+                let tones: f32 = (1..9)
+                    .map(|k| (180.0 * t * k as f32).sin() / k as f32)
+                    .sum();
+                0.05 * tones * (3.0 * t).sin().max(0.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn any_blocks_give_the_same_sound() {
+        for (rate, hop) in [(48_000.0, 64), (96_000.0, 128)] {
+            let sound = sound(rate, 1.0);
+            let run = |size: usize| {
+                let (mut channel, _) = channel(rate);
+                let mut out = sound.clone();
+                for block in out.chunks_mut(size) {
+                    channel.run(block);
+                }
+                (out, channel.delay())
+            };
+            let (whole, delay) = run(2 * hop);
+            assert_eq!(delay, hop);
+            let (odd, late) = run(100);
+            assert_eq!(late, 2 * hop);
+            assert_eq!(odd[hop..], whole[..whole.len() - hop], "{rate} Hz");
+        }
+    }
+
+    #[test]
+    fn switched_off_it_passes_the_microphone_lower() {
+        let (mut channel, _) = channel(96_000.0);
+        channel.set(1.0, true, 12.0);
+        let sound = sound(96_000.0, 1.0);
+        let mut out = sound.clone();
+        for block in out.chunks_mut(256) {
+            channel.run(block);
+        }
+        let drop = 10f32.powf(-12.0 / 20.0);
+        for (o, m) in out[9_600..].iter().zip(&sound[9_600 - 128..]) {
+            assert!((o - drop * m).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn everything_is_counted() {
+        let (mut channel, watch) = channel(48_000.0);
+        channel.run(&mut [0.0; 128]);
+        channel.run(&mut []);
+        channel.run(&mut [f32::NAN; 64]);
+        let r = watch.read();
+        assert_eq!((r.steps, r.faults), (3, 1));
+        assert_eq!(r.sizes, [(0, 1), (64, 1), (128, 1)]);
+        assert!(r.longest_ms > 0.0);
+    }
+
+    #[test]
+    fn a_rate_it_does_not_know_is_refused() {
+        for rate in [44_100.0, 88_200.0, 192_000.0] {
+            assert!(Channel::new(rate, WEIGHTS, Arc::default()).is_err());
+        }
+    }
+}
