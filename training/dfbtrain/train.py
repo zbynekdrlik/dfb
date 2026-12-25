@@ -84,8 +84,10 @@ def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02):
     expected return for a network that hears it.
 
     That difference asks for the right level everywhere, however quiet; it keeps the stage and the pauses
-    as they are. Alone it counts a hiss that nobody hears more than a whistle with every word. So what
-    stands out beside the voice (dB, squared) counts as well, `beside` times."""
+    as they are. Alone it counts a hiss that nobody hears more than a whistle with every word. So what the
+    ear hears of the difference (dB, squared) counts as well, `beside` times. In both directions: a return
+    makes a voice louder in one moment and quieter in the next, and whoever counts only the first turns
+    the voice down."""
     scale = 1 / target.std(1).clamp(min=1e-4)[:, None]
     heard, voice = F.spectra(mic, window), F.spectra(target * scale, window).abs()
     if back is None:
@@ -98,7 +100,7 @@ def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02):
     size = gains * (heard.real**2 + heard.imag**2 + 1e-20).sqrt() * scale[..., None]
     got, want = (size + 1e-6) ** 0.3, (voice + 1e-6) ** 0.3
     weight = torch.where(got < want, lost, 1.0)
-    return (weight * (got - want) ** 2).mean() + beside * (stands_out_db(voice, size) ** 2).mean()
+    return (weight * (got - want) ** 2).mean() + beside * (stands_out_db(voice, size, lost) ** 2).mean()
 
 
 class Pool:

@@ -57,9 +57,10 @@ def hidden_db(voice):
     return _falling(torch.maximum(up, down), AFTER_DB * EVERY, 1).maximum(loud[:, None, None] + FLOOR_DB)
 
 
-def stands_out_db(voice, got):
-    """How far more than the voice stands out in every look and band, dB; zero where the voice hides it
-    all. Both are the sizes of the spectra of all steps, (batch, steps, bins)."""
+def stands_out_db(voice, got, lost=0.0):
+    """How far the difference to the voice stands out in every look and band, dB; zero where the voice
+    hides it all. Both are the sizes of the spectra of all steps, (batch, steps, bins). What is missing of
+    the voice counts `lost` times as much as what is too much, by itself not at all."""
     voice, got = voice[:, ::EVERY], got[:, ::EVERY]
-    added = _in_bands((got - voice).clamp(min=0) ** 2)
-    return 10 / math.log(10) * torch.log1p(added / 10 ** (hidden_db(voice) / 10))
+    power = _in_bands(torch.where(got < voice, lost, 1.0) * (got - voice) ** 2)
+    return 10 / math.log(10) * torch.log1p(power / 10 ** (hidden_db(voice) / 10))
