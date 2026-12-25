@@ -193,8 +193,9 @@ def test_lost_voice_costs_more_than_left_noise():
         def forward(self, power):
             return torch.full_like(power, self.gain)
 
-    down = train.loss_of(Fixed(0.5), x, x, window)
-    up = train.loss_of(Fixed(1.0), x, x * 0.5, window)
+    # Of the part that asks for the right level. Sound as loud as the voice beside it costs more by ear.
+    down = train.loss_of(Fixed(0.5), x, x, window, beside=0)
+    up = train.loss_of(Fixed(1.0), x, x * 0.5, window, beside=0)
     assert train.loss_of(Fixed(1.0), x, x, window) < 1e-8
     assert down > 1.2 * up
 
