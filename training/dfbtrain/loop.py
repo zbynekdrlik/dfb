@@ -99,10 +99,11 @@ class Channel:
 
 
 @torch.no_grad()
-def run(source, setting, net=None, stays=None, guided=False):
+def run(source, setting, net=None, stays=None, guided=False, halls=None):
     """The microphone, (batch, samples), with `net` or nothing in the channel, and the return a
     canceller expected in it. The canceller is there with `stays`, one value for each loop;
-    `guided` lets it learn only from what the network took away."""
+    `guided` lets it learn only from what the network took away. With `halls` it begins with what is
+    learned there and leaves there what it has learned."""
     batch, samples = source.shape
     hop, device = F.HOP, source.device
     steps = samples // hop
@@ -122,6 +123,8 @@ def run(source, setting, net=None, stays=None, guided=False):
     reach = torch.arange(-hop, hop, device=device)[None] + longest - setting.delay[:, None]
     process = Streaming(net, batch, device) if net is not None else _nothing
     canceller = Canceller(process, stays, guided, setting.shift) if stays is not None else None
+    if halls is not None and halls.learned is not None:
+        canceller.go_on(halls.learned)
     process = canceller or process
     channel = Channel(setting.channel_db)
     ramp = torch.linspace(0, 1, steps, device=device)[:, None]
@@ -144,4 +147,6 @@ def run(source, setting, net=None, stays=None, guided=False):
         if canceller is not None:
             expected[:, at : at + hop] = canceller.back
         speaker[:, longest + at : longest + at + hop] = torch.tanh(out * gains[k, :, None])
+    if halls is not None:
+        halls.learned = [x.cpu() for x in canceller.learned()]
     return mic, expected

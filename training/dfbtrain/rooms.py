@@ -130,13 +130,15 @@ def write_bank(path, made, count):
 
 def read_bank(path):
     """All rooms of a bank, shape (count, 2, taps)."""
-    data = Path(path).read_bytes()
-    if data[:5] != MAGIC:
+    with open(path, "rb") as f:
+        head = f.read(21)
+    if head[:5] != MAGIC:
         raise ValueError(f"{path} is not a room bank")
-    rate, count, taps, places = struct.unpack("<4I", data[5:21])
+    rate, count, taps, places = struct.unpack("<4I", head[5:])
     if rate != RATE:
         raise ValueError(f"{path} has the rate {rate}")
-    return np.frombuffer(data, "<f4", offset=21).reshape(count, places, taps)
+    # Only what is used comes into the memory, which others need as well.
+    return np.memmap(path, "<f4", "r", 21, (count, places, taps))
 
 
 if __name__ == "__main__":

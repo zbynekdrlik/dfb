@@ -29,6 +29,7 @@ import torch
 
 from dfbtrain import export, loop, mix
 from dfbtrain import features as F
+from dfbtrain.canceller import OPEN
 from dfbtrain.mix import SAMPLES, Material
 from dfbtrain.model import VoiceNet
 from dfbtrain.swell import stands_out_db
@@ -72,6 +73,9 @@ PAIR = {
 }
 #: How far the canceller trusts the way to stay, from quick to slow.
 STAYS = (0.99, 0.9995)
+#: Share of the loops that go on in the next refill, and how far the gain is moved in it at most, dB.
+#: A quarter begins anew, so a canceller has heard its hall for 16 s in the mean.
+GOES_ON, FADER = 0.75, 4.0
 #: Loops made at once, and the steps between two refills. A step of 64 samples takes the GPU about
 #: the same time for 64 loops and for 512.
 LOOPS, REFILL = 512, 64
@@ -132,7 +136,45 @@ class Pool:
         return [x[pick].to(device, non_blocking=True).float() * s for x, s in zip(self.kept, sizes)]
 
 
-def heard(batch, kind, net):
+class Halls:
+    """The loops of the refill before. Most of them go on in the next one: the same hall, the microphone
+    where it was, and what the canceller has learned there, right or wrong, but another voice. In a
+    service it has listened for minutes; an example lasts four seconds."""
+
+    def __init__(self, seed=0):
+        self.dice = torch.Generator().manual_seed(seed)
+        self.order = self.setting = self.learned = None
+
+    def go_on(self, new, lowest, highest):
+        """`new` with the halls of the loops that go on in place of its own. `lowest` and `highest`
+        (batch): the gains at which each loop may end."""
+        old, self.setting = self.setting, new
+        if old is None or self.learned is None:
+            return new
+        n = len(new.delay)
+        same = torch.rand(n, generator=self.dice) < GOES_ON
+        # Where the microphone came to, and as the other place the one it came from.
+        old_rooms, walk = old.rooms.cpu(), old.walk.cpu()[:, None]
+        here, there = old_rooms[:, 0], old_rooms[:, 1]
+        end = here + walk * (there - here)
+        places = torch.stack([end, torch.where(walk > 0, here, there)], 1)
+        step = torch.rand(n, generator=self.dice) * 2 * FADER - FADER
+        gain = old.gain_db.cpu()[:, 1]
+        gains = torch.stack([gain, (gain + step).clamp(lowest, highest)], 1)
+        kept = {"rooms": places, "delay": old.delay, "gain_db": gains, "shift": old.shift}
+        for name, x in kept.items():
+            value = getattr(new, name)
+            where = same.view(-1, *[1] * (value.dim() - 1)).to(value.device)
+            setattr(new, name, torch.where(where, x.to(value), value))
+        begin = [torch.zeros(()), torch.tensor(OPEN), torch.zeros(())]
+        self.learned = [
+            torch.where(same.view(-1, *[1] * (x.dim() - 1)), x, b.to(x.dtype))
+            for x, b in zip(self.learned, begin)
+        ]
+        return new
+
+
+def heard(batch, kind, net, halls=None):
     """What the network hears in the loops of a batch: the microphone and the expected return. A
     network with one input gets the microphone without that return, and zeros."""
     stays = None
@@ -142,14 +184,16 @@ def heard(batch, kind, net):
         stays = 1 - torch.exp(torch.linspace(slow, quick, len(batch.source), device=batch.source.device))
     # Only a network that decides itself what to trust may teach the canceller.
     pair = net.inputs == 2
-    mic, back = loop.run(batch.source, batch.setting, net if kind.net else None, stays, guided=pair)
+    inside = net if kind.net else None
+    mic, back = loop.run(batch.source, batch.setting, inside, stays, guided=pair, halls=halls)
     return (mic, back) if pair else (mic - back, torch.zeros_like(back))
 
 
-def fill(pool, material, net, n, *kinds):
+def fill(pool, material, net, n, *kinds, halls=None):
     """`n` new examples, each kind in its share. They run at once, so all of these kinds have the
     network and the canceller alike. A pool that gets one kind at a time holds only a few draws: it
-    often lacks a kind, and the network forgets it until the next one."""
+    often lacks a kind, and the network forgets it until the next one. With `halls` most of them go
+    on where the last ones ended, which needs the same `n` and kinds every time."""
     if len({(k.net, k.canceller) for k in kinds}) != 1:
         raise ValueError("these kinds cannot run at once")
     whole = sum(k.share for k in kinds)
@@ -160,8 +204,17 @@ def fill(pool, material, net, n, *kinds):
     torch.cuda.empty_cache()
     batches = [material.batch(c, k.gain_db, k.sung) for c, k in zip(counts, kinds) if c]
     # The place in a batch decides how quickly the canceller of a loop forgets.
-    b = batches[0] if len(batches) == 1 else mix.join(batches, torch.randperm(n))
-    mic, back = heard(b, kinds[0], net)
+    order = torch.randperm(n)
+    if halls is None:
+        b = batches[0] if len(batches) == 1 else mix.join(batches, order)
+        mic, back = heard(b, kinds[0], net)
+    else:
+        # A loop that goes on keeps its place, and with it how quickly it forgets.
+        halls.order = order if halls.order is None else halls.order
+        b = mix.join(batches, halls.order)
+        ends = torch.tensor([k.gain_db for c, k in zip(counts, kinds) for _ in range(c)])[halls.order]
+        b.setting = halls.go_on(b.setting, *ends.T)
+        mic, back = heard(b, kinds[0], net, halls)
     pool.add(mic, b.source, back)
 
 
@@ -207,6 +260,7 @@ def main(argv=None):
     ap.add_argument("--every", type=int, default=1000, help="steps between checks and checkpoints")
     ap.add_argument("--minutes", type=float, default=math.inf, help="time after which the run ends itself")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--new-halls", action="store_true", help="every loop begins in a hall it does not know")
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--alone", action="store_true", help="no canceller in any loop")
     only.add_argument("--return", dest="pair", action="store_true", help="hears the expected return too")
@@ -233,6 +287,7 @@ def main(argv=None):
 
     material, checks = make("train", args.seed), make("valid", 1)
     pool, held = Pool(args.pool), {}
+    halls = Halls(args.seed) if args.pair and args.inside == 0 and not args.new_halls else None
     for name, kind in kinds.items():
         held[name] = checks.batch(min(64, args.loops), kind.gain_db)
     net = export.unpack(args.init.read_bytes())[0] if args.init else VoiceNet(args.hidden, 1 + args.pair)
@@ -267,7 +322,7 @@ def main(argv=None):
     # After the checkpoint is read: loops around an untrained network would teach it mistakes again.
     started = time.time()
     while pool.filled < min(2 * args.loops, args.pool):
-        fill(pool, material, steady, args.loops, *kinds_at(done + 1))
+        fill(pool, material, steady, args.loops, *kinds_at(done + 1), halls=halls)
     print(f"pool of {pool.filled} after {time.time() - started:.0f} s", flush=True)
     if not args.init and not saved.exists():
         input_statistics(net, pool, window, device)
@@ -281,7 +336,7 @@ def main(argv=None):
 
     for step in range(done + 1, args.steps + 1):
         if step % REFILL == 0:
-            fill(pool, material, steady, args.loops, *kinds_at(step))
+            fill(pool, material, steady, args.loops, *kinds_at(step), halls=halls)
         mic, target, back = pool.draw(args.batch, device)
         loss = loss_of(net, mic, target, window, args.lost, back if args.pair else None, args.beside)
         for group in optimiser.param_groups:

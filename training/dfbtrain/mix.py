@@ -191,7 +191,7 @@ class Material:
         share = np.array([SHARES[k] for k in self.kinds])
         self.share = share / share.sum()
         banks = [bank] if isinstance(bank, str | Path) else bank
-        self.rooms = np.concatenate([rooms.read_bank(b) for b in banks])
+        self.rooms = [room for b in banks for room in rooms.read_bank(b)]
 
     def _voice(self, sung=None):
         """`sung`: the share of singing among the recorded voices, else as in `SHARES`."""
@@ -241,7 +241,7 @@ class Material:
             source=source,
             voice=voice,
             setting=loop.Setting(
-                rooms=torch.tensor(self.rooms[chosen], device=self.device),
+                rooms=torch.tensor(np.stack([self.rooms[k] for k in chosen]), device=self.device),
                 delay=self.behind.uniform(n, 192, 1200).long(),
                 gain_db=torch.stack([end - rise, end], 1),
                 walk=walk,

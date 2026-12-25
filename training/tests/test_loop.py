@@ -1,5 +1,6 @@
 import os
 import subprocess
+import types
 from pathlib import Path
 
 import numpy as np
@@ -85,6 +86,24 @@ def test_a_prediction_that_makes_it_worse_starts_again_and_the_others_go_on():
     way = canceller.way.abs().amax((1, 2))
     assert way[0] > 1e-4, "it had no reason to start again"
     assert way[1] < 0.1, "it goes on with a way that is wrong"
+
+
+def test_what_was_learned_of_a_hall_goes_on():
+    """A new voice in the same hall: the return is known from the first second."""
+    bank = np.stack([rooms.make_room(np.random.default_rng(k)) for k in (4, 5)]).astype(np.float32)
+    where = setting(bank, [-2.0, -2.0], [500, 700])
+    random = torch.Generator().manual_seed(0)
+    halls = types.SimpleNamespace(learned=None)
+
+    def known():
+        """How much alike the expected and the real return are in the first quarter of a second."""
+        x = torch.randn(2, 4 * F.RATE, generator=random) * 0.01
+        mic, back = loop.run(x, where, None, torch.full((2,), 0.9995), halls=halls)
+        first = slice(0, F.RATE // 4)
+        return torch.nn.functional.cosine_similarity((mic - x)[:, first], back[:, first])
+
+    new, later = known(), known()
+    assert (new < 0.25).all() and (later > new + 0.25).all(), (new, later)
 
 
 def test_a_loop_above_the_limit_howls_and_one_below_does_not():

@@ -66,6 +66,16 @@ class Canceller:
         self.after = torch.zeros(batch, device=device)
         self.count = 0
 
+    def learned(self):
+        """What it knows of the way, for another one that goes on in the same hall."""
+        return self.way, self.doubt, self.rest
+
+    def go_on(self, learned):
+        """Begins with what another one has learned, as after a break in the sound."""
+        self.way, self.doubt, self.rest = (x.to(self.way.device) for x in learned)
+        for _ in range(2):
+            self._use()
+
     def _back(self):
         """What is expected to return in this step. Nothing returns sooner than one step."""
         slot = self.steps - 1 - self.count % self.steps
