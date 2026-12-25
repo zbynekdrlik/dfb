@@ -227,6 +227,32 @@ def test_a_whistle_with_every_word_costs_more_than_a_hiss_nobody_hears():
     assert cost(tone, -12) > cost(tone, -24) > cost(tone, -36)
 
 
+def test_a_weak_return_is_no_reason_to_turn_the_voice_down():
+    """A return makes some moments of the voice louder and others quieter. Counting only what is too much
+    asks for less voice, and a network that learned from it took 1.5 dB from singers without any loop."""
+    window = torch.tensor(F.windows()[0], dtype=torch.float32)
+    random = torch.Generator().manual_seed(0)
+    t = torch.arange(96_000) / F.RATE
+    word = ((t % 0.6) < 0.4).float()
+    turn = 2 * torch.pi * torch.cumsum(140 * (1 + 0.05 * torch.sin(3 * t)), 0) / F.RATE
+    voice = (word * sum(torch.sin(h * turn) / h for h in range(1, 40)) * 0.05)[None]
+    hall = torch.randn(9_600, generator=random) * torch.exp(-torch.arange(9_600) / 3_000)
+    hall[:1_500] = 0
+    back = torch.fft.irfft(torch.fft.rfft(voice, 1 << 17) * torch.fft.rfft(hall, 1 << 17))[:, :96_000]
+    mic = voice + back * voice.std() * 10 ** (-15 / 20) / back.std()
+
+    class Even(torch.nn.Module):
+        def __init__(self, db):
+            super().__init__()
+            self.gain = 10 ** (db / 20)
+
+        def forward(self, power):
+            return torch.full_like(power, self.gain)
+
+    cost = {db: train.loss_of(Even(db), mic, voice, window, 3.0).item() for db in (-3, -2, -1.5, -1, -0.5, 0)}
+    assert min(cost, key=cost.get) >= -0.5, cost
+
+
 def test_pool_keeps_quiet_voices_precise():
     pool = train.Pool(4)
     x = torch.randn(3, mix.SAMPLES) * 1e-4
