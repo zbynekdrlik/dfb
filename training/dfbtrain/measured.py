@@ -3,7 +3,8 @@
 `collect` takes one omnidirectional (or single) capsule of each published response. `bank` makes
 rooms from them: two neighbouring places of the same loudspeaker, with the colour of a PA, a
 microphone that stands beside or behind it, and a reverberation that may be a little shorter than
-measured. No hall is in more than one part.
+measured. With `front` the microphone stands in front of the loudspeaker instead, as our preacher does:
+most of the sound comes straight. No hall is in more than one part.
 """
 
 import argparse
@@ -22,6 +23,9 @@ from dfbtrain.rooms import RATE, TAPS
 
 HOME = Path.home() / "data" / "dfb"
 BEFORE = 48  # samples kept in front of the first sound
+#: In front of a loudspeaker: the straight sound against all the rest, dB. In our own hall -9 to +11 dB, half
+#: of the places above +2.
+STRAIGHT_DB = (-6.0, 10.0)
 #: Halls kept out of training.
 HELD = {
     "valid": {"aachen_chapel", "copenhagen_auditorium", "ok5_jeti_lecture_hall", "ok5_kitchen_akulab"},
@@ -100,8 +104,9 @@ def collect(raw, out):
     return {hall: len(rows) for hall, rows in halls.items()}
 
 
-def make_room(rng, *places):
-    """The responses of a bank from measured ones, in the order a performer would pass them."""
+def make_room(rng, *places, front=False):
+    """The responses of a bank from measured ones, in the order a performer would pass them. The first
+    place in `front` of a loudspeaker says how close it is for all of them."""
     pa = rooms.pa_colour(rng)
     behind = 10 ** (-rng.uniform(0, 15) / 20)
     faster = np.exp(-np.arange(TAPS) / RATE * rng.uniform(0, 4))
@@ -112,17 +117,23 @@ def make_room(rng, *places):
     irs = np.zeros((len(places), TAPS))
     # From place to place the sound takes a moment longer or shorter: 2 ms for two far ones.
     longer = np.cumsum(rng.uniform(-1, 1, len(places))) * 0.002 / len(places)
+    close = 0.0
+    if front:
+        straight = places[0] * faster * first
+        close = np.linalg.norm(places[0] * faster - straight) / np.linalg.norm(straight)
+        close *= 10 ** (rng.uniform(*STRAIGHT_DB) / 20)
     for k, x in enumerate(places):
         x = x * faster
         direct = x * first
-        x = x - direct + behind * direct + (1 - behind) * signal.sosfilt(dull, direct)
+        x = x - direct
+        x = x + (close * direct if front else behind * direct + (1 - behind) * signal.sosfilt(dull, direct))
         x = signal.sosfilt(pa, x)
         at = max(1, late + (int(longer[k] * RATE) if len(places) == 2 else 0))
         irs[k, at:] = x[: TAPS - at]
     return rooms.finish(irs)
 
 
-def bank(measured, part, path, count, seed):
+def bank(measured, part, path, count, seed, front=False):
     """A hall counts with the square root of its places: half of the rooms then come from the four
     large halls and half from the many small rooms."""
     rng = np.random.default_rng(seed)
@@ -138,9 +149,9 @@ def bank(measured, part, path, count, seed):
         i = rng.integers(len(h["x"]))
         near = np.flatnonzero((h["speaker"] == h["speaker"][i]) & (np.arange(len(h["x"])) != i))
         if len(near) == 0:
-            return make_room(rng, h["x"][i], h["x"][i])
+            return make_room(rng, h["x"][i], h["x"][i], front=front)
         near = near[np.argsort(np.abs(h["place"][near] - h["place"][i]), kind="stable")[:3]]
-        return make_room(rng, h["x"][i], h["x"][rng.choice(near)])
+        return make_room(rng, h["x"][i], h["x"][rng.choice(near)], front=front)
 
     rooms.write_bank(path, (one() for _ in range(count)), count)
 
@@ -166,3 +177,5 @@ if __name__ == "__main__":
         walks(HOME / "rooms" / "measured", HOME / "rooms" / f"walk-{name}.dfir", 6, 24, back)
     for part, count, seed in (("train", 2000, 21), ("valid", 60, 22), ("test", 100, 23)):
         bank(HOME / "rooms" / "measured", part, HOME / "rooms" / f"measured-{part}.dfir", count, seed)
+    for part, count, seed in (("train", 1500, 31), ("valid", 60, 32), ("test", 100, 33)):
+        bank(HOME / "rooms" / "measured", part, HOME / "rooms" / f"front-{part}.dfir", count, seed, True)

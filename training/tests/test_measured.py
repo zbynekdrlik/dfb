@@ -47,6 +47,26 @@ def test_a_measured_bank_looks_like_a_simulated_one(tmp_path):
         assert np.abs(np.corrcoef(a, b)[0, 1]) < 0.95
 
 
+def test_in_front_of_a_loudspeaker_the_sound_comes_straight(tmp_path):
+    """All halls had the microphone beside or behind the PA. Our preacher stands in front of it, and the
+    owner heard the one hall of that kind among the samples at once."""
+    halls(tmp_path / "m", ["church"])
+
+    def straight_db(front):
+        path = tmp_path / f"{front}.dfir"
+        measured.bank(tmp_path / "m", "train", path, 12, seed=2, front=front)
+        out = []
+        for x, _ in np.asarray(rooms.read_bank(path), np.float64):
+            at = np.argmax(np.abs(x) > 0.2 * np.abs(x).max())
+            straight = (x[at : at + 240] ** 2).sum()
+            out.append(10 * np.log10(straight / ((x**2).sum() - straight)))
+        return np.array(out)
+
+    front, beside = straight_db(True), straight_db(False)
+    assert np.median(front) > np.median(beside) + 5, (front, beside)
+    assert (front > -8).all() and front.max() > 4, front
+
+
 def test_the_held_out_hall_is_not_in_the_training_bank(tmp_path):
     halls(tmp_path / "m", ["aachen_chapel"])
     try:

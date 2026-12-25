@@ -116,7 +116,7 @@ def main(argv=None):
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args(argv)
     device = torch.device(args.device)
-    banks = [args.home / "rooms" / f"{b}valid.dfir" for b in ("", "measured-")]
+    banks = [args.home / "rooms" / f"{b}valid.dfir" for b in ("", "measured-", "front-")]
     material = mix.Material(args.home / "voices" / "valid", banks, args.home / "stage" / "valid", device, 1)
     for path in args.weights:
         net = export.unpack(path.read_bytes())[0].to(device).eval()

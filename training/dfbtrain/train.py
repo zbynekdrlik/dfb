@@ -295,7 +295,7 @@ def main(argv=None):
     ap.add_argument("--init", type=Path, help="weights to start from")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument(
-        "--rooms", nargs="*", default=["", "measured-"], help="banks, by the start of their names"
+        "--rooms", nargs="*", default=["", "measured-", "front-"], help="banks, by the start of their names"
     )
     ap.add_argument("--lost", type=float, default=3.0, help="how much more lost voice costs than left noise")
     ap.add_argument("--beside", type=float, default=0.02, help="how much whistling beside the voice costs")
