@@ -9,10 +9,13 @@ use dfb_bench::{
     quality::harm,
     rms,
     room::{Room, read_bank},
-    score::{Case, LOUDER_DB, Report, band_for, hall_hears, quantile, report, today_rings_at},
+    score::{
+        Case, LOUDER_DB, Report, band_for, clean, hall_hears, quantile, report, today_rings_at,
+    },
     voices::{read_clips, read_wav, wav_files, write_wav},
 };
 use dfb_core::{Network, Stft};
+use rayon::prelude::*;
 use std::{
     error::Error,
     path::{Path, PathBuf},
@@ -55,6 +58,18 @@ enum Command {
         /// Where every single score goes.
         #[arg(long)]
         json: Option<PathBuf>,
+    },
+    /// Only how much louder it gets without more whistling beside the words than
+    /// today: the number that counts, in a quarter of the time of `score`.
+    Clean {
+        #[arg(long)]
+        rooms: PathBuf,
+        #[arg(long)]
+        voices: PathBuf,
+        #[arg(long)]
+        processor: String,
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Writes what the hall hears without and with a processing: at today's
     /// working gain, and some decibels above the point where it rings today.
@@ -180,12 +195,21 @@ fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
     }
 }
 
+/// Values at each of [`LOUDER_DB`].
+fn curve(values: &[f32]) -> String {
+    let at = |(l, v): (&f32, &f32)| format!("{l:+.0}: {v:.1}");
+    let all: Vec<String> = LOUDER_DB.iter().zip(values).map(at).collect();
+    all.join(", ")
+}
+
 fn print(name: &str, r: &Report) {
     println!(
-        "{name}: {} cases | useful {:+.1} dB (worst tenth {:+.1}) | ringing point {:+.1} dB | \
+        "{name}: {} cases | clean {:+.1} dB (worst tenth {:+.1}) | useful {:+.1} dB (worst tenth {:+.1}) | ringing point {:+.1} dB | \
          voice lost there {:.1}, at normal gain {:.1}, 6 dB louder {:.1} dB | \
          a running howl ends after {:.1} s, {} stay, one after a jump to a louder place after {:.1} s, {} stay",
         r.cases,
+        r.clean_db,
+        r.clean_db_worst_tenth,
         r.useful_db,
         r.useful_db_worst_tenth,
         r.gain_db,
@@ -197,11 +221,11 @@ fn print(name: &str, r: &Report) {
         r.stop_jump_s,
         r.jump_howls_that_stay
     );
-    let curve = |values: &[f32]| -> String {
-        let at = |(l, v): (&f32, &f32)| format!("{l:+.0}: {v:.1}");
-        let all: Vec<String> = LOUDER_DB.iter().zip(values).map(at).collect();
-        all.join(", ")
-    };
+    println!(
+        "  swells beside the voice today {:.1}, with it at {}",
+        r.swell_today_db,
+        curve(&r.swell_db)
+    );
     println!(
         "  quality today {:.1}, with it at {}",
         r.quality_today_db,
@@ -303,6 +327,37 @@ fn main() -> Result<(), Box<dyn Error>> {
             if let Some(path) = json {
                 std::fs::write(path, serde_json::to_string_pretty(&result)?)?;
             }
+        }
+        Command::Clean {
+            rooms,
+            voices,
+            processor: name,
+            limit,
+        } => {
+            let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
+            let mut cases = cases(&bank, &clips, false);
+            cases.truncate(limit.unwrap_or(usize::MAX));
+            let (make, delay) = processor(&name)?;
+            let all: Vec<_> = cases
+                .par_iter()
+                .map(|c| clean(c, make().as_mut(), delay))
+                .collect();
+            for (k, (louder, today, swells)) in all.iter().enumerate() {
+                println!(
+                    "{k:3} {louder:+6.1} dB, swells {today:.1} today, with it at {}",
+                    curve(swells)
+                );
+            }
+            let at = |k: usize| quantile(all.iter().map(|c| c.2[k]), 0.5);
+            let swells: Vec<f32> = (0..LOUDER_DB.len()).map(at).collect();
+            println!(
+                "{name}: {} cases | clean {:+.1} dB (worst tenth {:+.1}) | swells {:.1} today, with it at {}",
+                all.len(),
+                quantile(all.iter().map(|c| c.0), 0.5),
+                quantile(all.iter().map(|c| c.0), 0.1),
+                quantile(all.iter().map(|c| c.1), 0.5),
+                curve(&swells)
+            );
         }
         Command::Listen {
             rooms,

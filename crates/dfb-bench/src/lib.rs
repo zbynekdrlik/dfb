@@ -11,6 +11,7 @@ pub mod notch;
 pub mod quality;
 pub mod room;
 pub mod score;
+pub mod swell;
 pub mod voices;
 
 /// Sample rate of every simulation.

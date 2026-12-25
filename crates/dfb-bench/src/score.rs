@@ -1,6 +1,9 @@
 //! The one number: how many dB louder the voice comes out of the loudspeaker,
 //! just before the loop rings, with the processing than without it.
 //!
+//! That is how far the loop is from running away, not how loud the hall may have
+//! it: long before, a tone swells with every word. `clean_db` stops there.
+//!
 //! It is read at the loudspeaker because the compressor behind the processing
 //! gives back part of what the processing took.
 
@@ -12,6 +15,7 @@ use crate::{
     quality::quality_db,
     rms,
     room::Room,
+    swell::swell_db,
 };
 use rayon::prelude::*;
 use realfft::{RealFftPlanner, num_complex::Complex32};
@@ -44,6 +48,14 @@ pub struct Score {
     pub gain_on_db: f32,
     /// How much louder the voice is in the hall just below those two gains.
     pub useful_db: f32,
+    /// How much louder the voice is in the hall with no more whistling beside
+    /// the words than today's channel has at its working gain. This is the gain
+    /// that counts: `useful_db` only says when the loop runs away.
+    pub clean_db: f32,
+    /// What swells beside the voice at today's working gain, today, and with the
+    /// processing at each of [`LOUDER_DB`], see [`swell_db`].
+    pub swell_today_db: f32,
+    pub swell_db: Vec<f32>,
     /// Voice level the processing takes away just below `gain_on`.
     pub voice_lost_db: f32,
     /// Voice level lost at today's working gain, and 6 dB above it.
@@ -71,6 +83,9 @@ pub struct Score {
 
 /// Gains above today's working gain at which the quality is measured, dB.
 pub const LOUDER_DB: [f32; 8] = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 15.0];
+
+/// How far below today's working gain a clean sound is looked for, dB.
+const LOWEST_DB: f32 = 12.0;
 
 /// How much more the place returns to which the microphone jumps, dB. Today's
 /// working gain is 4 dB above the ringing point there.
@@ -294,11 +309,50 @@ impl<'a> Trial<'a> {
         voice_level_db(&voice, out, delay)
     }
 
-    /// How loud the hall hears the voice half a decibel below the gain that
-    /// rings.
-    fn hall(&mut self, rings_at: f32, delay: usize) -> f32 {
-        let (run, _) = self.pass(rings_at - 0.5, false, &Event::Nothing);
+    /// How loud the hall hears the voice.
+    fn hall(&mut self, gain_db: f32, delay: usize) -> f32 {
+        let (run, _) = self.pass(gain_db, false, &Event::Nothing);
         self.voice_in(&run.speaker, delay)
+    }
+
+    /// What swells beside the voice in `clean`. A processing that turns down
+    /// turns the whistling down as well, which makes nothing cleaner: the voice
+    /// counts at the same level always.
+    fn swell(&self, clean: &[f32], delay: usize) -> f32 {
+        let up = from_db(-self.voice_in(clean, delay));
+        let clean: Vec<f32> = clean.iter().map(|s| s * up).collect();
+        swell_db(&self.voice, &clean, delay)
+    }
+
+    fn swell_at(&mut self, gain_db: f32, delay: usize) -> f32 {
+        let (_, clean) = self.pass(gain_db, false, &Event::Nothing);
+        self.swell(&clean, delay)
+    }
+
+    /// Highest gain, from `normal` on, up to which no more than `limit` swells
+    /// beside the voice; `swells` are the values at [`LOUDER_DB`]. Below
+    /// `normal` when it is too much there already.
+    fn clean_up_to(&mut self, normal: f32, swells: &[f32], limit: f32, delay: usize) -> f32 {
+        let between = |a: (f32, f32), b: (f32, f32)| {
+            a.0 + (b.0 - a.0) * ((limit - a.1) / (b.1 - a.1)).clamp(0.0, 1.0)
+        };
+        if swells[0] > limit {
+            let mut above = (normal, swells[0]);
+            while above.0 > normal - LOWEST_DB {
+                let gain = above.0 - 2.0;
+                let here = (gain, self.swell_at(gain, delay));
+                if here.1 <= limit {
+                    return between(here, above);
+                }
+                above = here;
+            }
+            return above.0;
+        }
+        let at = |k: usize| (normal + LOUDER_DB[k], swells[k]);
+        match swells.iter().position(|s| *s > limit) {
+            Some(k) => between(at(k - 1), at(k)),
+            None => at(swells.len() - 1).0,
+        }
     }
 
     fn voice_lost_db(&mut self, gain_db: f32, delay: usize) -> f32 {
@@ -386,27 +440,45 @@ pub fn hall_hears(case: &Case, gain_db: f32, p: &mut dyn Processor) -> Vec<f32> 
         .speaker
 }
 
+/// Only [`Score::clean_db`], [`Score::swell_today_db`] and [`Score::swell_db`],
+/// in a quarter of the time.
+pub fn clean(case: &Case, p: &mut dyn Processor, delay: usize) -> (f32, f32, Vec<f32>) {
+    let mut nothing = Nothing;
+    let (mut today, mut with) = (Trial::new(case, &mut nothing), Trial::new(case, p));
+    let normal = today.first_ring() - MARGIN_DB;
+    let limit = today.swell_at(normal, 0);
+    let swells: Vec<f32> = LOUDER_DB
+        .iter()
+        .map(|louder| with.swell_at(normal + louder, delay))
+        .collect();
+    let gain = with.clean_up_to(normal, &swells, limit, delay);
+    let louder = with.hall(gain, delay) - today.hall(normal, 0);
+    (louder, limit, swells)
+}
+
 pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
     let mut nothing = Nothing;
     let (mut today, mut with) = (Trial::new(case, &mut nothing), Trial::new(case, p));
     let (gain_off, gain_on) = (today.first_ring(), with.first_ring());
     let normal = gain_off - MARGIN_DB;
     let mic_today = today.pass(normal, false, &Event::Nothing).0.mic;
-    let (quality, pauses): (Vec<f32>, Vec<Option<f32>>) = LOUDER_DB
-        .iter()
-        .map(|louder| {
-            let (run, clean) = with.pass(normal + louder, false, &Event::Nothing);
-            (
-                quality_db(&with.voice, &clean, delay),
-                left_in_pauses_db(&with.voice, &run.mic),
-            )
-        })
-        .unzip();
+    let swell_today = today.swell(&mic_today, 0);
+    let (mut quality, mut pauses, mut swells) = (Vec::new(), Vec::new(), Vec::new());
+    for louder in LOUDER_DB {
+        let (run, clean) = with.pass(normal + louder, false, &Event::Nothing);
+        quality.push(quality_db(&with.voice, &clean, delay));
+        pauses.push(left_in_pauses_db(&with.voice, &run.mic));
+        swells.push(with.swell(&clean, delay));
+    }
+    let clean_gain = with.clean_up_to(normal, &swells, swell_today, delay);
     Score {
         limit_db: crate::limit::critical_gain_db(case.room.start(), case.delay),
         gain_off_db: gain_off,
         gain_on_db: gain_on,
-        useful_db: with.hall(gain_on, delay) - today.hall(gain_off, 0),
+        useful_db: with.hall(gain_on - 0.5, delay) - today.hall(gain_off - 0.5, 0),
+        clean_db: with.hall(clean_gain, delay) - today.hall(normal, 0),
+        swell_today_db: swell_today,
+        swell_db: swells,
         voice_lost_db: with.voice_lost_db(gain_on - 0.5, delay),
         voice_lost_normal_db: with.voice_lost_db(normal, delay),
         voice_lost_louder_db: with.voice_lost_db(normal + 6.0, delay),
@@ -424,6 +496,11 @@ pub struct Report {
     pub cases: usize,
     pub useful_db: f32,
     pub useful_db_worst_tenth: f32,
+    pub clean_db: f32,
+    pub clean_db_worst_tenth: f32,
+    pub swell_today_db: f32,
+    /// Medians at each of [`LOUDER_DB`].
+    pub swell_db: Vec<f32>,
     pub gain_db: f32,
     pub voice_lost_db: f32,
     pub voice_lost_normal_db: f32,
@@ -473,6 +550,12 @@ where
         cases: scores.len(),
         useful_db: mid(|s| s.useful_db),
         useful_db_worst_tenth: quantile(scores.iter().map(|s| s.useful_db), 0.1),
+        clean_db: mid(|s| s.clean_db),
+        clean_db_worst_tenth: quantile(scores.iter().map(|s| s.clean_db), 0.1),
+        swell_today_db: mid(|s| s.swell_today_db),
+        swell_db: (0..LOUDER_DB.len())
+            .map(|k| quantile(scores.iter().map(|s| s.swell_db[k]), 0.5))
+            .collect(),
         gain_db: mid(|s| s.gain_on_db - s.gain_off_db),
         voice_lost_db: mid(|s| s.voice_lost_db),
         voice_lost_normal_db: mid(|s| s.voice_lost_normal_db),
@@ -538,6 +621,48 @@ mod tests {
         for s in scores(&mut Nothing) {
             assert_eq!(s.gain_on_db, s.gain_off_db);
             assert!(s.useful_db.abs() < 0.1, "{s:?}");
+            assert!(s.clean_db.abs() < 0.1, "{s:?}");
+        }
+    }
+
+    /// Turned down, the loop is as clean as before at the same loudness.
+    #[test]
+    fn turning_down_makes_nothing_cleaner() {
+        for down in [-6.0, 6.0] {
+            for s in scores(&mut Quieter(from_db(down))) {
+                assert!(s.clean_db.abs() <= 0.5, "{down} dB: {s:?}");
+            }
+        }
+    }
+
+    /// Half of what comes back taken away is 6 dB more loudness, no more.
+    #[test]
+    fn half_the_return_is_6_db_louder_at_the_same_cleanness() {
+        for k in 0..4 {
+            let (room, voice) = (test_room(k), syllables(k));
+            let case = |room| Case {
+                room,
+                voice: &voice,
+                delay: 400,
+                level_db: -44.0,
+                moving: false,
+                band: Vec::new(),
+            };
+            let quieter = crate::room::Room {
+                places: (room.places.iter())
+                    .map(|p| p.iter().map(|h| h * 0.5).collect())
+                    .collect(),
+            };
+            let normal = today_rings_at(&case(&room)) - MARGIN_DB;
+            let (loud, soft) = (case(&room), case(&quieter));
+            let limit = Trial::new(&loud, &mut Nothing).swell_at(normal, 0);
+            let mut nothing = Nothing;
+            let mut with = Trial::new(&soft, &mut nothing);
+            let swells: Vec<f32> = (LOUDER_DB.iter())
+                .map(|l| with.swell_at(normal + l, 0))
+                .collect();
+            let gain = with.clean_up_to(normal, &swells, limit, 0) - normal;
+            assert!((5.5..=6.5).contains(&gain), "room {k}: {gain} dB");
         }
     }
 
