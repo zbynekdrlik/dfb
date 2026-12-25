@@ -135,18 +135,18 @@ def test_most_loops_go_on_in_the_same_hall(material, monkeypatch):
         seen.append(b)
         begins.append(halls.learned)
         # Each loop learns its own number.
-        halls.learned = [torch.arange(1.0, 401)[:, None] * k for k in (1, 2, 3)]
+        halls.learned = [torch.arange(1.0, 161)[:, None] * k for k in (1, 2, 3)]
         return b.source, torch.zeros_like(b.source)
 
     monkeypatch.setattr(train, "heard", heard)
     monkeypatch.setattr(train, "GOES_ON", 0.75)
     kinds, halls = train.PAIR.values(), train.Halls()
     for _ in range(2):
-        train.fill(train.Pool(400), material, None, 400, *kinds, halls=halls)
+        train.fill(train.Pool(160), material, None, 160, *kinds, halls=halls)
     (first, second), (nothing, known) = [b.setting for b in seen], begins
     assert nothing is None
     same = first.gain_db[:, 1] == second.gain_db[:, 0]
-    assert 270 <= same.sum() <= 330
+    assert 100 <= same.sum() <= 140
     assert second.delay[same].equal(first.delay[same])
     assert second.shift[same].equal(first.shift[same])
     walk = first.walk[:, None]
@@ -154,13 +154,13 @@ def test_most_loops_go_on_in_the_same_hall(material, monkeypatch):
     assert second.rooms[same, 0].equal(end[same])
     gone = same & (first.walk > 0)
     assert gone.any() and second.rooms[gone, 1].equal(first.rooms[gone, 0])
-    number = torch.arange(1.0, 401)[:, None]
+    number = torch.arange(1.0, 161)[:, None]
     for k, (x, begin) in enumerate(zip(known, (0, OPEN, 0)), 1):
         assert x[same].equal(number[same] * k) and (x[~same] == begin).all()
     # Every loop stays of its kind, and its gain is moved by hand.
     end = second.gain_db[:, 1]
     count = [int(((end >= k.gain_db[0]) & (end <= k.gain_db[1])).sum()) for k in kinds]
-    assert count == [220, 120, 60]
+    assert count == [88, 48, 24]
     assert (second.gain_db[same, 1] - second.gain_db[same, 0]).abs().max() <= train.FADER
     assert not seen[0].source.equal(seen[1].source)
 

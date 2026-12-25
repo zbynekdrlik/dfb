@@ -21,7 +21,7 @@ import os
 import random
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from itertools import accumulate, pairwise
 from pathlib import Path
 
@@ -148,18 +148,23 @@ class Halls:
     def go_on(self, new, lowest, highest):
         """`new` with the halls of the loops that go on in place of its own. `lowest` and `highest`
         (batch): the gains at which each loop may end."""
-        old, self.setting = self.setting, new
-        if old is None or self.learned is None:
-            return new
+        old = self.setting
+        if old is not None:
+            self._take_over(old, new, lowest, highest)
+        # Not on the card: the halls of a refill take 0.2 GB, and the steps between two refills need all of it.
+        self.setting = replace(new, **{f.name: getattr(new, f.name).cpu() for f in fields(new)})
+        return new
+
+    def _take_over(self, old, new, lowest, highest):
         n = len(new.delay)
         same = torch.rand(n, generator=self.dice) < GOES_ON
         # Where the microphone came to, and as the other place the one it came from.
-        old_rooms, walk = old.rooms.cpu(), old.walk.cpu()[:, None]
-        here, there = old_rooms[:, 0], old_rooms[:, 1]
+        walk = old.walk[:, None]
+        here, there = old.rooms[:, 0], old.rooms[:, 1]
         end = here + walk * (there - here)
         places = torch.stack([end, torch.where(walk > 0, here, there)], 1)
         step = torch.rand(n, generator=self.dice) * 2 * FADER - FADER
-        gain = old.gain_db.cpu()[:, 1]
+        gain = old.gain_db[:, 1]
         gains = torch.stack([gain, (gain + step).clamp(lowest, highest)], 1)
         kept = {"rooms": places, "delay": old.delay, "gain_db": gains, "shift": old.shift}
         for name, x in kept.items():
@@ -171,7 +176,6 @@ class Halls:
             torch.where(same.view(-1, *[1] * (x.dim() - 1)), x, b.to(x.dtype))
             for x, b in zip(self.learned, begin)
         ]
-        return new
 
 
 def heard(batch, kind, net, halls=None):
