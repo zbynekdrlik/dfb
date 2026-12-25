@@ -54,6 +54,31 @@ def test_recorded_instruments_are_played(material):
     assert 1 <= guitar.sum() <= 11
 
 
+def test_much_of_the_music_comes_through_the_hall(material, monkeypatch):
+    """Everything behind the voice was heard from close by. In our hall the PA plays music as well, and it
+    reaches the microphone through the hall: the network took it for a return and turned it down in the
+    pauses, by twice as much as the same music from close by."""
+
+    def click(n):
+        x = torch.zeros(n, mix.SAMPLES)
+        x[:, F.RATE] = mix.SAMPLES**0.5
+        return x
+
+    monkeypatch.setattr(material.behind, "draw", click)
+    monkeypatch.setattr(material, "_voice", lambda sung=None: np.zeros(mix.SAMPLES, np.float32))
+    b = material.batch(200, (-10.0, 0.0))
+    level = b.source.std(1)
+    # A click from close by is one sample; through a hall it lasts, and as loud as it was.
+    lasts = (b.source.abs() > 1e-3 * b.source.abs().amax(1, keepdim=True)).sum(1) > 1000
+    assert 0.3 < lasts.float().mean() < 0.7, lasts.float().mean()
+    assert 0.5 < level[lasts].log().mean().exp() / level[~lasts].log().mean().exp() < 2
+    # It is the hall of the loop: the same loudspeakers play both.
+    k = int(lasts.nonzero()[0])
+    hall = b.setting.rooms[k, 0]
+    heard = b.source[k, F.RATE : F.RATE + len(hall)]
+    assert torch.nn.functional.cosine_similarity(heard, hall, dim=0) > 0.999
+
+
 def test_a_chord_is_several_notes_that_stand_still(material):
     x = material.behind.chords(8)
     n = F.RATE // 4
