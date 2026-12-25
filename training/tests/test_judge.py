@@ -3,11 +3,11 @@
 import numpy as np
 import pytest
 import torch
+from test_mix import make_stage
+from test_swell import sizes, words
 
 from dfbtrain import features as F
 from dfbtrain import judge, mix, rooms, swell
-from tests.test_mix import make_stage
-from tests.test_swell import sizes, words
 
 
 def test_whistling_swells_and_a_softer_voice_does_not():

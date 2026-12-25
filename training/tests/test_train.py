@@ -35,7 +35,7 @@ def test_a_training_that_goes_on_fills_its_pool_with_what_it_has_learned(home, m
 
     monkeypatch.setattr(train, "heard", heard)
     run = ["a", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8"]
-    run += ["--batch", "2", "--rooms", "", "--device", "cpu", "--every", "3"]
+    run += ["--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu", "--every", "3"]
     train.main([*run, "--steps", "3"])
     saved = torch.load(home / "runs" / "a" / "checkpoint.pt", weights_only=True)
     seen.clear()
@@ -61,7 +61,23 @@ def test_new_examples_find_room_on_the_card(home, monkeypatch):
     monkeypatch.setattr(train.Material, "batch", drawn)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("room"))
     run = ["b", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8"]
-    train.main([*run, "--batch", "2", "--rooms", "", "--device", "cpu", "--every", "1", "--steps", "1"])
+    train.main(
+        [
+            *run,
+            "--batch",
+            "2",
+            "--judged",
+            "1",
+            "--rooms",
+            "",
+            "--device",
+            "cpu",
+            "--every",
+            "1",
+            "--steps",
+            "1",
+        ]
+    )
     # The checks of a run draw their examples too, once and before the card is full.
     after = [calls[k + 1 : k + 3] for k, call in enumerate(calls) if call == "refill"]
     assert after and all(a == ["room", "examples"] for a in after), calls

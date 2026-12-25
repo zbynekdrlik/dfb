@@ -334,6 +334,27 @@ def test_what_the_return_took_of_the_voice_is_no_fault_of_the_network():
     assert by_ear(0.7) > 0.05, by_ear(0.7)
 
 
+def test_where_much_comes_back_purity_goes_first_and_elsewhere_the_voice():
+    """Asked to keep the voice everywhere, the network left the return in it: 5 dB less clean gain."""
+    voice = torch.randn(4, 24_000, generator=torch.Generator().manual_seed(0))
+    back = voice.roll(3_000, 1) * 10 ** (torch.tensor([-60.0, -20.0, -17.0, -13.0]) / 20)[:, None]
+    keeps = train.calm(voice + back, voice)
+    assert keeps.tolist() == pytest.approx([1, 1, 0.5, 0], abs=0.02)
+
+    window = torch.tensor(F.windows()[0], dtype=torch.float32)
+
+    class Half(torch.nn.Module):
+        def forward(self, power):
+            return torch.full_like(power, 0.5)
+
+    def by_ear(keeps):
+        cost = lambda beside: train.loss_of(Half(), voice, voice, window, 3.0, None, beside, keeps)
+        return (cost(0.02) - cost(0.0)).item()
+
+    assert by_ear(torch.zeros(4)) == pytest.approx(0, abs=1e-6)
+    assert by_ear(torch.ones(4)) == by_ear(None) > by_ear(torch.full((4,), 0.3)) > 0.01
+
+
 def test_the_loss_needs_little_memory_and_is_the_mean_of_its_examples():
     """The card of the training has no room for all of its intermediate results at once: runs ended for it."""
     window = torch.tensor(F.windows()[0], dtype=torch.float32)
@@ -450,7 +471,7 @@ def small(tmp_path, monkeypatch):
     for module in (mix, train):
         monkeypatch.setattr(module, "SAMPLES", 24_000)
     command = ["run", "--device", "cpu", "--hidden", "8", "--batch", "2", "--loops", "4", "--pool", "8"]
-    return [*command, "--inside", "0", "--rooms", ""]
+    return [*command, "--inside", "0", "--rooms", "", "--judged", "1"]
 
 
 @pytest.mark.parametrize("kind", ["--alone", "--return"])
@@ -463,6 +484,7 @@ def test_an_interrupted_run_goes_on(tmp_path, small, capsys, kind):
     assert "goes on after step 2" in said and '"step": 4' in said
     # With a canceller every check is made twice, the second time in halls that it knows.
     assert ('"both known": ' in said) == (kind == "--return")
+    assert ('"clean spoken": ' in said and '"clean sung": ' in said) == (kind == "--return")
     last = (tmp_path / "runs" / "run" / "last.dfnn").read_bytes()
     assert len(last) > 1000 and last != first
 

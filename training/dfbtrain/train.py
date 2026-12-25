@@ -25,10 +25,11 @@ from dataclasses import dataclass, fields, replace
 from itertools import accumulate, pairwise
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from dfbtrain import export, loop, mix
+from dfbtrain import export, judge, loop, mix
 from dfbtrain import features as F
 from dfbtrain.canceller import OPEN
 from dfbtrain.mix import SAMPLES, Material
@@ -89,7 +90,16 @@ SAVED = 100
 ASKED = 5
 
 
-def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02):
+def calm(mic, target):
+    """How much of its voice a loop has to keep by ear, (batch): all of it as long as no more comes back
+    than at today's working gain, -20 dB against the voice, and nothing from -14 dB on. There what is left
+    goes round again and grows with every word, which one look at the microphone does not show; whoever
+    has to keep the voice as well leaves the return in it. Speech then had 5 dB less clean gain."""
+    more = ((mic - target) ** 2).mean(1) / (target**2).mean(1).clamp(min=1e-12)
+    return ((-14 - 10 * torch.log10(more + 1e-9)) / 6).clamp(0, 1)
+
+
+def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02, keeps=None):
     """Difference of the compressed magnitudes. Lost voice counts `lost` times as much. `back` is the
     expected return for a network that hears it.
 
@@ -97,10 +107,12 @@ def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02):
     as they are. Alone it counts a hiss that nobody hears more than a whistle with every word. So what the
     ear hears of the difference (dB, squared) counts as well, `beside` times. In both directions: whoever
     counts only what is too much turns the voice down. But a return also takes from a voice where the two
-    cancel each other, and that no gain brings back: only what the network took is held against it."""
+    cancel each other, and that no gain brings back: only what the network took is held against it.
+    `keeps` (batch): the share of that, where missing voice is to count less by ear."""
     scale = 1 / target.std(1).clamp(min=1e-4)[:, None]
     heard, voice = F.spectra(mic, window), F.spectra(target * scale, window).abs()
     wrong = shares = None
+    missed = lost * (torch.ones_like(scale) if keeps is None else keeps[:, None])[..., None]
     if back is None:
         gains = net(F.power_of(heard, window))
     else:
@@ -117,7 +129,8 @@ def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02):
         got, want = (size + 1e-6) ** 0.3, (voice[rows] + 1e-6) ** 0.3
         weight = torch.where(got < want, lost, 1.0)
         level = (weight * (got - want) ** 2).mean((1, 2)).sum()
-        return level + beside * (stands_out_db(voice[rows], size, lost, most) ** 2).mean((1, 2)).sum()
+        by_ear = stands_out_db(voice[rows], size, missed[rows], most)
+        return level + beside * (by_ear**2).mean((1, 2)).sum()
 
     # A few examples at a time, each time made again for the way back: a card has no room for all of them.
     parts = [slice(k, k + 8) for k in range(0, len(mic), 8)]
@@ -287,6 +300,7 @@ def main(argv=None):
     ap.add_argument("--lost", type=float, default=3.0, help="how much more lost voice costs than left noise")
     ap.add_argument("--beside", type=float, default=0.02, help="how much whistling beside the voice costs")
     ap.add_argument("--loops", type=int, default=LOOPS, help="loops made at once")
+    ap.add_argument("--judged", type=int, default=24, help="cases of speech and of singing in each check")
     ap.add_argument("--every", type=int, default=1000, help="steps between checks and checkpoints")
     ap.add_argument("--minutes", type=float, default=math.inf, help="time after which the run ends itself")
     ap.add_argument("--device", default="cuda")
@@ -314,6 +328,10 @@ def main(argv=None):
     def make(part, seed):
         banks = [HOME / "rooms" / f"{b}{part}.dfir" for b in args.rooms]
         return Material(HOME / "voices" / part, banks, HOME / "stage" / part, device, seed)
+
+    def cost_of(net, mic, target, back):
+        keeps = calm(mic, target)
+        return loss_of(net, mic, target, window, args.lost, back if args.pair else None, args.beside, keeps)
 
     material, checks = make("train", args.seed), make("valid", 1)
     pool, held = Pool(args.pool), {}
@@ -368,7 +386,7 @@ def main(argv=None):
         if step % REFILL == 0:
             fill(pool, material, steady, args.loops, *kinds_at(step), halls=halls)
         mic, target, back = pool.draw(args.batch, device)
-        loss = loss_of(net, mic, target, window, args.lost, back if args.pair else None, args.beside)
+        loss = cost_of(net, mic, target, back)
         for group in optimiser.param_groups:
             group["lr"] = args.rate * share_of_rate(step / args.steps)
         optimiser.zero_grad(set_to_none=True)
@@ -393,11 +411,12 @@ def main(argv=None):
                 for name, b, again in checked:
                     mic, back = heard(b, kinds[name], steady, again)
                     parts = zip(mic.split(32), b.source.split(32), back.split(32))
-                    values = [
-                        loss_of(steady, m, v, window, args.lost, r if args.pair else None, args.beside).item()
-                        for m, v, r in parts
-                    ]
+                    values = [cost_of(steady, *part).item() for part in parts]
                     row[f"{name} known" if name in row else name] = round(sum(values) / len(values), 5)
+            if args.pair:
+                # What it is all for. The costs above can fall while this does.
+                for name, x in judge.clean(steady, checks, args.judged).items():
+                    row[f"clean {name}"] = round(float(np.median(x)), 1)
             print(json.dumps(row), flush=True)
             total, count = 0.0, 0
             about = {
