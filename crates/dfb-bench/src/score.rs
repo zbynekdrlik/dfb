@@ -146,6 +146,8 @@ struct Trial<'a> {
     /// The voice, and the same with the silence behind it.
     voice: Vec<f32>,
     longer: Vec<f32>,
+    /// What the processing has heard in this hall before, see [`Trial::after`].
+    before: Vec<f32>,
     /// Level of the voice behind the processing, dBFS. Gate and compressor are
     /// set up for it. Set up for the microphone, the compressor would have less
     /// to do behind a processing that turns down, and that would look like gain.
@@ -178,15 +180,27 @@ impl<'a> Trial<'a> {
             p,
             voice,
             longer,
+            before: Vec::new(),
             channel_db,
             open,
         }
     }
 
+    /// Somebody speaks as loud in the same loop first, at the first place of the microphone. Only the voice of
+    /// the case is measured. A search for the ringing point leaves it out.
+    fn after(mut self, before: &[f32]) -> Self {
+        let scale = from_db(self.case.level_db) / rms(before).max(1e-9);
+        let steps = before.len() / HOP * HOP;
+        self.before = before[..steps].iter().map(|v| v * scale).collect();
+        self
+    }
+
     /// The loop, and what came out of the processing.
     fn pass(&mut self, gain_db: f32, silence: bool, event: &Event) -> (Run, Vec<f32>) {
         self.p.reset();
-        let source = if silence { &self.longer } else { &self.voice };
+        let measured = !silence && matches!(event, Event::Nothing);
+        let before: &[f32] = if measured { &self.before } else { &[] };
+        let source = [before, if silence { &self.longer } else { &self.voice }].concat();
         let mut channel = Channel {
             first: self.p,
             asleep: match event {
@@ -198,12 +212,17 @@ impl<'a> Trial<'a> {
         };
         let mut closed =
             ClosedLoop::new(self.case.room, self.case.delay, gain_db, self.case.moving)
-                .with_band(&self.case.band);
+                .with_band(&self.case.band)
+                .still_for(before.len() / HOP);
         if let Event::Jump(place) = event {
             closed = closed.with_jump(BEFORE, place);
         }
-        let run = closed.run(source, &mut channel);
-        (run, channel.clean)
+        let mut run = closed.run(&source, &mut channel);
+        let mut clean = channel.clean;
+        for sound in [&mut run.mic, &mut run.speaker, &mut clean] {
+            sound.drain(..before.len());
+        }
+        (run, clean)
     }
 
     /// The sound that comes back once to a place, without the loop.
@@ -441,10 +460,19 @@ pub fn hall_hears(case: &Case, gain_db: f32, p: &mut dyn Processor) -> Vec<f32> 
 }
 
 /// Only [`Score::clean_db`], [`Score::swell_today_db`] and [`Score::swell_db`],
-/// in a quarter of the time.
-pub fn clean(case: &Case, p: &mut dyn Processor, delay: usize) -> (f32, f32, Vec<f32>) {
+/// in a quarter of the time. `before` is what the processing has heard in the
+/// same loop until then; with nothing it was switched on just now.
+pub fn clean(
+    case: &Case,
+    before: &[f32],
+    p: &mut dyn Processor,
+    delay: usize,
+) -> (f32, f32, Vec<f32>) {
     let mut nothing = Nothing;
-    let (mut today, mut with) = (Trial::new(case, &mut nothing), Trial::new(case, p));
+    let (mut today, mut with) = (
+        Trial::new(case, &mut nothing),
+        Trial::new(case, p).after(before),
+    );
     let normal = today.first_ring() - MARGIN_DB;
     let limit = today.swell_at(normal, 0);
     let swells: Vec<f32> = LOUDER_DB
@@ -663,6 +691,46 @@ mod tests {
                 .collect();
             let gain = with.clean_up_to(normal, &swells, limit, 0) - normal;
             assert!((5.5..=6.5).contains(&gain), "room {k}: {gain} dB");
+        }
+    }
+
+    /// Lets everything through for its first four seconds and takes a tenth afterwards.
+    struct Learner(usize);
+    impl Processor for Learner {
+        fn process(&mut self, block: &mut [f32]) {
+            self.0 += block.len();
+            if self.0 > 4 * 48_000 {
+                block.iter_mut().for_each(|s| *s *= 0.1);
+            }
+        }
+        fn reset(&mut self) {
+            self.0 = 0;
+        }
+    }
+
+    /// What was heard before counts for the processing, and nothing of it is measured.
+    #[test]
+    fn a_hall_can_be_known_from_before() {
+        let (room, voice, other) = (test_room(1), syllables(1), syllables(2));
+        for moving in [false, true] {
+            let case = Case {
+                room: &room,
+                voice: &voice,
+                delay: 400,
+                level_db: -44.0,
+                moving,
+                band: Vec::new(),
+            };
+            let normal = today_rings_at(&case) - MARGIN_DB;
+            let heard = |before: &[f32]| {
+                let mut learner = Learner(0);
+                let mut trial = Trial::new(&case, &mut learner).after(before);
+                let (run, clean) = trial.pass(normal, false, &Event::Nothing);
+                assert_eq!((run.mic.len(), clean.len()), (voice.len(), voice.len()));
+                db(rms(&clean[..48_000]) / rms(&run.mic[..48_000]))
+            };
+            assert!(heard(&[]).abs() < 0.01, "just switched on");
+            assert!((heard(&other) + 20.0).abs() < 0.01, "after 6 s of somebody");
         }
     }
 

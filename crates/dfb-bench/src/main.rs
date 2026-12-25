@@ -70,6 +70,13 @@ enum Command {
         processor: String,
         #[arg(long)]
         limit: Option<usize>,
+        /// So many of the next clips of the folder are spoken or sung in the
+        /// same loop first, as in a service. With none it was switched on just now.
+        #[arg(long, default_value_t = 0)]
+        known: usize,
+        /// The microphone walks to its second place while it is measured.
+        #[arg(long)]
+        moving: bool,
     },
     /// Writes what the hall hears without and with a processing: at today's
     /// working gain, and some decibels above the point where it rings today.
@@ -333,14 +340,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             voices,
             processor: name,
             limit,
+            known,
+            moving,
         } => {
             let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
-            let mut cases = cases(&bank, &clips, false);
+            let mut cases = cases(&bank, &clips, moving);
             cases.truncate(limit.unwrap_or(usize::MAX));
             let (make, delay) = processor(&name)?;
             let all: Vec<_> = cases
                 .par_iter()
-                .map(|c| clean(c, make().as_mut(), delay))
+                .enumerate()
+                .map(|(k, c)| {
+                    let next = clips.iter().cycle().skip(k + 1).take(known);
+                    let before: Vec<f32> = next.flatten().copied().collect();
+                    clean(c, &before, make().as_mut(), delay)
+                })
                 .collect();
             for (k, (louder, today, swells)) in all.iter().enumerate() {
                 println!(

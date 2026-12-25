@@ -57,6 +57,8 @@ pub struct ClosedLoop<'a> {
     way: &'a [Vec<f32>],
     here: PartitionedFir,
     next: Option<PartitionedFir>,
+    /// Steps before the microphone walks off.
+    still: usize,
     delay: usize,
     gain: f32,
     /// What the loudspeaker plays besides this microphone.
@@ -79,6 +81,7 @@ impl<'a> ClosedLoop<'a> {
             here: PartitionedFir::new(&way[0], HOP),
             next: way.get(1).map(|p| PartitionedFir::new(p, HOP)),
             way,
+            still: 0,
             delay,
             gain: from_db(gain_db),
             band: &[],
@@ -89,6 +92,12 @@ impl<'a> ClosedLoop<'a> {
     /// Other sound from the same loudspeaker, at the level it is given.
     pub fn with_band(mut self, band: &'a [f32]) -> Self {
         self.band = band;
+        self
+    }
+
+    /// The microphone stays at its first place for so many steps, and walks after them.
+    pub fn still_for(mut self, steps: usize) -> Self {
+        self.still = steps;
         self
     }
 
@@ -107,19 +116,21 @@ impl<'a> ClosedLoop<'a> {
         let mut speaker = vec![0.0f32; self.delay + total];
         let (mut near, mut far) = ([0.0f32; HOP], [0.0f32; HOP]);
         let mut passed = 0;
+        let (still, places) = (self.still, (self.way.len() - 1) as f32);
+        let walked = |k: usize| k.saturating_sub(still) as f32 / (steps - still) as f32 * places;
         for k in 0..steps {
             let at = k * HOP;
             let heard = &speaker[at..at + HOP];
             self.here.push(heard, &mut near);
             if let Some(next) = &mut self.next {
                 next.push(heard, &mut far);
-                let t = k as f32 / steps as f32 * (self.way.len() - 1) as f32;
+                let t = walked(k);
                 for (n, f) in near.iter_mut().zip(&far) {
                     *n += (t - passed as f32) * (f - *n);
                 }
                 // The place ahead becomes the present one; the sound that is
                 // still on its way in the hall stays the same.
-                let ahead = (k + 1) as f32 / steps as f32 * (self.way.len() - 1) as f32;
+                let ahead = walked(k + 1);
                 if ahead >= (passed + 1) as f32 && passed + 2 < self.way.len() {
                     passed += 1;
                     std::mem::swap(&mut self.here, next);
@@ -183,6 +194,24 @@ mod tests {
             .enumerate()
             .map(|(n, x)| if (n / 24_000) % 2 == 0 { x * 0.01 } else { 0.0 })
             .collect()
+    }
+
+    #[test]
+    fn a_walk_can_begin_later() {
+        let (room, source) = (test_room(3), bursts(4, 3));
+        let mic = |moving, still| {
+            let closed = ClosedLoop::new(
+                &room,
+                400,
+                critical_gain_db(room.start(), 400) - 6.0,
+                moving,
+            );
+            closed.still_for(still).run(&source, &mut Nothing).mic
+        };
+        let (stays, walks) = (mic(false, 0), mic(true, 1_500));
+        let from = 1_500 * HOP;
+        assert!(stays[..from] == walks[..from]);
+        assert!(stays[from + 24_000..] != walks[from + 24_000..]);
     }
 
     #[test]
