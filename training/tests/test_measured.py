@@ -48,8 +48,7 @@ def test_a_measured_bank_looks_like_a_simulated_one(tmp_path):
 
 
 def test_in_front_of_a_loudspeaker_the_sound_comes_straight(tmp_path):
-    """All halls had the microphone beside or behind the PA. Our preacher stands in front of it, and the
-    owner heard the one hall of that kind among the samples at once."""
+    """All halls had the microphone beside or behind the PA. Our preacher stands in front of it."""
     halls(tmp_path / "m", ["church"])
 
     def straight_db(front):
