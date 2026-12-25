@@ -35,6 +35,7 @@ cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
   --voices ~/data/dfb/bench/valid --processor net:<weights>
 # with the canceller and the cuts, for a network with two inputs: `live:<weights>`; `bare:<weights>`
 #   without the cuts, as the training sees it; `live=3:<weights>` with everything moved up by 3 Hz
+# `clean` in place of `score` makes only the number that counts, in a quarter of the time
 # the opponents without a network: `none`, `notch`, and `shift=3`, a frequency shift alone
 # `harm` must pass before any gain counts
 cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
@@ -48,7 +49,8 @@ cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/ow
 - Training data: only licences that allow any use. No EARS, GTSinger, OpenSinger or Vocal92, and no URSing (artificial reverb). No code from No-Feed, it has no licence.
 - Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.
 - The network is no gate: stage sound and pauses stay as they are (owner, 22.12.2026). Limits of `harm`: voice 0.5 dB, pauses 1 dB. `~/data/dfb/own` holds passages of our own microphones and never leaves this machine.
-- `useful` in the score is what the hall hears: how much louder the voice comes out of the loudspeaker just before the ringing point. A processing that only turns down scores zero.
+- **`clean` is the number that counts** (owner, 25.12.2026): how much louder the voice is in the hall with no more whistling beside the words than today's channel has at its working gain. A tone that swells with every word is as unacceptable as a howl. A processing that only turns down scores zero.
+- `useful` says when the loop runs away, no more. At that level it whistles long since, so it is never given as the gain.
 - `left in the pauses` is what still rings on while nobody speaks, against the voice. A gain counts only as far as the pauses stay quiet; `useful` alone hides a quiet ringing.
 - The shift of the output is a setting of each microphone in hertz, 0 is off. How much of it singing bears is for the owner's ears, not for a number.
 - **No training on dev1**, not even a short one (owner, 23.12.2026). Twice within a day its graphics card fell off the bus during our training and the whole machine had to be restarted, with everybody's work on it. Tests and the benchmark on the processor may run there.

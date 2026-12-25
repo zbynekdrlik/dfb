@@ -60,6 +60,21 @@ jobs:
       - name: The plug-in in a host
         run: nice -n 10 crates/dfb-plugin/check.sh
 
+  # The file that ships.
+  windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, dev1-dfb]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: echo /opt/rust/cargo/bin >> "$GITHUB_PATH"
+      - name: The plug-in for Windows
+        run: |
+          set -euo pipefail
+          nice -n 10 cargo build --release --locked -p dfb-plugin --target x86_64-pc-windows-gnu
+          dll=$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/dfb_plugin.dll
+          x86_64-w64-mingw32-objdump -p "$dll" | grep -w GetPluginFactory
+
   python:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, dev1-dfb]

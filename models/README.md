@@ -1,6 +1,6 @@
 # Weights
 
-`voice.dfnn` is the network of stage 2: 512 units, 48 kHz, steps of 64 samples (1.33 ms). It is used together with the canceller and the cuts of `dfb-core` (`Canceller::load`), in the benchmark as `live:models/voice.dfnn`.
+`voice.dfnn` is the network of stage 2: 512 units, 48 kHz, steps of 64 samples (1.33 ms). It is used together with the canceller and the cuts of `dfb-core` (`Canceller::load`, then `cut_howls(true)`), in the benchmark as `live:models/voice.dfnn`.
 
 It was trained on public recordings only. No voice, room or instrument of our own is in it. Weights that learned from our people's voices do not belong here (see `AGENTS.md`).
 
@@ -12,6 +12,15 @@ It was chosen among eight candidates by a rule written down before the last of t
 
 ## What it does
 
+**It keeps a loop from running away. It does not yet make the voice usefully louder.** Long before a loop runs away, tones whistle with every word. How much louder the voice may get until that is worse than today (`clean`, 24 cases each of the valid measured halls):
+
+| | clean, median (worst tenth) | a notch filter as consoles have it |
+|---|---|---|
+| speech | **+2.4 dB** (-0.6) | 0.0 dB (-6.2) |
+| singing | **+0.3 dB** (-1.2) | -0.3 dB (-14.7) |
+
+The next training aims at this number. The table below says when the loop runs away, not how loud a hall may have it; the first version of this page gave these numbers as the gain, which was wrong.
+
 | | useful, median (worst tenth) | a notch filter as consoles have it | howls that stay when it is switched on into them (notch filter) |
 |---|---|---|---|
 | speech, 60 measured halls | **+14.8 dB** (+9.8) | +4.8 dB (+2.5) | 4 (19) |
@@ -21,7 +30,7 @@ It was chosen among eight candidates by a rule written down before the last of t
 
 No howl stayed after somebody steps in front of a loudspeaker. At a normal gain the voice loses 0.1 dB, 6 dB louder 0.2 to 0.3 dB. One step of 1.33 ms takes 0.43 ms on a small quiet processor (Ryzen 3 4100), 99.9 % of them less than 0.62 ms.
 
-`useful` is how much louder the voice comes out of the loudspeaker just before it rings, against today's channel. The numbers come from the halls and voices that were never used for training or for choosing, and were taken once.
+`useful` is how much louder the voice comes out of the loudspeaker just before the loop runs away, against today's channel. At that level it already whistles with the words. The numbers come from the halls and voices that were never used for training or for choosing, and were taken once.
 
 ### Where it is weak
 
