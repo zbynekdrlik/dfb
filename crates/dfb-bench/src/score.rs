@@ -451,9 +451,10 @@ pub fn today_rings_at(case: &Case) -> f32 {
     Trial::new(case, &mut Nothing).first_ring()
 }
 
-/// What the loudspeaker plays at a gain, for listening.
-pub fn hall_hears(case: &Case, gain_db: f32, p: &mut dyn Processor) -> Vec<f32> {
+/// What the loudspeaker plays at a gain, for listening. `before` as in [`clean`].
+pub fn hall_hears(case: &Case, before: &[f32], gain_db: f32, p: &mut dyn Processor) -> Vec<f32> {
     Trial::new(case, p)
+        .after(before)
         .pass(gain_db, false, &Event::Nothing)
         .0
         .speaker
@@ -731,6 +732,12 @@ mod tests {
             };
             assert!(heard(&[]).abs() < 0.01, "just switched on");
             assert!((heard(&other) + 20.0).abs() < 0.01, "after 6 s of somebody");
+            let hall = |before: &[f32]| hall_hears(&case, before, normal, &mut Learner(0));
+            assert_eq!(hall(&other).len(), voice.len());
+            assert!(
+                rms(&hall(&other)) < 0.5 * rms(&hall(&[])),
+                "and so it sounds"
+            );
         }
     }
 
@@ -769,7 +776,7 @@ mod tests {
             band: Vec::new(),
         };
         let today = today_rings_at(&case(&voice[..]));
-        let heard = hall_hears(&case(&and_silence[..]), today + over, &mut Nothing);
+        let heard = hall_hears(&case(&and_silence[..]), &[], today + over, &mut Nothing);
         db(rms(&heard[voice.len() + 72_000..]) / rms(&heard[..voice.len()]))
     }
 
@@ -841,7 +848,7 @@ mod tests {
         // In a pause near the end: silence below the point, sound above it.
         let pause = 5 * 48_000 + 48_000 - 3_000..6 * 48_000 - 500;
         let level = |over: f32| {
-            let heard = hall_hears(&case, today + over, &mut Nothing);
+            let heard = hall_hears(&case, &[], today + over, &mut Nothing);
             db(rms(&heard[pause.clone()]) / rms(&heard[..48_000]))
         };
         assert!(level(-6.0) < -8.0, "{} dB", level(-6.0));

@@ -93,6 +93,9 @@ enum Command {
         /// Decibels above today's ringing point.
         #[arg(long, default_value_t = 3.0)]
         louder: f32,
+        /// As in `clean`.
+        #[arg(long, default_value_t = 0)]
+        known: usize,
         out: PathBuf,
     },
     /// Time of one step of 1.33 ms, for the 48 kHz and the 96 kHz version.
@@ -304,6 +307,12 @@ fn through(p: &mut dyn Processor, x: &[f32], delay: usize) -> Vec<f32> {
     y[delay..delay + x.len()].to_vec()
 }
 
+/// The next `count` clips of the folder after clip `k`, one after the other.
+fn heard_before(clips: &[Vec<f32>], k: usize, count: usize) -> Vec<f32> {
+    let next = clips.iter().cycle().skip(k + 1).take(count);
+    next.flatten().copied().collect()
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     match Args::parse().command {
         Command::Score {
@@ -350,11 +359,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let all: Vec<_> = cases
                 .par_iter()
                 .enumerate()
-                .map(|(k, c)| {
-                    let next = clips.iter().cycle().skip(k + 1).take(known);
-                    let before: Vec<f32> = next.flatten().copied().collect();
-                    clean(c, &before, make().as_mut(), delay)
-                })
+                .map(|(k, c)| clean(c, &heard_before(&clips, k, known), make().as_mut(), delay))
                 .collect();
             for (k, (louder, today, swells)) in all.iter().enumerate() {
                 println!(
@@ -379,6 +384,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             processor: name,
             cases: chosen,
             louder,
+            known,
             out,
         } => {
             let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
@@ -388,6 +394,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             for k in chosen {
                 let case = cases.get(k).ok_or("no such case")?;
                 let today = today_rings_at(case);
+                let before = heard_before(&clips, k, known);
                 // Every file at the same loudness and never limited: the point
                 // is how the voice sounds. The names say how loud it was.
                 let write = |what: &str, x: Vec<f32>| {
@@ -395,19 +402,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let x: Vec<f32> = x.iter().map(|s| s * factor).collect();
                     write_wav(&out.join(format!("{k:03}-{what}.wav")), &x, RATE as u32)
                 };
-                let normal = hall_hears(case, today - 6.0, &mut Nothing);
+                let normal = hall_hears(case, &[], today - 6.0, &mut Nothing);
                 write("1-normal-today", normal)?;
                 write(
                     "2-normal-dfb",
-                    hall_hears(case, today - 6.0, make().as_mut()),
+                    hall_hears(case, &before, today - 6.0, make().as_mut()),
                 )?;
                 write(
                     "3-louder-today",
-                    hall_hears(case, today + louder, &mut Nothing),
+                    hall_hears(case, &[], today + louder, &mut Nothing),
                 )?;
                 write(
                     "4-louder-dfb",
-                    hall_hears(case, today + louder, make().as_mut()),
+                    hall_hears(case, &before, today + louder, make().as_mut()),
                 )?;
             }
         }
