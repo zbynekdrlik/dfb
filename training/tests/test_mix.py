@@ -292,6 +292,38 @@ def test_a_weak_return_is_no_reason_to_turn_the_voice_down():
     assert min(cost, key=cost.get) >= -0.5, cost
 
 
+def test_the_loss_needs_little_memory_and_is_the_mean_of_its_examples():
+    """The card of the training has no room for all of its intermediate results at once: runs ended for it."""
+    window = torch.tensor(F.windows()[0], dtype=torch.float32)
+    mic, voice, back = torch.randn(3, 10, 12_000, generator=torch.Generator().manual_seed(0)) * 0.05
+
+    class Fixed(torch.nn.Module):
+        """The same share and gain for all."""
+
+        def __init__(self):
+            super().__init__()
+            self.both = torch.nn.Parameter(torch.tensor([0.8, 0.3]))
+
+        def forward(self, power, wrong):
+            return self.both[0].expand_as(power), self.both[1].expand_as(power)
+
+    def of(rows, seen=None):
+        net, count = Fixed(), lambda x: seen.append(x) or x if seen is not None else x
+        with torch.autograd.graph.saved_tensors_hooks(count, lambda x: x):
+            loss = train.loss_of(net, mic[rows], voice[rows], window, 3.0, back[rows])
+        loss.backward()
+        return loss.item(), net.both.grad
+
+    seen = []
+    whole, slope = of(slice(None), seen)
+    bytes_kept = sum({x.untyped_storage().data_ptr(): x.untyped_storage().nbytes() for x in seen}.values())
+    one = 4 * F.spectra(mic, window).numel()
+    assert bytes_kept < 3 * one, f"{bytes_kept / one:.1f} spectra are kept"
+    single = [of(slice(k, k + 1)) for k in range(10)]
+    assert whole == pytest.approx(sum(x for x, _ in single) / 10, rel=1e-4)
+    assert slope.allclose(sum(g for _, g in single) / 10, rtol=1e-3)
+
+
 def test_pool_keeps_quiet_voices_precise():
     pool = train.Pool(4)
     x = torch.randn(3, mix.SAMPLES) * 1e-4
