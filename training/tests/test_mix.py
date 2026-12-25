@@ -158,9 +158,11 @@ def test_most_loops_go_on_in_the_same_hall(material, monkeypatch):
     for k, (x, begin) in enumerate(zip(known, (0, OPEN, 0)), 1):
         assert x[same].equal(number[same] * k) and (x[~same] == begin).all()
     # Every loop stays of its kind, and its gain is moved by hand.
-    end = second.gain_db[:, 1]
-    count = [int(((end >= k.gain_db[0]) & (end <= k.gain_db[1])).sum()) for k in kinds]
-    assert count == [88, 48, 24]
+    limits = [k.gain_db for k, count in zip(kinds, (88, 48, 24)) for _ in range(count)]
+    lowest, highest = torch.tensor(limits)[halls.order].T
+    for setting in (first, second):
+        end = setting.gain_db[:, 1]
+        assert ((lowest <= end) & (end <= highest)).all()
     assert (second.gain_db[same, 1] - second.gain_db[same, 0]).abs().max() <= train.FADER
     assert not seen[0].source.equal(seen[1].source)
 
