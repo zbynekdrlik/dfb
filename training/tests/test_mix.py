@@ -199,6 +199,33 @@ def test_lost_voice_costs_more_than_left_noise():
     assert down > 1.2 * up
 
 
+class Open(torch.nn.Module):
+    """Lets everything through."""
+
+    def forward(self, power):
+        return torch.ones_like(power)
+
+
+def test_a_whistle_with_every_word_costs_more_than_a_hiss_nobody_hears():
+    """The target counted every quiet frequency like a loud one: hiss 50 dB below the voice cost four
+    times as much as a tone 12 dB below it, which the owner heard with every word."""
+    window = torch.tensor(F.windows()[0], dtype=torch.float32)
+    t = torch.arange(96_000) / F.RATE
+    word = ((t % 0.6) < 0.4).float()
+    turn = 2 * torch.pi * torch.cumsum(140 * (1 + 0.05 * torch.sin(3 * t)), 0) / F.RATE
+    voice = (word * sum(torch.sin(h * turn) / h for h in range(1, 40)) * 0.05)[None]
+    tone = (word * torch.sin(2 * torch.pi * 2900 * t))[None]
+    hiss = torch.randn(voice.shape, generator=torch.Generator().manual_seed(0))
+
+    def cost(x, db):
+        left = x * voice.std() * 10 ** (db / 20) / x.std()
+        return train.loss_of(Open(), voice + left, voice, window)
+
+    assert cost(tone, -12) > 2 * cost(hiss, -50)
+    # And it is no reason to take voice away instead.
+    assert cost(tone, -12) > cost(tone, -24) > cost(tone, -36)
+
+
 def test_pool_keeps_quiet_voices_precise():
     pool = train.Pool(4)
     x = torch.randn(3, mix.SAMPLES) * 1e-4
