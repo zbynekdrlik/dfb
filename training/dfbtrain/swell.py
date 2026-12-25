@@ -67,3 +67,14 @@ def stands_out_db(voice, got, lost=0.0, most=None):
     more, less = (got - voice).clamp(min=0), (could - got).clamp(min=0)
     power = _in_bands(more**2 + lost * less**2)
     return 10 / math.log(10) * torch.log1p(power / 10 ** (hidden_db(voice) / 10))
+
+
+@torch.no_grad()
+def swell_db(voice, got):
+    """As in the benchmark, one number for each example: the mean over time of what stands out most, zero
+    where the voice hides everything. Turned down or up as a whole counts for nothing."""
+    voice, got = voice[:, ::EVERY], got[:, ::EVERY]
+    level = (got * voice).sum((1, 2)) / (voice**2).sum((1, 2)).clamp(min=1e-20)
+    more = (got / level.clamp(min=1e-6)[:, None, None] - voice).clamp(min=0)
+    out = 10 * torch.log10(_in_bands(more**2) + 1e-20) - hidden_db(voice)
+    return out.amax(-1).clamp(min=0).mean(1)

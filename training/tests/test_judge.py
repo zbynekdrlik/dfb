@@ -1,0 +1,47 @@
+"""The number that leads a training."""
+
+import numpy as np
+import pytest
+import torch
+
+from dfbtrain import features as F
+from dfbtrain import judge, mix, rooms, swell
+from tests.test_mix import make_stage
+from tests.test_swell import sizes, words
+
+
+def test_whistling_swells_and_a_softer_voice_does_not():
+    t, word, voice = words()
+    tone = word * torch.sin(2 * torch.pi * 2900 * t) * voice.std() * 1.4
+    how_much = lambda x: swell.swell_db(sizes(voice), sizes(x)).item()
+    assert how_much(voice) == 0 and how_much(voice * 0.5) < 0.1
+    assert how_much(voice + 0.1 * tone) > how_much(voice + 0.03 * tone) > 0.5
+    assert how_much(0.5 * (voice + 0.1 * tone)) == pytest.approx(how_much(voice + 0.1 * tone), abs=0.1)
+
+
+def test_clean_is_the_gain_that_swells_as_much_as_today():
+    swells = [[0, 5, 0], [1, 6, 0], [2, 7, 0], [4, 8, 0], [8, 9, 1], [9, 9, 2]]
+    assert judge.clean_db(swells, [3, 4, 3]).tolist() == [4.5, -3, 12]
+
+
+class Through(torch.nn.Module):
+    """Lets everything through and believes no prediction."""
+
+    def forward(self, power, back):
+        return torch.ones_like(power), torch.zeros_like(power)
+
+
+def test_who_does_nothing_gains_nothing(tmp_path, monkeypatch):
+    """And speech and singing are told apart."""
+    monkeypatch.setattr(mix, "SAMPLES", 48_000)
+    rng = np.random.default_rng(0)
+    for name in ("vctk_p1", "vocalset_male1"):
+        x = np.repeat(rng.standard_normal(6 * F.RATE // 8), 8) * 1000
+        np.save(tmp_path / f"{name}.npy", x.astype(np.int16))
+    rooms.make_bank(tmp_path / "bank.dfir", 3, seed=1)
+    stage = make_stage(tmp_path / "stage")
+    material = mix.Material(tmp_path, tmp_path / "bank.dfir", stage, torch.device("cpu"), 5)
+    monkeypatch.setattr(judge.loop, "Streaming", lambda net, *_: lambda block, back: block)
+    got = judge.clean(Through(), material, cases=2, before=0)
+    assert set(got) == {"spoken", "sung"} and all(len(x) == 2 for x in got.values())
+    assert all((abs(x) < 1.5).all() for x in got.values()), got
