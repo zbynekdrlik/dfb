@@ -91,12 +91,12 @@ ASKED = 5
 
 
 def calm(mic, target):
-    """How much of its voice a loop has to keep by ear, (batch): all of it as long as no more comes back
-    than at today's working gain, -20 dB against the voice, and nothing from -14 dB on. There what is left
-    goes round again and grows with every word, which one look at the microphone does not show; whoever
-    has to keep the voice as well leaves the return in it. Speech then had 5 dB less clean gain."""
+    """How much of its voice a loop has to keep by ear, (batch): all of it as long as what comes back is
+    30 dB below the voice, where nobody hears it, and nothing from 20 dB below on, which is today's working
+    gain. There what is left goes round again and grows with every word, which one look at the microphone
+    does not show; whoever has to keep the voice as well leaves the return in it."""
     more = ((mic - target) ** 2).mean(1) / (target**2).mean(1).clamp(min=1e-12)
-    return ((-14 - 10 * torch.log10(more + 1e-9)) / 6).clamp(0, 1)
+    return ((-20 - 10 * torch.log10(more + 1e-9)) / 10).clamp(0, 1)
 
 
 def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02, keeps=None):

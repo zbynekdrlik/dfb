@@ -337,7 +337,7 @@ def test_what_the_return_took_of_the_voice_is_no_fault_of_the_network():
 def test_where_much_comes_back_purity_goes_first_and_elsewhere_the_voice():
     """Asked to keep the voice everywhere, the network left the return in it: 5 dB less clean gain."""
     voice = torch.randn(4, 24_000, generator=torch.Generator().manual_seed(0))
-    back = voice.roll(3_000, 1) * 10 ** (torch.tensor([-60.0, -20.0, -17.0, -13.0]) / 20)[:, None]
+    back = voice.roll(3_000, 1) * 10 ** (torch.tensor([-60.0, -30.0, -25.0, -19.0]) / 20)[:, None]
     keeps = train.calm(voice + back, voice)
     assert keeps.tolist() == pytest.approx([1, 1, 0.5, 0], abs=0.02)
 
