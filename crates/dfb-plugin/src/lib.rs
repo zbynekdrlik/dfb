@@ -1,6 +1,7 @@
 //! The voice filter as a VST3 plug-in for one microphone. This file is all that knows the framework; what it
 //! does with the sound stands in the modules.
 
+pub mod again;
 pub mod channel;
 pub mod log;
 pub mod steps;

@@ -1,6 +1,6 @@
 //! Writes what the watch has counted into a file, from a thread of its own.
 
-use crate::watch::Watch;
+use crate::{again::Again, watch::Watch};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -40,6 +40,7 @@ impl Log {
         let mut file = new_file(folder)?;
         line(&mut file, about)?;
         let (end, ended) = mpsc::channel();
+        let mut again = Again::default();
         let thread = std::thread::Builder::new()
             .name("dfb log".into())
             .spawn(move || {
@@ -49,6 +50,9 @@ impl Log {
                     if !now.sizes.is_empty() {
                         // A full disk must not end the sound; the next line tries again.
                         let _ = line(&mut file, &now.to_string());
+                        if let Some(warning) = again.look(&now) {
+                            let _ = line(&mut file, &warning);
+                        }
                     }
                     if ending {
                         return;
@@ -96,6 +100,34 @@ fn new_file(folder: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The warning stands right behind the look that made it necessary.
+    #[test]
+    fn it_warns_of_a_microphone_that_rings_again_and_again() {
+        let folder = std::env::temp_dir().join(format!("dfb-again-{}", std::process::id()));
+        let watch = Arc::new(Watch::default());
+        let time = Duration::from_millis(5);
+        let log = Log::every(time, &folder, "about", watch.clone()).unwrap();
+        let read = || {
+            let file = fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
+            fs::read_to_string(file.path()).unwrap()
+        };
+        let began = std::time::Instant::now();
+        while !read().contains("RINGS AGAIN AND AGAIN") {
+            assert!(began.elapsed() < Duration::from_secs(20), "{}", read());
+            watch.howl(1000.0);
+            watch.levels(1.0, 0.1, 1.0);
+            watch.block(64);
+            std::thread::sleep(time);
+        }
+        drop(log);
+        let text = read();
+        fs::remove_dir_all(&folder).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines.iter().position(|l| l.contains("RINGS")).unwrap();
+        assert!(lines[at].contains("looks; 1000 Hz x"), "{text}");
+        assert!(lines[at - 1].contains("howls 1000 Hz"), "{text}");
+    }
 
     /// The lines in between are all that is left when the host has crashed.
     #[test]
