@@ -1122,6 +1122,30 @@ mod tests {
         }
     }
 
+    /// However little of the network is asked for, the gain was set with it. Without any of it nothing has failed.
+    #[test]
+    fn a_network_that_fails_leaves_it_as_low_at_any_amount() {
+        for (amount, level, wanted_db) in [
+            (0.5, 1.0, -12.0),
+            (0.2, 1.0, -12.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.25, -12.0412),
+        ] {
+            let mut c = Canceller::new(1024, 64, Takes(f32::NAN));
+            c.blend(amount, level);
+            let mut before = [0.0; 64];
+            for b in noise(64 * 20, 7).as_chunks::<64>().0 {
+                let mut block = *b;
+                assert_eq!(c.process_hop(&mut block), Fault::Gain);
+                let wanted = before.map(|m| 10f32.powf(wanted_db / 20.0) * m);
+                for (o, w) in block.iter().zip(wanted) {
+                    assert!((o - w).abs() < 1e-5, "{amount}: {o} instead of {w}");
+                }
+                before = *b;
+            }
+        }
+    }
+
     /// The gain was raised with the network on, so its first step must not be louder than it was set.
     #[test]
     fn switched_on_while_off_it_is_low_from_the_first_step() {

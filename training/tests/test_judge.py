@@ -31,16 +31,36 @@ class Through(torch.nn.Module):
         return torch.ones_like(power), torch.zeros_like(power)
 
 
-def test_who_does_nothing_gains_nothing(tmp_path, monkeypatch):
-    """And speech and singing are told apart."""
-    monkeypatch.setattr(mix, "SAMPLES", 48_000)
+def noises(folder):
     rng = np.random.default_rng(0)
     for name in ("vctk_p1", "vocalset_male1"):
         x = np.repeat(rng.standard_normal(6 * F.RATE // 8), 8) * 1000
-        np.save(tmp_path / f"{name}.npy", x.astype(np.int16))
-    rooms.make_bank(tmp_path / "bank.dfir", 3, seed=1)
-    stage = make_stage(tmp_path / "stage")
-    material = mix.Material(tmp_path, tmp_path / "bank.dfir", stage, torch.device("cpu"), 5)
+        np.save(folder / f"{name}.npy", x.astype(np.int16))
+    rooms.make_bank(folder / "bank.dfir", 3, seed=1)
+    stage = make_stage(folder / "stage")
+    return mix.Material(folder, folder / "bank.dfir", stage, torch.device("cpu"), 5)
+
+
+class Half(torch.nn.Module):
+    """Turns everything down by 6 dB."""
+
+    def forward(self, power, back):
+        return torch.full_like(power, 0.5), torch.zeros_like(power)
+
+
+def test_turning_down_gains_nothing(tmp_path, monkeypatch):
+    """The loop is quieter and so is the voice, which a fader does as well."""
+    monkeypatch.setattr(mix, "SAMPLES", 48_000)
+    material = noises(tmp_path)
+    monkeypatch.setattr(judge.loop, "Streaming", lambda net, *_: lambda block, back: 0.5 * block)
+    got = judge.clean(Half(), material, cases=2, before=0)
+    assert all((abs(x) < 1.5).all() for x in got.values()), got
+
+
+def test_who_does_nothing_gains_nothing(tmp_path, monkeypatch):
+    """And speech and singing are told apart."""
+    monkeypatch.setattr(mix, "SAMPLES", 48_000)
+    material = noises(tmp_path)
     monkeypatch.setattr(judge.loop, "Streaming", lambda net, *_: lambda block, back: block)
     got = judge.clean(Through(), material, cases=2, before=0)
     assert set(got) == {"spoken", "sung"} and all(len(x) == 2 for x in got.values())

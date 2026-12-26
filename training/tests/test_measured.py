@@ -66,6 +66,18 @@ def test_in_front_of_a_loudspeaker_the_sound_comes_straight(tmp_path):
     assert (front > -8).all() and front.max() > 4, front
 
 
+def test_a_bank_that_is_made_again_leaves_the_one_in_use_alone(tmp_path):
+    """A training reads from the file for as long as it runs."""
+    path = tmp_path / "bank.dfir"
+    rooms.make_bank(path, 2, seed=1)
+    in_use = rooms.read_bank(path)
+    before = np.array(in_use)
+    rooms.make_bank(path, 2, seed=2)
+    np.testing.assert_array_equal(in_use, before)
+    assert not np.array_equal(rooms.read_bank(path), before)
+    assert [p.name for p in tmp_path.iterdir()] == ["bank.dfir"]
+
+
 def test_the_held_out_hall_is_not_in_the_training_bank(tmp_path):
     halls(tmp_path / "m", ["aachen_chapel"])
     try:

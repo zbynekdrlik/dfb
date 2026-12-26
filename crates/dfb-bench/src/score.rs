@@ -827,6 +827,16 @@ mod tests {
         }
     }
 
+    /// The hall still rings from the clip before, in today's channel as well.
+    #[test]
+    fn nothing_scores_zero_in_a_known_hall_too() {
+        (0..4u64).into_par_iter().for_each(|k| {
+            let c = in_case(k, |case| clean(case, &syllables(k + 1), &mut Nothing, 0));
+            assert!(c.louder_db.abs() < 0.1, "case {k}: {c:?}");
+            assert_eq!(c.today.swell_db, c.with[0].swell_db, "case {k}");
+        });
+    }
+
     #[test]
     fn turning_down_by_6_db_scores_zero() {
         let useful = quantile(made(Some(from_db(-6.0))).iter().map(|s| s.useful_db), 0.5);

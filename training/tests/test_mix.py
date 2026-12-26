@@ -192,6 +192,65 @@ def test_most_loops_go_on_in_the_same_hall(material, monkeypatch):
     assert not seen[0].source.equal(seen[1].source)
 
 
+def in_its_hall(batch):
+    """How alike a click behind the voice sounds to the hall of its loop, one value for each example."""
+    halls = batch.setting.rooms[:, 0]
+    heard = batch.source[:, F.RATE : F.RATE + halls.shape[1]]
+    return torch.nn.functional.cosine_similarity(heard, halls)
+
+
+@pytest.fixture
+def only_clicks(material, monkeypatch):
+    """No voice, and behind it one click of the loudspeaker after a second."""
+
+    def click(n):
+        x = torch.zeros(n, mix.SAMPLES)
+        x[:, F.RATE] = mix.SAMPLES**0.5
+        return x
+
+    monkeypatch.setattr(mix, "THROUGH_HALL", 1.0)
+    monkeypatch.setattr(material.behind, "draw", click)
+    monkeypatch.setattr(material, "_voice", lambda sung=None: np.zeros(mix.SAMPLES, np.float32))
+    return material
+
+
+def test_the_music_comes_through_the_hall_the_loop_goes_on_in(only_clicks, monkeypatch):
+    """A loop that goes on gets its old hall back. The music had been put through the new one by then, and
+    a training heard music and return through the same known hall only in one loop out of four."""
+    seen, halls = [], train.Halls()
+
+    def heard(b, kind, net, halls):
+        seen.append(b)
+        halls.learned = [torch.zeros(24, 1) for _ in range(3)]
+        return b.source, torch.zeros_like(b.source)
+
+    monkeypatch.setattr(train, "heard", heard)
+    for _ in range(3):
+        train.fill(train.Pool(24), only_clicks, None, 24, *train.PAIR.values(), halls=halls)
+    for b in seen:
+        assert (in_its_hall(b) > 0.999).all(), in_its_hall(b)
+
+
+def test_the_second_look_of_a_check_is_all_about_the_other_voice(only_clicks, material, monkeypatch):
+    """Its gate and compressor stood at the level of the first one, which may be 35 dB off."""
+    looks = lambda batch: [b for _, b, halls in train.in_known_halls("both", batch) if learns(halls)]
+
+    def learns(halls):
+        halls.learned = [torch.zeros(8, 1) for _ in range(3)]
+        return True
+
+    for b in looks(material.batch(8, (-4, 10))):
+        assert (in_its_hall(b) > 0.999).all(), in_its_hall(b)
+    monkeypatch.undo()
+    batch = material.batch(8, (-4, 10))
+    batch.setting.channel_db = torch.arange(8.0)
+    first, second = looks(batch)
+    assert first.setting.channel_db.tolist() == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert second.voice.equal(batch.voice.roll(1, 0))
+    assert second.setting.channel_db.tolist() == [7, 0, 1, 2, 3, 4, 5, 6]
+    assert second.setting.delay.equal(batch.setting.delay)
+
+
 def test_joined_batches_keep_each_example_together(material):
     a, b = material.batch(2, (-8, 0)), material.batch(3, (2, 8))
     order = torch.tensor([4, 0, 3, 1, 2])
