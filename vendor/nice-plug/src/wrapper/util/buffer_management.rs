@@ -293,6 +293,11 @@ impl BufferManager {
 
                         crate::nice_debug_assert!(num_samples <= channel.capacity());
                         channel.resize(num_samples, 0.0);
+                        // The channels of an inactive bus may be null pointers
+                        if unsafe { (*input_channel_pointer).is_null() } {
+                            channel.fill(0.0);
+                            continue;
+                        }
                         channel.copy_from_slice(unsafe {
                             std::slice::from_raw_parts_mut(
                                 (*input_channel_pointer).add(sample_offset),
