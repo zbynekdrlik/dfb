@@ -6,6 +6,8 @@
 pub struct Steps {
     /// The step that is being filled, in the places where the one before has gone out.
     queue: Vec<f32>,
+    /// What came in beside that step.
+    beside: Vec<f32>,
     at: usize,
     whole: bool,
     /// The last half step that went out.
@@ -16,6 +18,7 @@ impl Steps {
     pub fn new(step: usize) -> Self {
         Self {
             queue: vec![0.0; step],
+            beside: vec![0.0; step],
             at: 0,
             whole: true,
             last: vec![0.0; step / 2],
@@ -47,13 +50,20 @@ impl Steps {
         Some(&self.queue)
     }
 
-    /// Works on a block in place.
-    pub fn run(&mut self, mut sound: &mut [f32], mut work: impl FnMut(&mut [f32])) {
+    /// Works on a block in place. The work also gets what came in at the same time by the other input, `beside`,
+    /// which is as long as the block.
+    pub fn run(
+        &mut self,
+        mut sound: &mut [f32],
+        mut beside: &[f32],
+        mut work: impl FnMut(&mut [f32], &[f32]),
+    ) {
+        assert_eq!(sound.len(), beside.len(), "both inputs are of one block");
         let step = self.queue.len();
         self.next(sound.len());
         if self.whole {
-            for block in sound.chunks_exact_mut(step) {
-                work(block);
+            for (block, beside) in sound.chunks_exact_mut(step).zip(beside.chunks_exact(step)) {
+                work(block, beside);
                 self.last.copy_from_slice(&block[step / 2..]);
             }
             return;
@@ -62,12 +72,13 @@ impl Steps {
             let n = sound.len().min(step - self.at);
             let (now, later) = sound.split_at_mut(n);
             now.swap_with_slice(&mut self.queue[self.at..self.at + n]);
+            self.beside[self.at..self.at + n].copy_from_slice(&beside[..n]);
             self.at += n;
             if self.at == step {
-                work(&mut self.queue);
+                work(&mut self.queue, &self.beside);
                 self.at = 0;
             }
-            sound = later;
+            (sound, beside) = (later, &beside[n..]);
         }
     }
 
@@ -85,11 +96,16 @@ mod tests {
 
     const STEP: usize = 128;
 
-    /// A work that can be followed: every step comes out one step later, twice as loud.
-    fn work() -> impl FnMut(&mut [f32]) {
+    /// A work that can be followed: every step comes out one step later, twice as loud. What came in beside it is
+    /// of the same moment.
+    fn work() -> impl FnMut(&mut [f32], &[f32]) {
         let mut last = vec![0.0; STEP];
-        move |b: &mut [f32]| {
+        move |b: &mut [f32], beside: &[f32]| {
             assert_eq!(b.len(), STEP);
+            assert!(
+                b.iter().zip(beside).all(|(b, o)| *o == -b),
+                "another moment"
+            );
             for (b, l) in b.iter_mut().zip(&mut last) {
                 (*b, *l) = (2.0 * *l, *b);
             }
@@ -106,10 +122,15 @@ mod tests {
                 break;
             }
             let (now, later) = rest.split_at_mut((*size).min(rest.len()));
-            steps.run(now, &mut work);
+            run(steps, now, &mut work);
             rest = later;
         }
         sound
+    }
+
+    fn run(steps: &mut Steps, block: &mut [f32], work: impl FnMut(&mut [f32], &[f32])) {
+        let beside: Vec<f32> = block.iter().map(|b| -b).collect();
+        steps.run(block, &beside, work);
     }
 
     fn late_by(delay: usize, len: usize) -> Vec<f32> {
@@ -145,15 +166,15 @@ mod tests {
         let mut work = work();
         let mut sound: Vec<f32> = (1..=64 * STEP).map(|n| n as f32).collect();
         let (whole, rest) = sound.split_at_mut(8 * STEP);
-        steps.run(whole, &mut work);
+        run(&mut steps, whole, &mut work);
         assert_eq!(steps.delay(), 0);
         // One block is cut in two, as at the end of a loop in the arrangement; then all is as before.
         let (short, rest) = rest.split_at_mut(48);
-        steps.run(short, &mut work);
+        run(&mut steps, short, &mut work);
         let (other, rest) = rest.split_at_mut(80);
-        steps.run(other, &mut work);
+        run(&mut steps, other, &mut work);
         for block in rest.chunks_mut(STEP) {
-            steps.run(block, &mut work);
+            run(&mut steps, block, &mut work);
             assert_eq!(steps.delay(), STEP);
         }
         let from = 8 * STEP + 128;

@@ -32,6 +32,9 @@ pub struct Watch {
     faults: AtomicU32,
     /// Energy of the microphone, of what is expected to come back, and of what goes out.
     levels: [AtomicU64; 3],
+    /// Energy of all that the PA plays, and the time (µs) after which it is heard; 0 for not known.
+    pa: AtomicU64,
+    first_us: AtomicU32,
     howls: Vec<AtomicU32>,
 }
 
@@ -45,6 +48,8 @@ impl Default for Watch {
             sizes: zeros(SIZES),
             faults: AtomicU32::new(0),
             levels: Default::default(),
+            pa: AtomicU64::new(0),
+            first_us: AtomicU32::new(0),
             howls: zeros(HIGHEST / HERTZ + 1),
         }
     }
@@ -73,6 +78,16 @@ impl Watch {
                 sum.fetch_add((energy.min(MOST) / UNIT) as u64, Relaxed);
             }
         }
+    }
+
+    /// The energy of one step of all that the PA plays, and after how many milliseconds the microphone hears it.
+    pub fn pa(&self, energy: f32, first_ms: Option<f32>) {
+        if energy.is_finite() {
+            let parts = (energy.min(MOST) / UNIT) as u64;
+            self.pa.fetch_add(parts, Relaxed);
+        }
+        let first = first_ms.map_or(0, |ms| (ms * 1000.0) as u32);
+        self.first_us.store(first, Relaxed);
     }
 
     pub fn howl(&self, hz: f32) {
@@ -110,6 +125,8 @@ impl Watch {
             faults: self.faults.swap(0, Relaxed),
             back_db: against(back),
             out_db: against(out),
+            pa_db: against(self.pa.swap(0, Relaxed) as f32),
+            first_ms: Some(self.first_us.swap(0, Relaxed) as f32 / 1000.0).filter(|ms| *ms > 0.0),
             howls: (self.howls.iter().enumerate())
                 .map(|(class, c)| (class * HERTZ, c.swap(0, Relaxed)))
                 .filter(|(_, c)| *c > 0)
@@ -134,6 +151,10 @@ pub struct Report {
     /// first comes to 0, the nearer the loop is to ringing.
     pub back_db: Option<f32>,
     pub out_db: Option<f32>,
+    /// All that the PA plays, against the microphone, and after how long it is heard there. Nothing when the host
+    /// does not hand it over.
+    pub pa_db: Option<f32>,
+    pub first_ms: Option<f32>,
     /// Frequency of a howl and how often it was cut.
     pub howls: Vec<(usize, u32)>,
 }
@@ -152,6 +173,8 @@ impl fmt::Display for Report {
         let sound: Vec<String> = [
             level("back", self.back_db),
             level("out", self.out_db),
+            level("PA", self.pa_db),
+            (self.first_ms).map(|ms| format!("PA heard after {ms:.1} ms")),
             (!rang.is_empty()).then(|| format!("howls{rang}")),
         ]
         .into_iter()

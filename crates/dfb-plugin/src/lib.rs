@@ -18,8 +18,9 @@ use watch::Watch;
 pub struct Dfb {
     settings: Arc<Settings>,
     channel: Option<Channel>,
-    /// Both channels of a track as one.
+    /// Both channels of a track as one, and both of what the PA plays.
     mono: Vec<f32>,
+    pa: Vec<f32>,
     log: Option<Log>,
 }
 
@@ -31,6 +32,9 @@ struct Settings {
     off: BoolParam,
     #[id = "drop"]
     drop: FloatParam,
+    /// How soon the loudspeakers can be heard at the microphone at all, counted from what goes out here.
+    #[id = "after"]
+    after: FloatParam,
 }
 
 impl Default for Settings {
@@ -39,6 +43,10 @@ impl Default for Settings {
         let drops = FloatRange::Linear {
             min: 0.0,
             max: 24.0,
+        };
+        let times = FloatRange::Linear {
+            min: 0.0,
+            max: 40.0,
         };
         Self {
             amount: FloatParam::new("Amount", 1.0, all)
@@ -49,15 +57,38 @@ impl Default for Settings {
             drop: FloatParam::new("Safety drop", 12.0, drops)
                 .with_unit(" dB")
                 .with_step_size(0.5),
+            // The converters both ways and two metres of air take longer in any hall.
+            after: FloatParam::new("PA heard after", 5.0, times)
+                .with_unit(" ms")
+                .with_step_size(0.5),
         }
     }
 }
+
+/// The loudspeakers play both sides, and the hall mixes them.
+const PA: &[NonZeroU32] = &[new_nonzero_u32(2)];
 
 const fn layout(channels: u32) -> AudioIOLayout {
     AudioIOLayout {
         main_input_channels: NonZeroU32::new(channels),
         main_output_channels: NonZeroU32::new(channels),
+        aux_input_ports: PA,
+        names: PortNames {
+            aux_inputs: &["PA"],
+            ..PortNames::const_default()
+        },
         ..AudioIOLayout::const_default()
+    }
+}
+
+/// Of all sides from sample `from` on; silence when there is none, or no more of them.
+fn mean(sides: &[&mut [f32]], from: usize, out: &mut [f32]) {
+    out.fill(0.0);
+    let share = 1.0 / sides.len().max(1) as f32;
+    for side in sides {
+        for (o, s) in out.iter_mut().zip(side.get(from..).unwrap_or_default()) {
+            *o += share * s;
+        }
     }
 }
 
@@ -69,7 +100,7 @@ impl Dfb {
         let watch = Arc::new(Watch::default());
         // First of all the old ones: a channel for another rate must not go on.
         (self.log, self.channel) = (None, None);
-        self.mono = vec![0.0; most];
+        (self.mono, self.pa) = (vec![0.0; most], vec![0.0; most]);
         let version = Self::VERSION;
         let (net, which) = weights::network(folder);
         let mut about = format!("dfb {version} at {rate} Hz, blocks up to {most}, {which}");
@@ -86,8 +117,9 @@ impl Dfb {
         });
     }
 
-    /// The sides of a track in place, all with the same sound afterwards.
-    fn run(&mut self, sides: &mut [&mut [f32]]) {
+    /// The sides of a track in place, all with the same sound afterwards. `pa` are the sides of what the
+    /// loudspeakers play, none when the host does not hand it over.
+    fn run(&mut self, sides: &mut [&mut [f32]], pa: &[&mut [f32]]) {
         let s = &self.settings;
         let Some(channel) = &mut self.channel else {
             let level = lower(s.drop.value());
@@ -98,18 +130,14 @@ impl Dfb {
             return;
         };
         channel.set(s.amount.value(), s.off.value(), s.drop.value());
-        let share = 1.0 / sides.len().max(1) as f32;
+        channel.heard_after(s.after.value());
         // A host that hands over more than it said still gets all of it back.
         for from in (0..sides.first().map_or(0, |s| s.len())).step_by(self.mono.len().max(1)) {
             let n = (sides[0].len() - from).min(self.mono.len());
-            let mono = &mut self.mono[..n];
-            mono.fill(0.0);
-            for side in sides.iter() {
-                for (m, s) in mono.iter_mut().zip(&side[from..]) {
-                    *m += share * s;
-                }
-            }
-            channel.run(mono);
+            let (mono, feed) = (&mut self.mono[..n], &mut self.pa[..n]);
+            mean(sides, from, mono);
+            mean(pa, from, feed);
+            channel.run(mono, feed);
             for side in sides.iter_mut() {
                 side[from..from + n].copy_from_slice(mono);
             }
@@ -159,10 +187,11 @@ impl Plugin for Dfb {
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        _: &mut AuxiliaryBuffers,
+        beside: &mut AuxiliaryBuffers,
         _: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        self.run(buffer.as_slice());
+        let pa = beside.inputs.first_mut().map(|pa| &*pa.as_slice());
+        self.run(buffer.as_slice(), pa.unwrap_or_default());
         // It keeps working in silence: Windows would move its memory out to the disk.
         ProcessStatus::KeepAlive
     }
@@ -193,7 +222,7 @@ mod tests {
         for k in 0..blocks {
             let part = k * 256..(k + 1) * 256;
             let mut now: Vec<&mut [f32]> = sides.iter_mut().map(|s| &mut s[part.clone()]).collect();
-            dfb.run(&mut now);
+            dfb.run(&mut now, &[]);
         }
     }
 
@@ -212,7 +241,8 @@ mod tests {
         let mut alone = vec![mean.clone()];
         let net = weights::network(None).0;
         let mut channel = Channel::new(48_000.0, net, Arc::default()).unwrap();
-        mean.chunks_mut(256).for_each(|b| channel.run(b));
+        channel.heard_after(5.0);
+        (mean.chunks_mut(256)).for_each(|b| channel.run(b, &[0.0; 256][..b.len()]));
         let mut track = vec![left, right];
         for sides in [&mut track, &mut alone] {
             let mut dfb = Dfb::default();
@@ -221,6 +251,39 @@ mod tests {
             assert!(sides.iter().all(|s| *s == mean), "{} sides", sides.len());
         }
         assert!(mean.iter().any(|s| s.abs() > 0.01), "nothing came out");
+    }
+
+    /// Both sides of the PA reach the canceller as one, and what they are is in the log.
+    #[test]
+    fn the_second_input_is_the_sound_of_the_pa() {
+        let folder = silent_folder("pa");
+        let mut dfb = Dfb::default();
+        dfb.prepare(48_000.0, 512, Some(&folder));
+        let (left, right) = (sound(48_128, 180.0), sound(48_128, 410.0));
+        let mean: Vec<f32> = (left.iter().zip(&right))
+            .map(|(l, r)| 0.5 * (l + r))
+            .collect();
+        let mut channel = Channel::new(48_000.0, weights::network(None).0, Arc::default()).unwrap();
+        channel.heard_after(5.0);
+        let mut microphone = sound(48_128, 300.0);
+        let mut wanted = microphone.clone();
+        for (w, pa) in wanted.chunks_mut(256).zip(mean.chunks(256)) {
+            channel.run(w, pa);
+        }
+        let mut sides = [left, right];
+        for (k, m) in microphone.chunks_mut(256).enumerate() {
+            let part = k * 256..k * 256 + m.len();
+            let [l, r] = sides.each_mut().map(|s| &mut s[part.clone()]);
+            dfb.run(&mut [m], &[l, r]);
+        }
+        assert!(microphone == wanted);
+        let mut alone = vec![sound(48_128, 300.0)];
+        let mut deaf = Dfb::default();
+        deaf.prepare(48_000.0, 512, None);
+        through(&mut deaf, &mut alone);
+        assert!(alone[0] != wanted, "the PA makes no difference");
+        dfb.log = None;
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     /// The host asks for sound also after a plug-in has said no, and nice-plug then ends the whole host.
