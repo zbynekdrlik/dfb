@@ -20,6 +20,13 @@ impl Room {
     }
 }
 
+/// When a loudspeaker is first heard at a place: the first sample within 30 dB of the loudest one.
+pub fn first_sound(place: &[f32]) -> usize {
+    let loudest = place.iter().fold(0.0, |a: f32, h| a.max(h.abs()));
+    let heard = |h: &f32| h.abs() > 0.03 * loudest;
+    place.iter().position(heard).unwrap_or(place.len())
+}
+
 #[derive(Debug)]
 pub enum BankError {
     Io(io::Error),
@@ -103,6 +110,12 @@ mod tests {
     #[test]
     fn bank_round_trip() {
         assert_eq!(parse_bank(&bank_bytes(&rooms())).unwrap(), rooms());
+    }
+
+    #[test]
+    fn the_first_sound_is_not_the_noise_before_it() {
+        assert_eq!(first_sound(&[0.0, 0.01, -0.02, -0.1, 1.0, 0.3]), 3);
+        assert_eq!(first_sound(&[0.0; 5]), 5, "never");
     }
 
     #[test]

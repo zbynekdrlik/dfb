@@ -40,11 +40,18 @@ cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
 #   the hall was heard for 16 s before, which is how a microphone lives; without it, it was just switched on.
 #   `--before <folder>` takes those 16 s from there: a singer in a hall known from speech
 #   `--moving` walks while it is measured. `listen --known 2` writes the sound of a case
+# `clean ... --known 2 --band ~/data/dfb/bench/band --before-music --feed`: the PA plays music as well, 10 dB below
+#   the voice (`--music`), alone before the first word and then under it, and the canceller hears what the PA plays.
+#   `--stage 1.5` lets the same music also come straight from the stage, 1.5 m away
 uv run python -m dfbtrain.judge <weights>  # rough, on the card of dev2, only to compare steps of one training
 # the opponents without a network: `none`, `notch`, and `shift=3`, a frequency shift alone
 # `harm` must pass before any gain counts
 cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
 #   and the same with ~/data/dfb/bench/stage-valid
+# and with a PA that plays the stage too: the module then takes 3 dB of what comes straight from the stage under the
+#   voice and 4 in the pause. It must not become more; the limits above stay what is wanted
+cargo run --release -p dfb-bench -- harm --processor live:<weights> ~/data/dfb/bench/band \
+  --rooms ~/data/dfb/rooms/front-valid.dfir --voices ~/data/dfb/bench/valid-speakers   # and `--feed`
 ```
 
 ## Rules
