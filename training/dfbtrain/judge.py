@@ -54,10 +54,11 @@ def _voices(people, cases, rng):
     return np.stack(out)
 
 
-def _swells(voice, mic, back=None, net=None):
-    """What whistles beside each voice in what goes out, one row after the other."""
+def _heard(voice, mic, back=None, net=None):
+    """What whistles beside each voice in what goes out, and how loud the voice still is there (dB), one row
+    after the other."""
     window = torch.tensor(F.windows()[0], dtype=torch.float32, device=voice.device)
-    out = []
+    swells, levels = [], []
     for k in range(0, len(voice), ROWS):
         rows = slice(k, k + ROWS)
         got = F.spectra(mic[rows], window)
@@ -65,8 +66,11 @@ def _swells(voice, mic, back=None, net=None):
             wrong = F.spectra(back[rows], window)
             gains, shares = net(F.power_of(got, window), F.power_of(wrong, window))
             got = gains * (got - shares * wrong)
-        out.append(swell_db(F.spectra(voice[rows], window).abs(), got.abs()))
-    return torch.cat(out)
+        own, got = F.spectra(voice[rows], window).abs(), got.abs()
+        swells.append(swell_db(own, got))
+        level = (got * own).sum((1, 2)) / (own**2).sum((1, 2)).clamp(min=1e-20)
+        levels.append(20 * torch.log10(level + 1e-6))
+    return [torch.cat(x).cpu().numpy() for x in (swells, levels)]
 
 
 @torch.no_grad()
@@ -83,8 +87,8 @@ def clean(net, material, cases=24, before=2, seed=1):
     delay = torch.tensor(rng.integers(192, 1200, n), device=device)
     level = torch.tensor([20 * math.log10(x.std()) for x in rounds[-1]], dtype=torch.float32, device=device)
 
-    def setting(gains):
-        """Every case at every gain."""
+    def setting(gains, level):
+        """Every case at every gain, with gate and compressor set for voices of this `level`."""
         times, gain = len(gains), torch.tensor(gains, device=device).repeat_interleave(n) + WORKING
         still = torch.zeros(times * n, device=device)
         return loop.Setting(
@@ -97,14 +101,18 @@ def clean(net, material, cases=24, before=2, seed=1):
         )
 
     voice = torch.tensor(rounds[-1], device=device)
-    today = _swells(voice, loop.run(voice, setting([0.0]))[0]).cpu().numpy()
-    learned, everywhere = SimpleNamespace(learned=None), setting(GAINS)
+    today, loud = _heard(voice, loop.run(voice, setting([0.0], level))[0])
+    # Set for the microphone, the compressor would have less to do behind a network that turns down.
+    kept = torch.tensor(_heard(voice, voice, torch.zeros_like(voice), net)[1], device=device)
+    learned, everywhere = SimpleNamespace(learned=None), setting(GAINS, level + kept)
     stays = torch.full((len(GAINS) * n,), 0.9995, device=device)
     for x in rounds:
         source = torch.tensor(x, device=device).repeat(len(GAINS), 1)
         mic, back = loop.run(source, everywhere, net, stays, guided=True, halls=learned)
-    swells = _swells(source, mic, back, net).cpu().numpy().reshape(len(GAINS), n)
+    swells, levels = (x.reshape(len(GAINS), n) for x in _heard(source, mic, back, net))
+    # What the network took of the voice is not louder in the hall, whatever the fader says.
     values = clean_db(swells, today)
+    values += [np.interp(v, GAINS, x) for v, x in zip(values, levels.T)] - loud
     return {name: values[k * cases : (k + 1) * cases] for k, name in enumerate(kinds)}
 
 

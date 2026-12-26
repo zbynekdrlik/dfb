@@ -121,11 +121,14 @@ def make_bank(path, count, seed):
 def write_bank(path, made, count):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as f:
+    # A training that is running reads from the old file until it ends.
+    new = path.with_suffix(".new")
+    with new.open("wb") as f:
         for k, room in enumerate(made):
             if k == 0:
                 f.write(MAGIC + struct.pack("<4I", RATE, count, TAPS, len(room)))
             f.write(room.astype("<f4").tobytes())
+    new.replace(path)
 
 
 def read_bank(path):

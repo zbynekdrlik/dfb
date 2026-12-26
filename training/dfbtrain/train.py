@@ -212,9 +212,10 @@ def in_known_halls(name, batch):
     """The loops of a check, and then the same ones with the voice of another example, in the halls that
     the canceller knows by then: name, batch and halls of each."""
     halls, end = Halls(share=1.0), batch.setting.gain_db[:, 1].cpu()
-    yield name, replace(batch, setting=halls.go_on(replace(batch.setting), end, end)), halls
-    source, voice = batch.source.roll(1, 0), batch.voice.roll(1, 0)
-    yield name, mix.Batch(source, voice, halls.go_on(replace(batch.setting), end, end)), halls
+    yield name, batch.moved(halls.go_on(replace(batch.setting), end, end)), halls
+    # The halls and gains of `other` are taken over from the loops before, what belongs to its voice stays.
+    other = mix.rolled(batch)
+    yield name, other.moved(halls.go_on(replace(other.setting), end, end)), halls
 
 
 def heard(batch, kind, net, halls=None):
@@ -256,7 +257,7 @@ def fill(pool, material, net, n, *kinds, halls=None):
         halls.order = order if halls.order is None else halls.order
         b = mix.join(batches, halls.order)
         ends = torch.tensor([k.gain_db for c, k in zip(counts, kinds) for _ in range(c)])[halls.order]
-        b.setting = halls.go_on(b.setting, *ends.T)
+        b = b.moved(halls.go_on(replace(b.setting), *ends.T))
         mic, back = heard(b, kinds[0], net, halls)
     pool.add(mic, b.source, back)
 

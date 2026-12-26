@@ -513,8 +513,9 @@ impl<G: PairGain> Canceller<G> {
         (self.begun, self.late) = (false, false);
     }
 
-    /// Between what came in one step ago and what is left of it.
-    fn mix(&mut self, block: &mut [f32]) {
+    /// Between what came in one step ago and what is left of it. When the network `failed`, the block is the
+    /// lowered microphone, and none of the full one comes on top.
+    fn mix(&mut self, block: &mut [f32], failed: bool) {
         const ALL: [f32; 2] = [1.0, 1.0];
         let from = self.blend;
         if from == ALL && self.wanted == ALL {
@@ -527,7 +528,11 @@ impl<G: PairGain> Canceller<G> {
         let late = &self.mic[self.mic.len() - 2 * hop..];
         for (k, (b, m)) in block.iter_mut().zip(late).enumerate() {
             let t = (k + 1) as f32 / hop as f32;
-            let [amount, level] = std::array::from_fn(|i| from[i] + t * (self.blend[i] - from[i]));
+            let [mut amount, level] =
+                std::array::from_fn(|i| from[i] + t * (self.blend[i] - from[i]));
+            if failed && amount > 0.0 {
+                amount = 1.0;
+            }
             *b = level * (m + amount * (*b - m));
         }
     }
@@ -557,7 +562,7 @@ impl<G: PairGain> Canceller<G> {
         }
         // It learns from what the network and the cuts did, not from what is done to it afterwards.
         self.learn_from(block);
-        self.mix(block);
+        self.mix(block, fault == Fault::Gain);
         if let Some(shift) = &mut self.shift {
             shift.process(block);
         }

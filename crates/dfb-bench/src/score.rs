@@ -496,12 +496,12 @@ pub struct Clean {
 
 /// Only [`Score::clean_db`], [`Score::swell_today_db`] and [`Score::swell_db`],
 /// in a quarter of the time, and what hangs behind the words. `before` is what
-/// the processing has heard in the same loop until then; with nothing it was
-/// switched on just now.
+/// was heard in the same loop until then, by today's channel as well: the hall
+/// still rings from it. With nothing the processing was switched on just now.
 pub fn clean(case: &Case, before: &[f32], p: &mut dyn Processor, delay: usize) -> Clean {
     let mut nothing = Nothing;
     let (mut today, mut with) = (
-        Trial::new(case, &mut nothing),
+        Trial::new(case, &mut nothing).after(before),
         Trial::new(case, p).after(before),
     );
     let normal = today.first_ring() - MARGIN_DB;

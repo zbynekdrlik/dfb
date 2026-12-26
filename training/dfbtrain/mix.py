@@ -1,6 +1,6 @@
 """Training examples: a dry voice, everything else a microphone hears, and the loop around it."""
 
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +61,19 @@ class Batch:
     source: torch.Tensor  # what the microphone would hear with the PA off; also what is wanted
     voice: torch.Tensor  # the dry voice alone
     setting: loop.Setting
+    played: torch.Tensor  # what the loudspeakers play beside the voice, before it went through the hall
+
+    def moved(self, setting):
+        """The same sounds in the loops of `setting`: what the loudspeakers play comes through its halls."""
+        there, here = (through(self.played, s.rooms[:, 0]) for s in (setting, self.setting))
+        return replace(self, setting=setting, source=self.source + there - here)
+
+
+def rolled(batch):
+    """Every example in the place of the one before it, with all that belongs to it."""
+    if is_dataclass(batch):
+        return replace(batch, **{f.name: rolled(getattr(batch, f.name)) for f in fields(batch)})
+    return batch.roll(1, 0)
 
 
 def join(batches, order):
@@ -180,10 +193,14 @@ class Behind:
 
 
 def through(x, halls):
-    """Each sound as it is heard through its hall, as loud as before."""
-    size = x.shape[1] + halls.shape[1]
-    wet = torch.fft.irfft(torch.fft.rfft(x, size) * torch.fft.rfft(halls, size), size)[:, : x.shape[1]]
-    return wet * x.std(1, keepdim=True) / wet.std(1, keepdim=True).clamp(min=1e-9)
+    """Each sound as it is heard through its hall, as loud as before. A few at a time, and no silence: beside
+    a training there is little room on a card."""
+    size, out = x.shape[1] + halls.shape[1], torch.zeros_like(x)
+    for rows in x.any(1).nonzero()[:, 0].split(32):
+        wet = torch.fft.rfft(x[rows], size) * torch.fft.rfft(halls[rows], size)
+        wet = torch.fft.irfft(wet, size)[:, : x.shape[1]]
+        out[rows] = wet * x[rows].std(1, keepdim=True) / wet.std(1, keepdim=True).clamp(min=1e-9)
+    return out
 
 
 class Material:
@@ -238,9 +255,10 @@ class Material:
         chosen = self.rng.integers(0, len(self.rooms), n)
         halls = torch.tensor(np.stack([self.rooms[k] for k in chosen]), device=self.device)
         behind = self.behind.draw(n)
-        played = (self.behind.uniform(n, 0, 1) < THROUGH_HALL)[:, None]
-        behind = torch.where(played, through(behind, halls[:, 0]), behind)
+        there = (self.behind.uniform(n, 0, 1) < THROUGH_HALL)[:, None]
         behind = behind * 10 ** ((level - self.behind.uniform(n, 5, 40)) / 20)[:, None]
+        played = there * behind
+        behind = torch.where(there, through(played, halls[:, 0]), behind)
         voice = voice * self.until(n)
         room = (self.behind.uniform(n, 0, 1) < 0.6)[:, None]
         source = voice + room * self.behind.own_room(voice) + behind
@@ -254,6 +272,7 @@ class Material:
             # sound like a gate. Tones too: whether one is feedback, only the expected return tells.
             source=source,
             voice=voice,
+            played=played,
             setting=loop.Setting(
                 rooms=halls,
                 delay=self.behind.uniform(n, 192, 1200).long(),
