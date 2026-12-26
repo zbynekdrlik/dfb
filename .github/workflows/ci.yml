@@ -58,7 +58,11 @@ jobs:
       # The coverage tools are installed for this toolchain, not for the newest one.
       # Not with nextest: it gives every test a process of its own, and the scores that several tests look at
       # would be made again for each of them.
+      # Every thread counts in the same memory, and the threads of one process wait for each other there: a test on
+      # six threads took 552 s, on one 134 s. With the counts of a loop kept in registers until it ends, 32 s.
       - name: Tests with coverage
+        env:
+          RUSTFLAGS: -C llvm-args=-do-counter-promotion
         run: nice -n 10 cargo +1.99.1 llvm-cov --workspace --locked --ignore-filename-regex 'main\.rs' --fail-under-lines 90
       - name: The plug-in in a host
         run: nice -n 10 crates/dfb-plugin/check.sh
