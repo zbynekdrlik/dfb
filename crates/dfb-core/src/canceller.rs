@@ -827,6 +827,8 @@ mod tests {
     struct Hall<'a> {
         rooms: &'a [&'a [f32]],
         muted: std::ops::Range<usize>,
+        /// How loud a microphone hisses that is switched off.
+        hiss: f32,
         from: usize,
         /// Empty for none.
         music: &'a [f32],
@@ -863,10 +865,11 @@ mod tests {
                 }
                 hall.push(&out, &mut ret);
                 let off = self.muted.contains(&(k * hop));
+                let hiss = noise(hop, k as u32 + 1);
                 let mic: Vec<f32> = (v.iter().zip(&ret).enumerate())
                     .map(|(n, (v, r))| {
                         if off {
-                            0.0
+                            self.hiss * hiss[n]
                         } else {
                             v + from_stage(k * hop + n) + r
                         }
@@ -992,6 +995,87 @@ mod tests {
         let learned = hall.learned_db(&mut Canceller::new(1024, 64, Unused), &voice);
         println!("in the first second of the voice {learned:.1} dB");
         assert!(learned > 10.0, "{learned} dB");
+    }
+
+    /// How well the hall is known one second after the PA can be heard at last. Songs have been playing for `before`
+    /// seconds.
+    fn after_songs(before: usize, hall: Hall) -> f32 {
+        let end = (before + 2) * 48_000;
+        // The room is not silent either.
+        let quiet: Vec<f32> = noise(end, 7).iter().map(|x| 1e-4 * x).collect();
+        let hall = Hall {
+            from: (before + 1) * 48_000,
+            music: &music(end),
+            feed: true,
+            ..hall
+        };
+        hall.learned_db(&mut Canceller::new(1024, 64, Unused), &quiet)
+    }
+
+    /// Songs play while the preacher's microphone is still off. It hears nothing of them, and that says nothing about
+    /// the hall.
+    #[test]
+    fn songs_before_the_microphone_is_on_teach_nothing_wrong() {
+        let room = room();
+        let rooms: &[&[f32]] = &[&room];
+        let fresh = after_songs(
+            0,
+            Hall {
+                rooms,
+                ..Hall::default()
+            },
+        );
+        // Digital silence, and a receiver that hisses at -90 and -70 dBFS.
+        for hiss in [0.0, 5e-5, 5e-4] {
+            let muted = 0..4 * 48_000;
+            let late = after_songs(
+                4,
+                Hall {
+                    rooms,
+                    muted,
+                    hiss,
+                    ..Hall::default()
+                },
+            );
+            println!("just switched on {fresh:.1} dB, after songs with hiss {hiss} {late:.1} dB");
+            assert!(late > fresh - 3.0, "{hiss}: {fresh} and {late} dB");
+        }
+    }
+
+    /// The same when the amplifiers are switched on last, or the fader is opened only after the first words.
+    #[test]
+    fn a_pa_that_is_heard_later_is_learned_as_fast() {
+        let (nothing, room, voice) = (vec![0.0; 9_000], room(), voice(6 * 48_000));
+        let rooms: &[&[f32]] = &[&room];
+        let late: &[&[f32]] = &[&nothing, &nothing, &room];
+        let second = 48_000;
+        for (what, fresh, late) in [
+            (
+                "songs",
+                after_songs(
+                    0,
+                    Hall {
+                        rooms,
+                        ..Hall::default()
+                    },
+                ),
+                after_songs(
+                    4,
+                    Hall {
+                        rooms: late,
+                        ..Hall::default()
+                    },
+                ),
+            ),
+            (
+                "words",
+                learned_from_db(&voice[4 * second..], rooms, 64, 0..0, second),
+                learned_from_db(&voice, late, 64, 0..0, 5 * second),
+            ),
+        ] {
+            println!("{what}: just switched on {fresh:.1} dB, the PA heard after 4 s {late:.1} dB");
+            assert!(late > fresh - 3.0, "{what}: {fresh} and {late} dB");
+        }
     }
 
     /// While nobody speaks a drum is heard straight from the stage and by the PA. The first is to stay, and what is
