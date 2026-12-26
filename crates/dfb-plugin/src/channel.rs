@@ -314,6 +314,19 @@ mod tests {
         assert!(r.to_string().contains("PA silent"), "{r}");
     }
 
+    /// Music 10 dB below a quiet voice. Not taken for the PA it would teach the canceller a wrong hall.
+    #[test]
+    fn quiet_music_is_the_pa() {
+        let (mut channel, watch) = channel(48_000.0);
+        let quiet = lower(72.0);
+        let music = std::array::from_fn::<f32, 64, _>(|n| if n % 8 < 4 { quiet } else { -quiet });
+        for block in sound(48_000.0, 0.3).as_chunks::<64>().0 {
+            channel.run(&mut block.clone(), &music);
+        }
+        let r = watch.read();
+        assert!(r.pa_db.is_some(), "{r}");
+    }
+
     /// Neither the noise of a converter nor a click is the PA. Taken for it, they would end the canceller for good.
     #[test]
     fn noise_and_clicks_are_no_pa() {

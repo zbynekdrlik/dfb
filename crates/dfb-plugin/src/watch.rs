@@ -276,6 +276,22 @@ mod tests {
         assert!(!next.to_string().contains("back"), "{next}");
     }
 
+    /// Songs while the microphone is off: against nothing no level can be said, but silent the PA is not.
+    #[test]
+    fn a_pa_that_plays_to_a_silent_microphone_is_not_silent() {
+        let told = |mic: f32, pa: f32| {
+            let watch = Watch::default();
+            watch.levels(mic, 0.0, 0.0);
+            watch.pa(pa, None);
+            watch.read().to_string()
+        };
+        assert!(told(0.0, 1.0).contains("; PA plays;"), "{}", told(0.0, 1.0));
+        assert!(told(1.0, 1.0).contains("; PA 0.0 dB;"));
+        for mic in [0.0, 1.0] {
+            assert!(told(mic, 0.0).contains("; PA silent;"));
+        }
+    }
+
     /// The quietest pause and the loudest howl count, a broken number does not.
     #[test]
     fn levels_of_any_size_are_counted() {

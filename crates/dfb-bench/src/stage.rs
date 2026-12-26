@@ -82,6 +82,13 @@ mod tests {
     }
 
     fn lost(size: f32) -> Lost {
+        let drums: Vec<f32> = (noise(3 * 48_000, 2).iter().enumerate())
+            .map(|(n, x)| x * (-((n % 20_000) as f32) / 4_000.0).exp())
+            .collect();
+        lost_of(&drums, size)
+    }
+
+    fn lost_of(sound: &[f32], size: f32) -> Lost {
         let voice: Vec<f32> = (noise(4 * 48_000, 1).iter().enumerate())
             .map(|(n, x)| if n % 12_000 < 7_200 { *x } else { 0.0 })
             .collect();
@@ -93,10 +100,7 @@ mod tests {
             moving: false,
             band: Vec::new(),
         };
-        let drums: Vec<f32> = (noise(3 * 48_000, 2).iter().enumerate())
-            .map(|(n, x)| x * (-((n % 20_000) as f32) / 4_000.0).exp())
-            .collect();
-        lost_from_stage(&case, &drums, &mut Quieter(size), 0)
+        lost_from_stage(&case, sound, &mut Quieter(size), 0)
     }
 
     #[test]
@@ -111,6 +115,17 @@ mod tests {
             assert!((lost - wanted).abs() < 0.5, "{lost} for {wanted} dB");
         }
         assert!(all.is_reached() && !half.is_reached());
+    }
+
+    /// A held tone from the stage and from the PA is one tone. Sorted by size it must not stand before the best ones.
+    #[test]
+    fn what_cannot_be_measured_is_the_worst() {
+        let tone: Vec<f32> = (0..48_000)
+            .map(|n| (std::f32::consts::TAU * 750.0 * n as f32 / RATE).sin())
+            .collect();
+        let pauses = [lost(1.0), lost_of(&tone, 1.0), lost_of(&tone, 1.0)];
+        let middle = crate::score::quantile(pauses.iter().map(|l| l.in_the_pause_db), 0.5);
+        assert_eq!(middle, f32::INFINITY);
     }
 
     #[test]

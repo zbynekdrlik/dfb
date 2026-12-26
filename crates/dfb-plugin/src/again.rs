@@ -107,28 +107,26 @@ mod tests {
         assert_eq!(said((0..360).map(|k| look(rare(k), -10.0))), []);
     }
 
-    /// The songs come back, not the singer's note. Once the PA plays nothing else, a howl is a howl again.
+    /// Nobody can tell a note beside songs from a howl by the levels, so it is said, with what tells songs: how loud
+    /// the PA was. A fader that opened within a look, or was raised later, hides nothing.
     #[test]
-    fn a_singer_beside_songs_does_not_ring() {
-        let beside = |pa_db: f32| {
+    fn beside_songs_it_is_said_too_with_how_loud_the_pa_was() {
+        let beside = |pa_db: f32, howls: &[f32]| {
             let watch = Watch::default();
             watch.levels(1.0, 0.1, 1.0);
             watch.pa(10f32.powf(pa_db / 10.0), None);
-            watch.howl(340.0);
+            howls.iter().for_each(|hz| watch.howl(*hz));
             watch.read()
         };
-        // Somebody has spoken before, 12 dB lower in the PA than here.
-        let words = [-12.0; 2].map(&beside);
-        assert_eq!(
-            said(
-                words
-                    .clone()
-                    .into_iter()
-                    .chain((0..60).map(|_| beside(6.0)))
-            ),
-            []
-        );
-        assert_eq!(said(words.into_iter().chain([beside(-11.0)])).len(), 1);
+        let opened = beside(-45.0, &[]);
+        let all = said([opened].into_iter().chain((0..360).map(|k| {
+            let pa_db = if k % 2 == 0 { -12.0 } else { 6.0 };
+            beside(pa_db, &[340.0])
+        })));
+        assert_eq!(all.len(), 12, "{all:?}");
+        let line = "RINGS AGAIN AND AGAIN: in 3 of the last 4 looks; 340 Hz x3; \
+                    the PA was -12 to 6 dB louder than what goes out here";
+        assert_eq!(all[0], (3, line.to_string()));
     }
 
     /// Nothing comes back from the hall, so what was cut is a note.
