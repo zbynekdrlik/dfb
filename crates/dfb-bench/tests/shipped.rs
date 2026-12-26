@@ -134,3 +134,13 @@ fn the_shipped_network_leaves_a_voice_alone_that_needs_nothing() {
     let h = harm(&voice, &out, HOP);
     assert!(h.voice_db.abs() < 1.5 && h.pauses_db.abs() < 2.0, "{h:?}");
 }
+
+/// The repository is public. A training marks weights that learned from our people's voices (`own.MARK`).
+#[test]
+fn the_shipped_network_has_learned_from_public_recordings_only() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/voice.dfnn");
+    let net = dfb_core::Network::load(&std::fs::read(path).unwrap()).unwrap();
+    let data = net.about()["data"].as_str().expect("what it learned from");
+    assert!(data.contains("CC BY 4.0"), "{data}");
+    assert!(!data.contains("NOT TO BE PUBLISHED"), "{data}");
+}

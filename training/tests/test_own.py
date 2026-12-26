@@ -1,3 +1,6 @@
+import subprocess
+from pathlib import Path
+
 import numpy as np
 import pytest
 import soundfile as sf
@@ -40,6 +43,26 @@ def test_a_take_that_is_too_short_is_not_left_out_in_silence(recorded, tmp_path)
         own.prepare(tmp_path, recorded / "hall.dfir", tmp_path / "own", count=1, seed=1)
     with pytest.raises(FileNotFoundError):
         own.prepare(tmp_path / "own", recorded / "hall.dfir", tmp_path / "own", count=1, seed=1)
+
+
+@pytest.mark.parametrize("kind", ["PCM_16", "PCM_24", "FLOAT"])
+def test_a_take_is_as_loud_as_it_was_whatever_its_file_is_made_of(recorded, tmp_path, kind):
+    tone = 0.3 * np.sin(np.arange(5 * F.RATE) * 0.05)
+    sf.write(tmp_path / "0.wav", tone, F.RATE, subtype=kind)
+    own.prepare(tmp_path, recorded / "hall.dfir", tmp_path / "own", count=1, seed=1)
+    np.testing.assert_allclose(np.load(tmp_path / "own" / "voice_000.npy") / 32768, tone, atol=1e-4)
+
+
+def test_takes_of_an_earlier_time_do_not_stay_among_the_new_ones(recorded):
+    # Somebody may have taken a voice out because it must not be learned from.
+    with pytest.raises(FileExistsError):
+        own.prepare(recorded / "clips", recorded / "hall.dfir", recorded / "own", count=1, seed=1)
+
+
+@pytest.mark.parametrize("name", ["voice_000.npy", "rooms.dfir", "last.dfnn"])
+def test_git_does_not_see_own_recordings_and_weights(name):
+    here = Path(__file__).parent.parent
+    assert subprocess.run(["git", "check-ignore", "-q", f"own/{name}"], cwd=here, check=False).returncode == 0
 
 
 def test_own_voice_and_hall_are_a_part_of_the_mixture(recorded, tmp_path):

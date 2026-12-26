@@ -3,8 +3,8 @@ import pytest
 import torch
 from test_mix import make_stage
 
+from dfbtrain import export, mix, own, rooms, train
 from dfbtrain import features as F
-from dfbtrain import mix, rooms, train
 
 
 @pytest.fixture
@@ -96,3 +96,21 @@ def test_our_own_recordings_are_learned_from_and_never_judged_on(home, monkeypat
     run += ["--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu", "--own", str(home / "own")]
     train.main(run)
     assert given == {"train": home / "own", "valid": None}
+
+
+def test_weights_say_when_they_have_learned_from_our_own_recordings(home):
+    ours = home / "own"
+    ours.mkdir()
+    np.save(ours / "voice_000.npy", np.full(6 * F.RATE, 1000, np.int16))
+    rooms.make_bank(ours / "rooms.dfir", 3, seed=5)
+    small = ["--hidden", "8", "--return", "--inside", "0", "--loops", "2", "--pool", "4", "--steps", "1"]
+    small += ["--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu"]
+
+    def data(name, *more):
+        train.main([name, *small, *more])
+        return export.unpack((home / "runs" / name / "last.dfnn").read_bytes())[1]["data"]
+
+    assert own.MARK not in data("public")
+    assert own.MARK in data("ours", "--own", str(ours))
+    # What was learned stays in the weights, whatever they learn from later.
+    assert own.MARK in data("later", "--init", str(home / "runs" / "ours" / "last.dfnn"))

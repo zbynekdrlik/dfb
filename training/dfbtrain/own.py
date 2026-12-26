@@ -14,6 +14,9 @@ import soundfile as sf
 from dfbtrain import measured, rooms
 from dfbtrain.mix import SAMPLES
 
+#: Stands in weights that learned from such recordings.
+MARK = "recordings of an own microphone and hall, NOT TO BE PUBLISHED"
+
 
 def prepare(clips, hall, folder, count, seed):
     """`clips`: a folder of dry takes. `hall`: a bank of the places measured in the hall, each with its
