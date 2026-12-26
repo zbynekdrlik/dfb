@@ -35,13 +35,13 @@ const OPEN: f32 = 0.01;
 /// the microphone's power. Else a pause, when the network takes nothing away,
 /// makes every prediction look wrong.
 const AUDIBLE: f32 = 0.01;
-/// A microphone is switched off when it is quieter than -100 dBFS, and it is
-/// silenced when it is also 20 dB below what must come back from the PA. A live
-/// one gets as quiet as -95 dBFS. The training and the benchmark know no
-/// microphone that is switched off.
+/// A microphone is switched off when it is quieter than -100 dBFS and 20 dB
+/// below what must come back from the PA. A live one gets as quiet as -95 dBFS.
+/// The training and the benchmark know no microphone that is switched off.
 const OFF: f32 = 1e-10;
-/// One that hisses is off when all that the PA plays is 50 dB louder than it. In
-/// a hall the two are about as loud.
+/// With the sound of the PA it is off below -100 dBFS whatever is expected, for
+/// before the first songs nothing is, and also when it hisses 50 dB below what
+/// the PA plays: in a hall the two are about as loud.
 const DEAF: f32 = 1e-5;
 const FAR_BELOW: f32 = 0.01;
 /// The first sound of the PA is the first sample of the way that is not more than 14 dB below the loudest one.
@@ -674,14 +674,18 @@ impl<G: PairGain> Canceller<G> {
         // As long as the way is, the PA is still heard.
         self.played = dot(&self.sent[newest..], &self.sent[newest..])
             .max(self.played * (1.0 - 1.0 / (PARTS * STEPS) as f32));
-        let deaf = self.from_pa && heard < DEAF * self.played;
-        if heard < OFF * block.len() as f32 || deaf {
+        let below_back = heard < FAR_BELOW * dot(&self.back, &self.back);
+        let silent = heard < OFF * block.len() as f32;
+        // The own output is silent when the microphone is, the PA is not.
+        let deaf = self.from_pa && (silent || heard < DEAF * self.played);
+        let off = silent && below_back || deaf;
+        if off {
             // A look goes this many steps back.
             self.off = STEPS + 2;
-            if heard < FAR_BELOW * dot(&self.back, &self.back) {
-                // Nothing can be taken away from nothing: it would go to the PA.
-                self.back.fill(0.0);
-            }
+        }
+        if off && below_back {
+            // Nothing can be taken away from nothing: it would go to the PA.
+            self.back.fill(0.0);
         }
         for ((o, m), b) in self.without.iter_mut().zip(block).zip(&self.back) {
             *o = m - b;

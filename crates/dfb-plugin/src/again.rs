@@ -118,7 +118,7 @@ mod tests {
             watch.read()
         };
         // Somebody has spoken before, 12 dB lower in the PA than here.
-        let words = [-12.0; 2].map(|db| beside(db));
+        let words = [-12.0; 2].map(&beside);
         assert_eq!(
             said(
                 words
