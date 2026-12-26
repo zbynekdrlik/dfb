@@ -22,15 +22,20 @@ def prepare(clips, hall, folder, count, seed):
     """`clips`: a folder of dry takes. `hall`: a bank of the places measured in the hall, each with its
     neighbour. The rooms made from them differ as the public ones do, for the network shall learn the hall
     and not a handful of its points."""
+    if folder.exists() and any(folder.iterdir()):
+        # A take that was left out on purpose would stay in it and be learned from.
+        raise FileExistsError(f"{folder} is not empty")
     folder.mkdir(parents=True, exist_ok=True)
     folder.chmod(0o700)
     takes = sorted(clips.glob("*.wav"))
     if not takes:
         raise FileNotFoundError(f"no takes in {clips}")
     for k, path in enumerate(takes):
-        x, rate = sf.read(path, dtype="int16")
+        # As whole numbers a float file would come out as silence.
+        x, rate = sf.read(path, dtype="float32")
         if rate != rooms.RATE or x.ndim > 1 or len(x) <= SAMPLES:
             raise ValueError(f"{path} is not one channel at {rooms.RATE} Hz, longer than an example")
+        x = np.clip(np.round(x * 32768), -32768, 32767).astype(np.int16)
         np.save(folder / f"voice_{k:03}.npy", x)
 
     rng = np.random.default_rng(seed)

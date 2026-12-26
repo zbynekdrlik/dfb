@@ -34,6 +34,7 @@ from dfbtrain import features as F
 from dfbtrain.canceller import OPEN
 from dfbtrain.mix import SAMPLES, Material
 from dfbtrain.model import VoiceNet
+from dfbtrain.own import MARK
 from dfbtrain.swell import stands_out_db
 
 DATA = (
@@ -343,7 +344,10 @@ def main(argv=None):
     halls = Halls(args.seed) if args.pair and args.inside == 0 and not args.new_halls else None
     for name, kind in kinds.items():
         held[name] = checks.batch(min(64, args.loops), kind.gain_db)
-    net = export.unpack(args.init.read_bytes())[0] if args.init else VoiceNet(args.hidden, 1 + args.pair)
+    net, before = (
+        export.unpack(args.init.read_bytes()) if args.init else (VoiceNet(args.hidden, 1 + args.pair), {})
+    )
+    ours = args.own or MARK in before.get("data", "")
     if args.pair and net.inputs == 1:
         net = net.with_return()
     if args.hidden > net.hidden:
@@ -427,7 +431,7 @@ def main(argv=None):
             about = {
                 "run": args.name,
                 "code": code,
-                "data": DATA,
+                "data": f"{DATA}; {MARK}" if ours else DATA,
             } | row
             (out / "last.dfnn").write_bytes(export.pack(steady, about))
             score = sum(value for name, value in row.items() if name.split()[0] in kinds)

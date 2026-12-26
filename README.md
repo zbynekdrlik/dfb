@@ -4,7 +4,7 @@ A neural network on a microphone channel that lets the voice through and takes a
 
 It is no gate: the pauses, the stage and the hall around the voice stay as they are.
 
-**State:** in development for our own hall, not used live yet. Measured in a computed loop with halls that were measured by others: speech may be 5 to 9 dB louder than today before it whistles beside the words, singing about 2 dB. In a real hall nobody has heard it yet. The numbers, with how they were measured, are in [models/README.md](models/README.md); decisions and progress in [ticket #1](https://github.com/zbynekdrlik/dfb/issues/1).
+**State:** in development for our own hall, not used live yet. Measured in a computed loop with halls that were measured by others: speech may be 5 to 9 dB louder than today before it whistles beside the words, singing about 2 dB at best. In a real hall nobody has heard it yet. The numbers, with how they were measured, are in [models/README.md](models/README.md); decisions and progress in [ticket #1](https://github.com/zbynekdrlik/dfb/issues/1).
 
 | Path | What |
 |---|---|

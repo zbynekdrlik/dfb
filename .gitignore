@@ -15,5 +15,10 @@ credentials.json
 *.opus
 *.parquet
 *.dfir
+*.npy
+# Nor weights that learned from our own.
+*.dfnn
+!/models/voice.dfnn
+!/crates/dfb-core/tests/data/*.dfnn
 mutants.out*/
 .playwright-mcp/

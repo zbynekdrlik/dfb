@@ -6,13 +6,13 @@ It was trained on public recordings only. No voice, room or instrument of our ow
 
 ## How it was made
 
-Trainings one after the other, each from the end or a mixture of the ones before, on loops made of public voices, instruments, measured and simulated halls (`training/dfbtrain`): 256 units, the same network widened to 512, then runs in which every loop has the canceller, the microphone often stands in front of the loudspeaker, whistling beside the words costs extra (`--beside 0.02`), and the music behind the voice comes through a hall. `voice.dfnn` is the mean of two means: one half the last two kept steps (12,000 and 14,000) of the last run, the other half three steps (1,000, 2,000, 4,000) of the run before. A mean of several states is steadier than each of them, at no cost while it runs.
+Trainings one after the other, each from the end or a mixture of the ones before, on loops made of public voices, instruments, measured and simulated halls (`training/dfbtrain`): 256 units, the same network widened to 512, then runs in which every loop has the canceller, the microphone often stands in front of the loudspeaker, and whistling beside the words costs extra (`--beside 0.02`). In the last run half of the music behind the voice comes through a hall. `voice.dfnn` is the mean of two means: one half the last two kept steps (12,000 and 14,000) of the last run, the other half three steps (1,000, 2,000, 4,000) of the run before. A mean of several states is steadier than each of them, at no cost while it runs.
 
 It was chosen on the valid halls and voices, before the numbers below were taken: it must pass `harm` on all 17 recordings kept for that, then the best `clean` in the worst tenth where the microphone stands in front of the loudspeaker. A later run did not beat it.
 
 ## What it does
 
-How much louder the voice may be in the hall until more whistles beside the words than today's channel lets through at its working gain (`clean`). Test halls and voices, never used for training or choosing, 40 cases each, taken once on 26.12.2026. The hall was heard for 16 s before, except where it says so.
+How much louder the voice may be in the hall until more whistles beside the words than today's channel lets through at its working gain (`clean`). Test halls and voices, never used for training or choosing, 40 cases each, taken once on 26.12.2026. The hall was heard for 16 s before, except where it says so; for singing it was heard from somebody who speaks.
 
 | | clean, median (worst tenth) | until 4 dB whistle beside the words | a notch filter as consoles have it, clean |
 |---|---|---|---|
@@ -21,6 +21,7 @@ How much louder the voice may be in the hall until more whistles beside the word
 | speech, walking | **+6.1 dB** (+4.1) | +8.3 dB (+4.9) | 0.0 dB (-0.3) |
 | speech, just switched on | **+4.8 dB** (+1.6) | +6.8 dB (+3.7) | 0.0 dB (0.0) |
 | singing | **+2.3 dB** (-0.5) | +3.2 dB (-1.0) | -0.8 dB (-8.1) |
+| singing, just switched on (20 cases) | **+0.7 dB** (-0.8) | | |
 
 The next table says when the loop runs away and how fast a howl ends. **It is no gain:** long before that, tones whistle with every word. 20 cases each, just switched on.
 
@@ -37,7 +38,7 @@ Time for one step of 1.33 ms on a Ryzen 9 7950X with Windows at 96 kHz, an hour 
 ### Where it is weak
 
 - **A voice and a microphone it does not know:** with recordings of one of our own handhelds it reaches about 3 dB less than with the public voices in the same hall.
-- **Singing** gains little. A held note and its own return have the same partials, and it turns both down.
+- **Singing** gains little, and next to nothing before the hall is known from speech. A held note and its own return have the same partials, and it turns both down.
 - Where nothing rings it should leave the sound alone: at most 0.5 dB in the voice, 1 dB in the pauses. It keeps to that on all 17 recordings used for choosing, but on 2 of the 12 kept for the end (a guitar beside speech, drums beside singing) the voice gets 0.7 dB quieter.
 - In the first seconds after switching on it does less than later: it has to learn the hall.
 - Switched on only when a microphone is already howling, it does not end every howl. Running from the start it holds far more.
