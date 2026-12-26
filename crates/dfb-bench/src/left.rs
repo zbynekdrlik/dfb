@@ -6,6 +6,8 @@ const SIZE: usize = 1024;
 const BANDS: usize = 24;
 /// A part of which less than this is its own in a band, and not also in another part, is not looked for there.
 const ITS_OWN: f32 = 1e-4;
+/// Less than this of a part is only what the arithmetic leaves of a tone in the bands beside it.
+const NOTHING: f32 = 1e-6;
 
 /// Bands of equal width on a scale that is fine at low frequencies.
 fn band(bin: usize) -> usize {
@@ -52,10 +54,10 @@ pub fn level_in_db(parts: &[&[f32]], which: usize, out: &[f32], delay: usize) ->
             }
         }
     }
-    let (mut there, mut kept, mut whole) = (false, 0.0f32, 0.0f32);
+    let (mut all, mut kept, mut whole) = (0.0f32, 0.0f32, 0.0f32);
     for mut rows in bands {
         let power = rows[which][which].re;
-        there |= power > 0.0;
+        all += power;
         for other in (0..count).filter(|o| *o != which) {
             without(&mut rows, other);
         }
@@ -66,8 +68,8 @@ pub fn level_in_db(parts: &[&[f32]], which: usize, out: &[f32], delay: usize) ->
             whole += power;
         }
     }
-    if whole <= 0.0 {
-        return if there { f32::NAN } else { 0.0 };
+    if whole <= NOTHING * all {
+        return if all > 0.0 { f32::NAN } else { 0.0 };
     }
     10.0 * (kept / whole).max(1e-6).log10()
 }

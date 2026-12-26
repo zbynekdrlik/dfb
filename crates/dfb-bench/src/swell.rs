@@ -34,7 +34,8 @@ pub struct Meant<'a> {
     /// of it is right, and a tone in the place of what was taken away is a whistle.
     pub music: &'a [f32],
     /// What comes straight from the stage, all of it as right as the voice. How much of it is lost is for
-    /// [`crate::left::level_in_db`] to say.
+    /// [`crate::left::level_in_db`] to say; 3 dB of it lost beside the full return read as 1 to 1.5 dB of swelling
+    /// here.
     pub direct: &'a [f32],
 }
 

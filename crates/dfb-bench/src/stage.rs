@@ -10,7 +10,8 @@ use crate::{
     score::{Case, Event, MARGIN_DB, Trial, today_rings_at},
 };
 
-/// How much of what comes straight from the stage is gone behind a processing, dB.
+/// How much of what comes straight from the stage is gone behind a processing, dB. Without end when nobody can tell
+/// it from what comes back.
 #[derive(Clone, Copy, Debug)]
 pub struct Lost {
     pub under_the_voice_db: f32,
@@ -33,12 +34,17 @@ pub const REACHED: Lost = Lost {
     under_the_voice_db: 3.1,
     in_the_pause_db: 4.4,
 };
+/// The same with the feed: 4.4 and 5.6 dB, single ones up to 10 and 12 dB.
+pub const REACHED_WITH_FEED: Lost = Lost {
+    under_the_voice_db: 4.5,
+    in_the_pause_db: 5.7,
+};
 
 impl Lost {
-    /// No worse than [`REACHED`]. Not a number is worse.
-    pub fn is_reached(&self) -> bool {
-        self.under_the_voice_db <= REACHED.under_the_voice_db
-            && self.in_the_pause_db <= REACHED.in_the_pause_db
+    /// No worse than `limit`. Not a number is worse.
+    pub fn is_within(&self, limit: &Lost) -> bool {
+        self.under_the_voice_db <= limit.under_the_voice_db
+            && self.in_the_pause_db <= limit.in_the_pause_db
     }
 }
 
@@ -61,9 +67,16 @@ pub fn lost_from_stage(case: &Case, sound: &[f32], p: &mut dyn Processor, delay:
     let pause = begins - PAUSE..begins;
     let spoken = [&trial.voice[..], &direct[begins..], &returned[begins..]];
     let silent = [&direct[pause.clone()], &returned[pause.clone()]];
+    let lost = |left_db: f32| {
+        if left_db.is_nan() {
+            f32::INFINITY
+        } else {
+            -left_db
+        }
+    };
     Lost {
-        under_the_voice_db: -level_in_db(&spoken, 1, &clean[begins..], delay),
-        in_the_pause_db: -level_in_db(&silent, 0, &clean[pause], delay),
+        under_the_voice_db: lost(level_in_db(&spoken, 1, &clean[begins..], delay)),
+        in_the_pause_db: lost(level_in_db(&silent, 0, &clean[pause], delay)),
     }
 }
 
@@ -114,7 +127,7 @@ mod tests {
         ] {
             assert!((lost - wanted).abs() < 0.5, "{lost} for {wanted} dB");
         }
-        assert!(all.is_reached() && !half.is_reached());
+        assert!(all.is_within(&REACHED) && !half.is_within(&REACHED));
     }
 
     /// A held tone from the stage and from the PA is one tone. Sorted by size it must not stand before the best ones.
@@ -134,12 +147,12 @@ mod tests {
             under_the_voice_db: 0.0,
             in_the_pause_db: 0.0,
         };
-        assert!(good.is_reached());
+        assert!(good.is_within(&REACHED));
         for bad in [f32::NAN, f32::INFINITY] {
             let (mut voice, mut pause) = (good, good);
             voice.under_the_voice_db = bad;
             pause.in_the_pause_db = bad;
-            assert!(!voice.is_reached() && !pause.is_reached());
+            assert!(!voice.is_within(&REACHED) && !pause.is_within(&REACHED));
         }
     }
 }

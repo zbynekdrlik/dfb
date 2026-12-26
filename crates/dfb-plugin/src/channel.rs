@@ -16,10 +16,11 @@ fn energy(sound: &[f32]) -> f32 {
     sound.iter().map(|s| s * s).sum()
 }
 
-/// The PA is there after so many steps (0.1 s) louder than this, -60 dBFS: neither the noise of a converter nor the
-/// click of a wrong route may take the place of the own output for good.
+/// The PA is there after so many steps (0.1 s) louder than this, -80 dBFS: neither the noise of a converter nor the
+/// click of a wrong route may take the place of the own output for good. In our hall speech had -60 dBFS there, and
+/// music beside it is quieter.
 const IS_THERE: u32 = 75;
-const SOUND: f32 = 1e-6;
+const SOUND: f32 = 1e-8;
 
 pub struct Channel {
     steps: Steps,

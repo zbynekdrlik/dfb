@@ -14,7 +14,7 @@ use dfb_bench::{
         BEARABLE_DB, Beside, Case, Clean, LOUDER_DB, Report, band_for, clean_beside, hall_hears,
         quantile, report, today_rings_at,
     },
-    stage::{Lost, REACHED, lost_from_stage},
+    stage::{Lost, REACHED, REACHED_WITH_FEED, lost_from_stage},
     voices::{read_clips, read_wav, wav_files, write_wav},
 };
 use dfb_core::{Network, Stft};
@@ -360,12 +360,19 @@ fn heard_before(clips: &[Vec<f32>], k: usize, count: usize) -> Vec<f32> {
     next.flatten().copied().collect()
 }
 
-/// A maker of processors for a case. With `feed` they get what the PA plays there.
+/// A maker of processors for a case. With `feed` they get what the PA plays there. Beside `music` none may shift: what
+/// is left of the music is found by its phases.
 fn for_case(
     make: Make,
+    music: bool,
     feed: bool,
     name: &str,
 ) -> Result<impl Fn(&Case) -> Box<dyn Processor> + Sync, String> {
+    if music && make().shift_hz() != 0.0 {
+        return Err(format!(
+            "`{name}` shifts, and beside music that cannot be measured"
+        ));
+    }
     if feed && !make().with_feed(0) {
         return Err(format!("`{name}` has no canceller that could use the feed"));
     }
@@ -384,6 +391,7 @@ fn harm_beside_the_pa(
     folder: &Path,
     make: impl Fn(&Case) -> Box<dyn Processor> + Sync,
     delay: usize,
+    limit: &Lost,
 ) -> Result<(), Box<dyn Error>> {
     if cases.is_empty() {
         return Err("no rooms or no voices".into());
@@ -417,10 +425,10 @@ fn harm_beside_the_pa(
         "from the stage while the PA plays it too: {}",
         line(&middle)
     );
-    if !middle.is_reached() {
+    if !middle.is_within(limit) {
         return Err(format!(
             "that is more than the module has lost before: {}",
-            line(&REACHED)
+            line(limit)
         )
         .into());
     }
@@ -483,7 +491,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let mut cases = cases(&bank, &clips, moving);
             cases.truncate(limit.unwrap_or(usize::MAX));
             let (make, delay) = processor(&name)?;
-            let make = for_case(make, feed, &name)?;
+            let make = for_case(make, band.is_some(), feed, &name)?;
             let all: Vec<_> = cases
                 .par_iter()
                 .enumerate()
@@ -649,8 +657,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             let (make, delay) = processor(&name)?;
             if let (Some(rooms), Some(voices)) = (rooms, voices) {
                 let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
-                let make = for_case(make, feed, &name)?;
-                return harm_beside_the_pa(&cases(&bank, &clips, false), &folder, make, delay);
+                let make = for_case(make, true, feed, &name)?;
+                let limit = if feed { &REACHED_WITH_FEED } else { &REACHED };
+                let cases = cases(&bank, &clips, false);
+                return harm_beside_the_pa(&cases, &folder, make, delay, limit);
             }
             let mut too_much = 0;
             for file in wav_files(&folder)? {
@@ -734,7 +744,14 @@ mod tests {
 
     #[test]
     fn a_processing_without_a_canceller_gets_no_feed() {
-        let make = |feed| for_case(processor("none").unwrap().0, feed, "none");
+        let make = |feed| for_case(processor("none").unwrap().0, true, feed, "none");
+        assert!(make(false).is_ok());
+        assert!(make(true).is_err());
+    }
+
+    #[test]
+    fn a_shift_is_not_measured_beside_music() {
+        let make = |music| for_case(processor("shift=3").unwrap().0, music, false, "shift=3");
         assert!(make(false).is_ok());
         assert!(make(true).is_err());
     }

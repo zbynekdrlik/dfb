@@ -114,6 +114,7 @@ impl Watch {
             class.map_or(0.0, |k| ((k + 1) * CLASS_US) as f32 / 1000.0)
         };
         let [mic, back, out] = (self.levels.each_ref()).map(|sum| sum.swap(0, Relaxed) as f32);
+        let pa = self.pa.swap(0, Relaxed) as f32;
         let against = |part: f32| (mic > 0.0 && part > 0.0).then(|| 10.0 * (part / mic).log10());
         Report {
             steps,
@@ -128,8 +129,8 @@ impl Watch {
             faults: self.faults.swap(0, Relaxed),
             back_db: against(back),
             out_db: against(out),
-            pa: self.pa_steps.swap(0, Relaxed) > 0,
-            pa_db: against(self.pa.swap(0, Relaxed) as f32),
+            pa: (self.pa_steps.swap(0, Relaxed) > 0).then_some(pa > 0.0),
+            pa_db: against(pa),
             first_ms: Some(self.first_us.swap(0, Relaxed) as f32 / 1000.0).filter(|ms| *ms > 0.0),
             howls: (self.howls.iter().enumerate())
                 .map(|(class, c)| (class * HERTZ, c.swap(0, Relaxed)))
@@ -155,9 +156,9 @@ pub struct Report {
     /// first comes to 0, the nearer the loop is to ringing, as long as the PA plays nothing else.
     pub back_db: Option<f32>,
     pub out_db: Option<f32>,
-    /// Whether the host hands over what the PA plays, how loud that is against the microphone, and after how long it
-    /// is heard there.
-    pub pa: bool,
+    /// Whether the PA plays, `None` as long as nothing of it was handed over; how loud that is against the microphone,
+    /// and after how long it is heard there.
+    pub pa: Option<bool>,
     pub pa_db: Option<f32>,
     pub first_ms: Option<f32>,
     /// Frequency of a howl and how often it was cut.
@@ -179,7 +180,8 @@ impl fmt::Display for Report {
             level("back", self.back_db),
             level("out", self.out_db),
             level("PA", self.pa_db),
-            (self.pa && self.pa_db.is_none()).then(|| "PA silent".to_string()),
+            (self.pa.filter(|_| self.pa_db.is_none()))
+                .map(|plays| if plays { "PA plays" } else { "PA silent" }.to_string()),
             (self.first_ms).map(|ms| format!("PA heard after {ms:.1} ms")),
             (!rang.is_empty()).then(|| format!("howls{rang}")),
         ]

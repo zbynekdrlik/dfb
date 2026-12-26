@@ -9,55 +9,58 @@ const RANG: usize = 3;
 /// A held note is cut now and then as if it were a howl, a quarter of the looks at a singer. Then the return
 /// that is expected stays 19 dB and more below the microphone, while with a real howl it was above -14 dB.
 const RETURNS_DB: f32 = -16.0;
-/// Beside songs what comes back is mostly the songs, and says nothing about a howl. The PA plays something else when
-/// it is this much louder, against what goes out here, than it was in the quietest look.
-const ELSE_DB: f32 = 3.0;
+
+struct Look {
+    /// None when nothing rang.
+    howls: Vec<(usize, u32)>,
+    /// How loud the PA was against what goes out here. Beside songs what comes back is mostly the songs, and a note
+    /// may pass for a howl.
+    pa_db: Option<f32>,
+}
 
 #[derive(Default)]
 pub struct Again {
-    /// The howls of the last looks, none for a look in which nothing rang.
-    looks: VecDeque<Vec<(usize, u32)>>,
+    /// The last ones.
+    looks: VecDeque<Look>,
     /// Looks until it may be said once more.
     quiet: usize,
-    /// The least that the PA played, against what goes out here: the way of this microphone to the PA, alone.
-    alone_db: Option<f32>,
 }
 
 impl Again {
-    fn plays_else(&mut self, now: &Report) -> bool {
-        let Some((pa, out)) = now.pa_db.zip(now.out_db) else {
-            return false;
-        };
-        let alone = self.alone_db.map_or(pa - out, |least| least.min(pa - out));
-        self.alone_db = Some(alone);
-        pa - out > alone + ELSE_DB
-    }
-
     /// What there is to say after this look.
     pub fn look(&mut self, now: &Report) -> Option<String> {
-        let rang = now.back_db.is_some_and(|db| db > RETURNS_DB) && !self.plays_else(now);
+        let rang = now.back_db.is_some_and(|db| db > RETURNS_DB);
         let howls = if rang { now.howls.clone() } else { vec![] };
-        self.looks.push_back(howls);
+        let pa_db = now.pa_db.zip(now.out_db).map(|(pa, out)| pa - out);
+        self.looks.push_back(Look { howls, pa_db });
         if self.looks.len() > LOOKS {
             self.looks.pop_front();
         }
         self.quiet = self.quiet.saturating_sub(1);
-        let rang = self.looks.iter().filter(|howls| !howls.is_empty()).count();
+        let all = self.looks.iter().filter(|look| !look.howls.is_empty());
+        let rang = all.clone().count();
         if rang < RANG || self.quiet > 0 {
             return None;
         }
         self.quiet = LOOKS;
-        let mut all = BTreeMap::new();
-        for (hz, times) in self.looks.iter().flatten() {
-            *all.entry(*hz).or_insert(0) += times;
+        let mut places = BTreeMap::new();
+        for (hz, times) in all.clone().flat_map(|look| &look.howls) {
+            *places.entry(*hz).or_insert(0) += times;
         }
-        let mut all: Vec<(usize, u32)> = all.into_iter().collect();
-        all.sort_by_key(|(_, times)| std::cmp::Reverse(*times));
-        let howls: String = (all.iter().take(5))
+        let mut places: Vec<(usize, u32)> = places.into_iter().collect();
+        places.sort_by_key(|(_, times)| std::cmp::Reverse(*times));
+        let howls: String = (places.iter().take(5))
             .map(|(hz, times)| format!(" {hz} Hz x{times}"))
             .collect();
+        let pa = (all.filter_map(|look| look.pa_db)).fold(None, |ends, db| {
+            let (least, most) = ends.unwrap_or((db, db));
+            Some((db.min(least), db.max(most)))
+        });
+        let pa = pa.map_or(String::new(), |(least, most)| {
+            format!("; the PA was {least:.0} to {most:.0} dB louder than what goes out here")
+        });
         Some(format!(
-            "RINGS AGAIN AND AGAIN: in {rang} of the last {} looks;{howls}",
+            "RINGS AGAIN AND AGAIN: in {rang} of the last {} looks;{howls}{pa}",
             self.looks.len()
         ))
     }
