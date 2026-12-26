@@ -282,7 +282,11 @@ mod tests {
         deaf.prepare(48_000.0, 512, None);
         through(&mut deaf, &mut alone);
         assert!(alone[0] != wanted, "the PA makes no difference");
+        // Its last line is written at the end.
         dfb.log = None;
+        let log = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
+        let told = std::fs::read_to_string(log.path()).unwrap();
+        assert!(told.contains(" dB, PA "), "{told}");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

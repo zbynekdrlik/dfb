@@ -34,6 +34,7 @@ pub struct Watch {
     levels: [AtomicU64; 3],
     /// Energy of all that the PA plays, and the time (µs) after which it is heard; 0 for not known.
     pa: AtomicU64,
+    pa_steps: AtomicU32,
     first_us: AtomicU32,
     howls: Vec<AtomicU32>,
 }
@@ -49,6 +50,7 @@ impl Default for Watch {
             faults: AtomicU32::new(0),
             levels: Default::default(),
             pa: AtomicU64::new(0),
+            pa_steps: AtomicU32::new(0),
             first_us: AtomicU32::new(0),
             howls: zeros(HIGHEST / HERTZ + 1),
         }
@@ -86,6 +88,7 @@ impl Watch {
             let parts = (energy.min(MOST) / UNIT) as u64;
             self.pa.fetch_add(parts, Relaxed);
         }
+        self.pa_steps.fetch_add(1, Relaxed);
         let first = first_ms.map_or(0, |ms| (ms * 1000.0) as u32);
         self.first_us.store(first, Relaxed);
     }
@@ -125,6 +128,7 @@ impl Watch {
             faults: self.faults.swap(0, Relaxed),
             back_db: against(back),
             out_db: against(out),
+            pa: self.pa_steps.swap(0, Relaxed) > 0,
             pa_db: against(self.pa.swap(0, Relaxed) as f32),
             first_ms: Some(self.first_us.swap(0, Relaxed) as f32 / 1000.0).filter(|ms| *ms > 0.0),
             howls: (self.howls.iter().enumerate())
@@ -148,11 +152,12 @@ pub struct Report {
     pub sizes: Vec<(usize, u32)>,
     pub faults: u32,
     /// What is expected to come back from the hall, and what goes out, against the microphone. The nearer the
-    /// first comes to 0, the nearer the loop is to ringing.
+    /// first comes to 0, the nearer the loop is to ringing, as long as the PA plays nothing else.
     pub back_db: Option<f32>,
     pub out_db: Option<f32>,
-    /// All that the PA plays, against the microphone, and after how long it is heard there. Nothing when the host
-    /// does not hand it over.
+    /// Whether the host hands over what the PA plays, how loud that is against the microphone, and after how long it
+    /// is heard there.
+    pub pa: bool,
     pub pa_db: Option<f32>,
     pub first_ms: Option<f32>,
     /// Frequency of a howl and how often it was cut.
@@ -174,6 +179,7 @@ impl fmt::Display for Report {
             level("back", self.back_db),
             level("out", self.out_db),
             level("PA", self.pa_db),
+            (self.pa && self.pa_db.is_none()).then(|| "PA silent".to_string()),
             (self.first_ms).map(|ms| format!("PA heard after {ms:.1} ms")),
             (!rang.is_empty()).then(|| format!("howls{rang}")),
         ]

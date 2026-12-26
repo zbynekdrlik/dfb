@@ -16,11 +16,16 @@ fn energy(sound: &[f32]) -> f32 {
     sound.iter().map(|s| s * s).sum()
 }
 
+/// The PA is there after so many steps (0.1 s) louder than this, -60 dBFS: neither the noise of a converter nor the
+/// click of a wrong route may take the place of the own output for good.
+const IS_THERE: u32 = 75;
+const SOUND: f32 = 1e-6;
+
 pub struct Channel {
     steps: Steps,
     canceller: Canceller<Network>,
-    /// Whether anything ever came from the PA. Then a PA that is silent sends nothing back.
-    pa: bool,
+    /// Steps in which the PA was heard, up to [`IS_THERE`]. From then on a PA that is silent sends nothing back.
+    pa: u32,
     /// Samples in a millisecond.
     ms: f32,
     watch: Arc<Watch>,
@@ -39,7 +44,7 @@ impl Channel {
         Ok(Self {
             steps: Steps::new(times * hop),
             canceller,
-            pa: false,
+            pa: 0,
             ms: rate / 1000.0,
             watch,
         })
@@ -66,9 +71,9 @@ impl Channel {
         self.canceller.heard_after((ms * self.ms) as usize);
     }
 
-    /// `pa` is all that the loudspeakers play, as long as `sound`, and zeros where nobody hands it over. From its
-    /// first sound on it takes the place of what goes out here, for good: between services the PA is muted, and
-    /// nothing that was learned of the hall may be lost by that.
+    /// `pa` is all that the loudspeakers play, as long as `sound`, and zeros where nobody hands it over. Once it was
+    /// heard for a tenth of a second it takes the place of what goes out here, for good: between services the PA is
+    /// muted, and nothing that was learned of the hall may be lost by that.
     pub fn run(&mut self, sound: &mut [f32], pa: &[f32]) {
         self.watch.block(sound.len());
         if let Some(meanwhile) = self.steps.next(sound.len()) {
@@ -79,13 +84,17 @@ impl Channel {
         self.steps.run(sound, pa, |step, pa| {
             let start = Instant::now();
             let mic = energy(step);
-            *heard |= pa.iter().any(|v| v.abs() > 0.0);
-            if canceller.process_hop_with(step, heard.then_some(pa)) != Fault::None {
+            let played = energy(pa);
+            if *heard < IS_THERE && played > SOUND * pa.len() as f32 {
+                *heard += 1;
+            }
+            let there = *heard == IS_THERE;
+            if canceller.process_hop_with(step, there.then_some(pa)) != Fault::None {
                 watch.fault();
             }
             watch.levels(mic, energy(canceller.back()), energy(step));
-            if *heard {
-                watch.pa(energy(pa), canceller.first_heard().map(|n| n as f32 / ms));
+            if there {
+                watch.pa(played, canceller.first_heard().map(|n| n as f32 / ms));
             }
             if let Some(hz) = canceller.caught() {
                 watch.howl(hz);
@@ -233,9 +242,9 @@ mod tests {
 
     /// A loop with music in it: everything the PA plays is heard again 20 ms later, and the host hands it over one
     /// block late, as Live does.
-    fn in_the_hall(rate: f32, size: usize, feed: bool) -> Report {
+    fn in_the_hall(rate: f32, size: usize, feed: bool, after: f32) -> Report {
         let (mut channel, watch) = channel(rate);
-        channel.heard_after(10.0);
+        channel.heard_after(after);
         let voice = sound(rate, 6.0);
         let mut s = 1u32;
         let mut music = 0.0f32;
@@ -272,11 +281,11 @@ mod tests {
     #[test]
     fn it_learns_the_hall_from_what_the_pa_plays() {
         for (rate, size) in [(96_000.0, 128), (48_000.0, 64), (48_000.0, 100)] {
-            let told = in_the_hall(rate, size, true);
+            let told = in_the_hall(rate, size, true, 10.0);
             let ms = 20.0 - (1000.0 * size as f32 - 1000.0 * rate / 750.0) / rate;
             assert!((told.first_ms.unwrap() - ms).abs() < 0.2, "{ms}, {told}");
             assert!(told.to_string().contains(" dB, PA heard after "), "{told}");
-            let alone = in_the_hall(rate, size, false);
+            let alone = in_the_hall(rate, size, false, 10.0);
             assert_eq!((alone.pa_db, alone.first_ms), (None, None), "{alone}");
         }
     }
@@ -287,7 +296,13 @@ mod tests {
         let (mut channel, watch) = channel(48_000.0);
         let sound = sound(48_000.0, 2.0);
         let (loud, silent) = (vec![0.01; 64], vec![0.0; 64]);
-        channel.run(&mut sound[..64].to_vec(), &loud);
+        for block in sound.as_chunks::<64>().0.iter().take(80) {
+            channel.run(&mut block.clone(), &loud);
+        }
+        // What it plays may still be on its way.
+        for block in sound.as_chunks::<64>().0.iter().take(400) {
+            channel.run(&mut block.clone(), &silent);
+        }
         watch.read();
         for block in sound.as_chunks::<64>().0 {
             channel.run(&mut block.clone(), &silent);
@@ -296,6 +311,41 @@ mod tests {
         // The own output is there, and it is not taken for the PA's sound.
         assert_eq!(r.back_db, None, "{r}");
         assert!(r.pa_db.is_none() && r.out_db.is_some(), "{r}");
+        assert!(r.to_string().contains("PA silent"), "{r}");
+    }
+
+    /// Neither the noise of a converter nor a click is the PA. Taken for it, they would end the canceller for good.
+    #[test]
+    fn noise_and_clicks_are_no_pa() {
+        let sound = sound(48_000.0, 2.0);
+        for (what, loud) in [("nothing", 0.0), ("dither", 1e-6), ("a click", 0.5)] {
+            let (mut channel, watch) = channel(48_000.0);
+            let mut all = Vec::new();
+            for (k, block) in sound.as_chunks::<64>().0.iter().enumerate() {
+                let mut block = *block;
+                let on = loud < 0.01 || k == 100;
+                let pa = std::array::from_fn::<f32, 64, _>(|n| match n % 2 {
+                    _ if !on => 0.0,
+                    0 => loud,
+                    _ => -loud,
+                });
+                channel.run(&mut block, &pa);
+                all.extend(block);
+            }
+            let r = watch.read();
+            assert!(!r.to_string().contains("PA"), "{what}: {r}");
+        }
+    }
+
+    /// The setting is in milliseconds, at both rates: what comes back sooner than it says is not expected.
+    #[test]
+    fn what_comes_sooner_than_the_setting_is_not_learned() {
+        for (rate, size) in [(48_000.0, 64), (96_000.0, 128)] {
+            // The hall answers after 20 ms.
+            let first = |after: f32| in_the_hall(rate, size, true, after).first_ms;
+            assert!(first(15.0).is_some_and(|ms| (19.0..21.0).contains(&ms)));
+            assert!(first(30.0).is_none_or(|ms| ms > 30.0), "{:?}", first(30.0));
+        }
     }
 
     #[test]

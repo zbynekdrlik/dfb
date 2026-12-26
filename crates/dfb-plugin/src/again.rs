@@ -9,6 +9,9 @@ const RANG: usize = 3;
 /// A held note is cut now and then as if it were a howl, a quarter of the looks at a singer. Then the return
 /// that is expected stays 19 dB and more below the microphone, while with a real howl it was above -14 dB.
 const RETURNS_DB: f32 = -16.0;
+/// Beside songs what comes back is mostly the songs, and says nothing about a howl. The PA plays something else when
+/// it is this much louder, against what goes out here, than it was in the quietest look.
+const ELSE_DB: f32 = 3.0;
 
 #[derive(Default)]
 pub struct Again {
@@ -16,12 +19,23 @@ pub struct Again {
     looks: VecDeque<Vec<(usize, u32)>>,
     /// Looks until it may be said once more.
     quiet: usize,
+    /// The least that the PA played, against what goes out here: the way of this microphone to the PA, alone.
+    alone_db: Option<f32>,
 }
 
 impl Again {
+    fn plays_else(&mut self, now: &Report) -> bool {
+        let Some((pa, out)) = now.pa_db.zip(now.out_db) else {
+            return false;
+        };
+        let alone = self.alone_db.map_or(pa - out, |least| least.min(pa - out));
+        self.alone_db = Some(alone);
+        pa - out > alone + ELSE_DB
+    }
+
     /// What there is to say after this look.
     pub fn look(&mut self, now: &Report) -> Option<String> {
-        let rang = now.back_db.is_some_and(|db| db > RETURNS_DB);
+        let rang = now.back_db.is_some_and(|db| db > RETURNS_DB) && !self.plays_else(now);
         let howls = if rang { now.howls.clone() } else { vec![] };
         self.looks.push_back(howls);
         if self.looks.len() > LOOKS {
@@ -91,6 +105,30 @@ mod tests {
     fn three_howls_within_an_hour_are_nothing() {
         let rare = |k| if k % 15 == 0 { &[500.0][..] } else { &[] };
         assert_eq!(said((0..360).map(|k| look(rare(k), -10.0))), []);
+    }
+
+    /// The songs come back, not the singer's note. Once the PA plays nothing else, a howl is a howl again.
+    #[test]
+    fn a_singer_beside_songs_does_not_ring() {
+        let beside = |pa_db: f32| {
+            let watch = Watch::default();
+            watch.levels(1.0, 0.1, 1.0);
+            watch.pa(10f32.powf(pa_db / 10.0), None);
+            watch.howl(340.0);
+            watch.read()
+        };
+        // Somebody has spoken before, 12 dB lower in the PA than here.
+        let words = [-12.0; 2].map(|db| beside(db));
+        assert_eq!(
+            said(
+                words
+                    .clone()
+                    .into_iter()
+                    .chain((0..60).map(|_| beside(6.0)))
+            ),
+            []
+        );
+        assert_eq!(said(words.into_iter().chain([beside(-11.0)])).len(), 1);
     }
 
     /// Nothing comes back from the hall, so what was cut is a note.
