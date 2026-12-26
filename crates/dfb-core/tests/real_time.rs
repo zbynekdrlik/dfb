@@ -101,6 +101,13 @@ fn no_allocation_while_processing() {
         block.fill(if k == 200 { f32::NAN } else { 0.01 });
         all.process_hop(&mut block);
     }
+    // With the sound of the PA, and back to the own output, which makes it start again too.
+    for k in 0..400 {
+        block.fill(0.01);
+        let pa = [if k == 100 { f32::NAN } else { 0.02 }; 64];
+        c.heard_after(k);
+        c.process_hop_with(&mut block, (k < 300).then_some(&pa));
+    }
     assert_eq!(CALLS.with(Cell::get), before);
 }
 

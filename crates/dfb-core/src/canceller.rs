@@ -7,6 +7,10 @@
 //! whitened by a linear prediction of the voice (Spriet et al. 2005).
 //! `training/dfbtrain/canceller.py` is the same thing for training.
 //!
+//! What the PA plays is the own output, or, when the host has it, all that goes
+//! to the loudspeakers, with the own sound in it. Then music does not disturb
+//! the learning any more, it teaches the hall before the first word.
+//!
 //! A look at a block of four steps is more work than one step may take, so it
 //! is cut into pieces and done over the four steps until the next one.
 
@@ -165,6 +169,8 @@ struct Learner {
     noise: Vec<f32>,
     /// The way ready for the convolver.
     next: Vec<Complex32>,
+    /// So many samples at the beginning of the way stay empty: no loudspeaker is heard that soon.
+    empty: usize,
 }
 
 /// One for the whitener, one for each block of the sent sound, one for what is
@@ -197,6 +203,7 @@ impl Learner {
             left: vec![Complex32::default(); bins],
             noise: vec![0.0; bins],
             next: vec![Complex32::default(); PARTS * STEPS * (hop + 1)],
+            empty: 0,
         }
     }
 
@@ -318,6 +325,8 @@ impl Learner {
         let scale = 1.0 / (2 * block) as f32;
         let (taps, rest) = self.whole.time.split_at_mut(block);
         rest.fill(0.0);
+        let empty = self.empty.saturating_sub(p * block).min(block);
+        taps[..empty].fill(0.0);
         for t in &mut *taps {
             *t *= scale;
             if t.abs() < NOTHING {
@@ -391,6 +400,8 @@ pub struct Canceller<G> {
     late: bool,
     /// What goes out may be moved by a few hertz.
     shift: Option<Shift>,
+    /// Whether the way was learned from what the PA gets, not from the own output.
+    from_pa: bool,
     /// Smoothed power of the microphone, of what the network took away, and of
     /// what the prediction missed of it.
     heard: f32,
@@ -435,6 +446,7 @@ impl<G: PairGain> Canceller<G> {
             waits: vec![0.0; hop],
             late: false,
             shift: None,
+            from_pa: false,
             heard: 0.0,
             taken: 0.0,
             wrong: 0.0,
@@ -455,6 +467,14 @@ impl<G: PairGain> Canceller<G> {
     /// What it expected in the last step to come back from the hall.
     pub fn back(&self) -> &[f32] {
         &self.back
+    }
+
+    /// How soon a loudspeaker can be heard at all, in samples from what goes out (or from the PA's sound, see
+    /// [`Self::process_hop_with`]) to the microphone. What comes sooner is not learned: with the PA's sound it is
+    /// the stage itself, which is to stay as it is, without it only chance.
+    pub fn heard_after(&mut self, samples: usize) {
+        // The first sample of the way is one step old.
+        self.learner.empty = samples.saturating_sub(self.back.len());
     }
 
     /// Moves everything that goes out by `hz`; 0 for not at all.
@@ -539,8 +559,26 @@ impl<G: PairGain> Canceller<G> {
 
     /// One step in place, as `Stft::process_hop`.
     pub fn process_hop(&mut self, block: &mut [f32]) -> Fault {
+        self.process_hop_with(block, None)
+    }
+
+    /// As `process_hop`, with the newest step of all that the PA plays, the own sound in it. It takes the place
+    /// of the own output. How loud it is does not matter, as long as that stays the same.
+    pub fn process_hop_with(&mut self, block: &mut [f32], pa: Option<&[f32]>) -> Fault {
         let hop = self.back.len();
         assert_eq!(block.len(), hop, "one step is {hop} samples");
+        if pa.is_some() != self.from_pa {
+            // The way from the one is not the way from the other.
+            self.from_pa = pa.is_some();
+            self.forget();
+        }
+        if let Some(pa) = pa {
+            let newest = self.sent.len() - hop;
+            let good = pa.iter().all(|v| is_sound(*v));
+            for (s, v) in self.sent[newest..].iter_mut().zip(pa) {
+                *s = if good { *v } else { 0.0 };
+            }
+        }
         self.begun = true;
         let good = block.iter().all(|v| is_sound(*v));
         if !good {
@@ -753,50 +791,98 @@ mod tests {
         muted: std::ops::Range<usize>,
         from: usize,
     ) -> f32 {
-        let mut c = Canceller::new(16 * hop, hop, Unused);
-        let mut hall = Convolver::new(hop);
-        let mut fourier = Fourier::new(2 * hop);
-        let mut enter = |room: &[f32], hall: &mut Convolver| {
-            for (taps, way) in room.chunks(hop).zip(hall.way.chunks_exact_mut(hop + 1)) {
-                fourier.time.fill(0.0);
-                for (t, r) in fourier.time.iter_mut().zip(taps) {
-                    *t = r / (2 * hop) as f32;
-                }
-                fourier.there(way);
-            }
-        };
-        // The voice one step ago, what went out one step ago, what returns now.
-        let (mut late, mut out, mut ret) = (vec![0.0; hop], vec![0.0; hop], vec![0.0; hop]);
-        let (mut all, mut wrong) = (0.0, 1e-20);
-        for (k, v) in voice.chunks_exact(hop).enumerate() {
-            if (k * hop).is_multiple_of(voice.len() / rooms.len()) {
-                enter(rooms[k * hop * rooms.len() / voice.len()], &mut hall);
-            }
-            hall.push(&out, &mut ret);
-            let off = muted.contains(&(k * hop));
-            let mic: Vec<f32> = v
-                .iter()
-                .zip(&ret)
-                .map(|(v, r)| if off { 0.0 } else { v + r })
-                .collect();
-            c.expect(&mic);
-            if k * hop > from {
-                all += power(&ret);
-                wrong += ret
-                    .iter()
-                    .zip(&c.back)
-                    .map(|(r, b)| (r - b).powi(2))
-                    .sum::<f32>();
-            }
-            // The right answer of the network, one step late.
-            c.learn_from(&late);
-            push(&mut c.sent, &late);
-            out.copy_from_slice(&late);
-            // It does not touch a return that nobody can hear.
-            let unheard = power(&ret) < 1e-4 * power(v);
-            late.copy_from_slice(if unheard || off { &mic } else { v });
+        let c = Canceller::new(16 * hop, hop, Unused);
+        Hall {
+            rooms,
+            muted,
+            from,
+            ..Hall::default()
         }
-        10.0 * (all / wrong).log10()
+        .learned_db(c, voice)
+    }
+
+    /// What the PA plays beside the voice, and how the canceller hears it.
+    #[derive(Default)]
+    struct Hall<'a> {
+        rooms: &'a [&'a [f32]],
+        muted: std::ops::Range<usize>,
+        from: usize,
+        /// Empty for none.
+        music: &'a [f32],
+        /// The music reaches the microphone from the stage too, so many samples later and so loud. The network
+        /// takes that away, as if the PA had sent it.
+        direct: (usize, f32),
+        /// The canceller gets all that the PA plays, not only what went out.
+        feed: bool,
+    }
+
+    impl Hall<'_> {
+        fn learned_db(&self, mut c: Canceller<Unused>, voice: &[f32]) -> f32 {
+            let (rooms, hop) = (self.rooms, c.back.len());
+            let mut hall = Convolver::new(hop);
+            let mut fourier = Fourier::new(2 * hop);
+            let mut enter = |room: &[f32], hall: &mut Convolver| {
+                for (taps, way) in room.chunks(hop).zip(hall.way.chunks_exact_mut(hop + 1)) {
+                    fourier.time.fill(0.0);
+                    for (t, r) in fourier.time.iter_mut().zip(taps) {
+                        *t = r / (2 * hop) as f32;
+                    }
+                    fourier.there(way);
+                }
+            };
+            let music = |n: usize| self.music.get(n).copied().unwrap_or(0.0);
+            let from_stage =
+                |n: usize| self.direct.1 * n.checked_sub(self.direct.0).map_or(0.0, music);
+            // The voice one step ago, what the PA got one step ago, what returns now.
+            let (mut late, mut out, mut ret) = (vec![0.0; hop], vec![0.0; hop], vec![0.0; hop]);
+            let (mut all, mut wrong) = (0.0, 1e-20);
+            for (k, v) in voice.chunks_exact(hop).enumerate() {
+                if (k * hop).is_multiple_of(voice.len() / rooms.len()) {
+                    enter(rooms[k * hop * rooms.len() / voice.len()], &mut hall);
+                }
+                hall.push(&out, &mut ret);
+                let off = self.muted.contains(&(k * hop));
+                let mic: Vec<f32> = (v.iter().zip(&ret).enumerate())
+                    .map(|(n, (v, r))| {
+                        if off {
+                            0.0
+                        } else {
+                            v + from_stage(k * hop + n) + r
+                        }
+                    })
+                    .collect();
+                c.expect(&mic);
+                if k * hop > self.from {
+                    all += power(&ret);
+                    wrong += ret
+                        .iter()
+                        .zip(&c.back)
+                        .map(|(r, b)| (r - b).powi(2))
+                        .sum::<f32>();
+                }
+                // The right answer of the network, one step late.
+                c.learn_from(&late);
+                for (n, (o, l)) in out.iter_mut().zip(&late).enumerate() {
+                    *o = l + music(k * hop + n);
+                }
+                push(&mut c.sent, if self.feed { &out } else { &late });
+                // It does not touch a return that nobody can hear.
+                let unheard = power(&ret) < 1e-4 * power(v);
+                late.copy_from_slice(if unheard || off { &mic } else { v });
+            }
+            10.0 * (all / wrong).log10()
+        }
+    }
+
+    /// Not white, as no music is.
+    fn music(len: usize) -> Vec<f32> {
+        let mut last = 0.0;
+        (noise(len, 11).iter())
+            .map(|x| {
+                last = 0.8 * last + 0.01 * x;
+                last
+            })
+            .collect()
     }
 
     fn room() -> Vec<f32> {
@@ -845,6 +931,108 @@ mod tests {
         let learned = learned_db(&voice, &[&far], 64);
         println!("learned with pauses {learned:.1} dB");
         assert!(learned > 12.0, "{learned} dB");
+    }
+
+    /// Music by the same loudspeakers hides what comes back of the voice, until the canceller hears it as well.
+    #[test]
+    fn music_from_the_pa_teaches_the_hall_when_it_is_heard() {
+        let (voice, room) = (voice(4 * 48_000), room());
+        let music = music(voice.len());
+        let learned = |feed: bool| {
+            let hall = Hall {
+                rooms: &[&room],
+                from: voice.len() / 4 * 3,
+                music: &music,
+                feed,
+                ..Hall::default()
+            };
+            hall.learned_db(Canceller::new(1024, 64, Unused), &voice)
+        };
+        let (deaf, hears) = (learned(false), learned(true));
+        println!("beside music: {deaf:.1} dB without the PA's sound, {hears:.1} dB with it");
+        assert!(hears > 10.0 && hears > deaf + 6.0, "{deaf}, {hears} dB");
+    }
+
+    /// Songs, and then somebody begins to speak: the hall is known at the first word.
+    #[test]
+    fn the_hall_is_known_before_the_first_word() {
+        const WORD: usize = 3 * 48_000;
+        let (mut voice, room) = (vec![0.0; WORD], room());
+        voice.extend(self::voice(48_000));
+        let mut music = music(WORD);
+        music.resize(voice.len(), 0.0);
+        let hall = Hall {
+            rooms: &[&room],
+            from: WORD,
+            music: &music,
+            feed: true,
+            ..Hall::default()
+        };
+        let learned = hall.learned_db(Canceller::new(1024, 64, Unused), &voice);
+        println!("in the first second of the voice {learned:.1} dB");
+        assert!(learned > 10.0, "{learned} dB");
+    }
+
+    /// While nobody speaks a drum is heard straight from the stage and by the PA. The first is to stay, and what is
+    /// not learned is not expected.
+    #[test]
+    fn what_comes_sooner_than_any_loudspeaker_is_not_learned() {
+        let voice = vec![0.0; 4 * 48_000];
+        let mut far = vec![0.0; 900];
+        far.extend(room());
+        let music = music(voice.len());
+        let learned = |samples: usize| {
+            let hall = Hall {
+                rooms: &[&far],
+                from: voice.len() / 4 * 3,
+                music: &music,
+                direct: (100, 0.5),
+                feed: true,
+                ..Hall::default()
+            };
+            let mut c = Canceller::new(1024, 64, Unused);
+            c.heard_after(samples);
+            hall.learned_db(c, &voice)
+        };
+        let (any, late) = (learned(0), learned(64 + 850));
+        println!("the return beside a drum: {any:.1} dB, nothing before the PA {late:.1} dB");
+        assert!(late > 10.0 && late > any + 6.0, "{any}, {late} dB");
+    }
+
+    /// The PA that plays nothing else gets what went out, one step ago.
+    #[test]
+    fn the_own_output_as_the_sound_of_the_pa_changes_nothing() {
+        let sound = voice(48_000);
+        let (mut alone, mut told) = [0; 2].map(|_| Canceller::new(1024, 64, Trusting)).into();
+        let mut last = [0.0; 64];
+        for (k, block) in sound.as_chunks::<64>().0.iter().enumerate() {
+            let (mut a, mut b) = (*block, *block);
+            alone.process_hop(&mut a);
+            told.process_hop_with(&mut b, Some(&last));
+            assert!(a == b, "step {k}");
+            last = b;
+        }
+        assert!(power(told.back()) > 0.0, "nothing was learned");
+    }
+
+    #[test]
+    fn the_way_of_the_own_output_is_forgotten_when_the_pa_is_heard() {
+        let sound = voice(48_000);
+        let mut c = Canceller::new(1024, 64, Trusting);
+        for block in sound.as_chunks::<64>().0 {
+            c.process_hop(&mut block.clone());
+        }
+        assert!(power(c.back()) > 0.0, "nothing was learned");
+        let mut bad = [0.1; 64];
+        bad[3] = f32::NAN;
+        c.process_hop_with(&mut [0.01; 64], Some(&bad));
+        assert_eq!(power(c.back()), 0.0);
+        // A broken sample of the PA is no reason to lose the microphone.
+        for _ in 0..200 {
+            let fault = c.process_hop_with(&mut [0.01; 64], Some(&bad));
+            assert_eq!(fault, Fault::None);
+        }
+        assert_eq!(power(c.back()), 0.0);
     }
 
     /// Lets everything through and takes the whole prediction away.
