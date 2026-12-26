@@ -671,20 +671,22 @@ mod tests {
             .collect()
     }
 
-    fn scores(p: &mut dyn Processor) -> Vec<Score> {
-        (0..6)
-            .map(|k| {
-                let (room, voice) = (test_room(k), syllables(k));
-                let case = Case {
-                    room: &room,
-                    voice: &voice,
-                    delay: 300 + 100 * k as usize,
-                    level_db: -44.0,
-                    moving: false,
-                    band: Vec::new(),
-                };
-                score(&case, p, 0)
-            })
+    /// One of six cases, for whatever is to be known of it.
+    fn in_case<T>(k: u64, what: impl FnOnce(&Case) -> T) -> T {
+        what(&Case {
+            room: &test_room(k),
+            voice: &syllables(k),
+            delay: 300 + 100 * k as usize,
+            level_db: -44.0,
+            moving: false,
+            band: Vec::new(),
+        })
+    }
+
+    fn scores<P: Processor>(make: impl Fn() -> P + Sync) -> Vec<Score> {
+        (0..6u64)
+            .into_par_iter()
+            .map(|k| in_case(k, |case| score(case, &mut make(), 0)))
             .collect()
     }
 
@@ -697,8 +699,8 @@ mod tests {
             .or_default()
             .clone();
         let new = || match size {
-            None => scores(&mut Nothing),
-            Some(size) => scores(&mut Quieter(size)),
+            None => scores(|| Nothing),
+            Some(size) => scores(|| Quieter(size)),
         };
         mine.get_or_init(new).clone()
     }
@@ -951,11 +953,16 @@ mod tests {
             assert_eq!(s.stop_jump_s, None, "{s:?}");
         }
         // Silence brings none about, and 10 dB less keeps the loop below its ringing point.
-        for down in [0.0, from_db(-10.0)] {
-            for s in made(Some(down)) {
-                assert!(s.stop_jump_s.unwrap() <= 0.4, "{down}: {s:?}");
-            }
+        for s in made(Some(0.0)) {
+            assert!(s.stop_jump_s.unwrap() <= 0.4, "{s:?}");
         }
+        (0..6).into_par_iter().for_each(|k| {
+            let stopped = in_case(k, |case| {
+                let normal = today_rings_at(case) - MARGIN_DB;
+                Trial::new(case, &mut Quieter(from_db(-10.0))).stop_jump_s(normal)
+            });
+            assert!(stopped.unwrap() <= 0.4, "case {k}: {stopped:?}");
+        });
     }
 
     #[test]
@@ -974,7 +981,8 @@ mod tests {
                 self.0.reset();
             }
         }
-        let s = &scores(&mut Shifted(dfb_core::Shift::new(3.0, HOP)))[1];
+        let mut shifted = Shifted(dfb_core::Shift::new(3.0, HOP));
+        let s = in_case(1, |case| score(case, &mut shifted, 0));
         assert!((s.voice_lost_normal_db - 6.0).abs() < 0.2, "{s:?}");
     }
 

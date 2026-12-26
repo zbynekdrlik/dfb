@@ -20,6 +20,7 @@ env:
   # dev1 is shared and runs hot.
   CARGO_BUILD_JOBS: 4
   RUST_TEST_THREADS: 4
+  RAYON_NUM_THREADS: 6
   OMP_NUM_THREADS: 1
 
 # The repository is public and the runner stands on a computer of ours, so code of a fork is not run here.
