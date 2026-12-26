@@ -256,6 +256,8 @@ def fill(pool, material, net, n, *kinds, halls=None):
         # A loop that goes on keeps its place, and with it how quickly it forgets.
         halls.order = order if halls.order is None else halls.order
         b = mix.join(batches, halls.order)
+        # Twice the same examples would leave the loops too little of the card.
+        del batches
         ends = torch.tensor([k.gain_db for c, k in zip(counts, kinds) for _ in range(c)])[halls.order]
         b = b.moved(halls.go_on(replace(b.setting), *ends.T))
         mic, back = heard(b, kinds[0], net, halls)
