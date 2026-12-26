@@ -40,6 +40,9 @@ const AUDIBLE: f32 = 0.01;
 /// The training and the benchmark know no microphone that is switched off.
 const OFF: f32 = 1e-10;
 const FAR_BELOW: f32 = 0.01;
+/// The first sound of the PA is the first sample of the way that is not more than 14 dB below the loudest one.
+/// What was learned by chance before it is quieter.
+const FIRST: f32 = 0.2;
 /// Numbers below this are nothing. Without it silence would end in the
 /// smallest numbers a processor knows, which are slow to work with.
 const NOTHING: f32 = 1e-25;
@@ -171,6 +174,9 @@ struct Learner {
     next: Vec<Complex32>,
     /// So many samples at the beginning of the way stay empty: no loudspeaker is heard that soon.
     empty: usize,
+    /// The loudest sample of each part of the way, and the first one that is not far below the loudest of all.
+    loudest: [f32; PARTS],
+    first: [Option<usize>; PARTS],
 }
 
 /// One for the whitener, one for each block of the sent sound, one for what is
@@ -204,6 +210,8 @@ impl Learner {
             noise: vec![0.0; bins],
             next: vec![Complex32::default(); PARTS * STEPS * (hop + 1)],
             empty: 0,
+            loudest: [0.0; PARTS],
+            first: [None; PARTS],
         }
     }
 
@@ -213,6 +221,8 @@ impl Learner {
         self.next.fill(Complex32::default());
         self.doubt.fill(OPEN);
         self.rest.fill(0.0);
+        self.loudest.fill(0.0);
+        self.first.fill(None);
     }
 
     /// A quarter of the work.
@@ -333,6 +343,12 @@ impl Learner {
                 *t = 0.0;
             }
         }
+        self.loudest[p] = taps.iter().fold(0.0, |most, t| t.abs().max(most));
+        let heard = FIRST * self.loudest.iter().fold(0.0, |most: f32, l| l.max(most));
+        self.first[p] = taps
+            .iter()
+            .position(|t| t.abs() > heard)
+            .map(|t| p * block + t);
         let next = &mut self.next[p * STEPS * (hop + 1)..(p + 1) * STEPS * (hop + 1)];
         let scale = 1.0 / (2 * hop) as f32;
         for (taps, out) in taps.chunks_exact(hop).zip(next.chunks_exact_mut(hop + 1)) {
@@ -475,6 +491,12 @@ impl<G: PairGain> Canceller<G> {
     pub fn heard_after(&mut self, samples: usize) {
         // The first sample of the way is one step old.
         self.learner.empty = samples.saturating_sub(self.back.len());
+    }
+
+    /// How soon the PA is really heard, as far as it has learned that: samples as in [`Self::heard_after`].
+    pub fn first_heard(&self) -> Option<usize> {
+        let first = self.learner.first.iter().flatten().next()?;
+        Some(first + self.back.len())
     }
 
     /// Moves everything that goes out by `hz`; 0 for not at all.
@@ -791,14 +813,13 @@ mod tests {
         muted: std::ops::Range<usize>,
         from: usize,
     ) -> f32 {
-        let c = Canceller::new(16 * hop, hop, Unused);
         Hall {
             rooms,
             muted,
             from,
             ..Hall::default()
         }
-        .learned_db(c, voice)
+        .learned_db(&mut Canceller::new(16 * hop, hop, Unused), voice)
     }
 
     /// What the PA plays beside the voice, and how the canceller hears it.
@@ -817,7 +838,7 @@ mod tests {
     }
 
     impl Hall<'_> {
-        fn learned_db(&self, mut c: Canceller<Unused>, voice: &[f32]) -> f32 {
+        fn learned_db(&self, c: &mut Canceller<Unused>, voice: &[f32]) -> f32 {
             let (rooms, hop) = (self.rooms, c.back.len());
             let mut hall = Convolver::new(hop);
             let mut fourier = Fourier::new(2 * hop);
@@ -946,7 +967,7 @@ mod tests {
                 feed,
                 ..Hall::default()
             };
-            hall.learned_db(Canceller::new(1024, 64, Unused), &voice)
+            hall.learned_db(&mut Canceller::new(1024, 64, Unused), &voice)
         };
         let (deaf, hears) = (learned(false), learned(true));
         println!("beside music: {deaf:.1} dB without the PA's sound, {hears:.1} dB with it");
@@ -968,7 +989,7 @@ mod tests {
             feed: true,
             ..Hall::default()
         };
-        let learned = hall.learned_db(Canceller::new(1024, 64, Unused), &voice);
+        let learned = hall.learned_db(&mut Canceller::new(1024, 64, Unused), &voice);
         println!("in the first second of the voice {learned:.1} dB");
         assert!(learned > 10.0, "{learned} dB");
     }
@@ -992,11 +1013,15 @@ mod tests {
             };
             let mut c = Canceller::new(1024, 64, Unused);
             c.heard_after(samples);
-            hall.learned_db(c, &voice)
+            let learned = hall.learned_db(&mut c, &voice);
+            (learned, c.first_heard().expect("a hall"))
         };
-        let (any, late) = (learned(0), learned(64 + 850));
+        let ((any, stage), (late, pa)) = (learned(0), learned(64 + 850));
         println!("the return beside a drum: {any:.1} dB, nothing before the PA {late:.1} dB");
         assert!(late > 10.0 && late > any + 6.0, "{any}, {late} dB");
+        // One step in the PA, 900 samples in the air.
+        assert_eq!(stage, 100);
+        assert!((964..974).contains(&pa), "{pa}");
     }
 
     /// The PA that plays nothing else gets what went out, one step ago.
