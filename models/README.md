@@ -6,39 +6,42 @@ It was trained on public recordings only. No voice, room or instrument of our ow
 
 ## How it was made
 
-Trainings one after the other, each from the end or a middle step of the one before, on loops made of public voices, instruments, measured and simulated halls (`training/dfbtrain`): 256 units, the same network widened to 512 (16,000 steps), and 20,000 more steps with every kind of loop in its fixed share. `voice.dfnn` is the mean of the weights at steps 6,000 and 12,000 of the last one. The mean of two states of one training is better than either of them, at no cost while it runs.
+Trainings one after the other, each from the end or a mixture of the ones before, on loops made of public voices, instruments, measured and simulated halls (`training/dfbtrain`): 256 units, the same network widened to 512, then runs in which every loop has the canceller, the microphone often stands in front of the loudspeaker, whistling beside the words costs extra (`--beside 0.02`), and the music behind the voice comes through a hall. `voice.dfnn` is the mean of two means: one half the last two kept steps (12,000 and 14,000) of the last run, the other half three steps (1,000, 2,000, 4,000) of the run before. A mean of several states is steadier than each of them, at no cost while it runs.
 
-It was chosen among eight candidates by a rule written down before the last of them existed: it must pass `harm` on all 17 recordings, then the highest mean of `useful` over 80 cases of the valid halls and voices, and among those within 0.3 dB the one with the fewest howls that stay (ticket #1).
+It was chosen on the valid halls and voices, before the numbers below were taken: it must pass `harm` on all 17 recordings kept for that, then the best `clean` in the worst tenth where the microphone stands in front of the loudspeaker. A later run did not beat it.
 
 ## What it does
 
-**It keeps a loop from running away. It does not yet make the voice usefully louder.** Long before a loop runs away, tones whistle with every word. How much louder the voice may get until that is worse than today (`clean`, 24 cases each of the valid measured halls):
+How much louder the voice may be in the hall until more whistles beside the words than today's channel lets through at its working gain (`clean`). Test halls and voices, never used for training or choosing, 40 cases each, taken once on 26.12.2026. The hall was heard for 16 s before, except where it says so.
 
-| | clean, median (worst tenth) | a notch filter as consoles have it |
-|---|---|---|
-| speech | **+2.4 dB** (-0.6) | 0.0 dB (-6.2) |
-| singing | **+0.3 dB** (-1.2) | -0.3 dB (-14.7) |
-
-The next training aims at this number. The table below says when the loop runs away, not how loud a hall may have it; the first version of this page gave these numbers as the gain, which was wrong.
-
-| | useful, median (worst tenth) | a notch filter as consoles have it | howls that stay when it is switched on into them (notch filter) |
+| | clean, median (worst tenth) | until 4 dB whistle beside the words | a notch filter as consoles have it, clean |
 |---|---|---|---|
-| speech, 60 measured halls | **+14.8 dB** (+9.8) | +4.8 dB (+2.5) | 4 (19) |
-| speech, 60 simulated halls | **+14.8 dB** (+9.8) | +2.2 dB (+0.9) | 5 (46) |
-| singing, 100 measured halls | **+13.2 dB** (+7.0) | +3.5 dB (+1.0) | 9 (38) |
-| singing, 40 simulated halls | **+12.6 dB** (+9.0) | +1.6 dB (0.0) | 0 (23) |
+| speech | **+8.7 dB** (+3.9) | +9.5 dB (+5.9) | 0.0 dB (0.0) |
+| speech, microphone in front of the loudspeaker | **+7.9 dB** (+1.0) | +12.3 dB (+7.7) | 0.0 dB (0.0) |
+| speech, walking | **+6.1 dB** (+4.1) | +8.3 dB (+4.9) | 0.0 dB (-0.3) |
+| speech, just switched on | **+4.8 dB** (+1.6) | +6.8 dB (+3.7) | 0.0 dB (0.0) |
+| singing | **+2.3 dB** (-0.5) | +3.2 dB (-1.0) | -0.8 dB (-8.1) |
 
-No howl stayed after somebody steps in front of a loudspeaker. At a normal gain the voice loses 0.1 dB, 6 dB louder 0.2 to 0.3 dB. One step of 1.33 ms takes 0.43 ms on a small quiet processor (Ryzen 3 4100), 99.9 % of them less than 0.62 ms.
+The next table says when the loop runs away and how fast a howl ends. **It is no gain:** long before that, tones whistle with every word. 20 cases each, just switched on.
 
-`useful` is how much louder the voice comes out of the loudspeaker just before the loop runs away, against today's channel. At that level it already whistles with the words. The numbers come from the halls and voices that were never used for training or for choosing, and were taken once.
+| | useful, median (worst tenth) | the voice loses at normal gain, 6 dB louder | howls that stay when it is switched on into them |
+|---|---|---|---|
+| speech, measured halls | +14.8 dB (+8.8) | 0.3, 0.6 dB | 2 |
+| singing, measured halls | +11.2 dB (+7.4) | 0.2, 0.6 dB | 2 |
+| speech, simulated halls | +14.0 dB (+12.0) | 0.4, 0.8 dB | 0 |
+
+A howl that ends does so within 0.2 s in the middle. None stayed after somebody steps in front of a loudspeaker.
+
+Time for one step of 1.33 ms on a Ryzen 9 7950X with Windows at 96 kHz, an hour in real time: median 0.29 ms, 99.9 % under 0.62 ms.
 
 ### Where it is weak
 
+- **A voice and a microphone it does not know:** with recordings of one of our own handhelds it reaches about 3 dB less than with the public voices in the same hall.
+- **Singing** gains little. A held note and its own return have the same partials, and it turns both down.
+- Where nothing rings it should leave the sound alone: at most 0.5 dB in the voice, 1 dB in the pauses. It keeps to that on all 17 recordings used for choosing, but on 2 of the 12 kept for the end (a guitar beside speech, drums beside singing) the voice gets 0.7 dB quieter.
+- In the first seconds after switching on it does less than later: it has to learn the hall.
 - Switched on only when a microphone is already howling, it does not end every howl. Running from the start it holds far more.
-- Where nothing rings it should leave the sound alone: at most 0.5 dB in the voice, 1 dB in the pauses. It keeps to that on all 17 recordings used for choosing, but on 2 of the 12 kept for the end (instruments beside the voice) the voice gets 0.5 to 0.6 dB quieter.
-- In the first seconds after switching on it takes too much from some held notes (9 of 42 of the valid ones).
-- Above the ringing point the voice loses some of its level; the table counts that in.
-- Made-up rooms that return the highest treble (14 to 24 kHz) at full level make it ring. None of the 2160 measured ways from a loudspeaker to a microphone is like that.
+- Above the ringing point the voice loses some of its level; `useful` counts that in.
 
 ## Learned from
 
