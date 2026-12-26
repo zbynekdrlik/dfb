@@ -81,3 +81,18 @@ def test_new_examples_find_room_on_the_card(home, monkeypatch):
     # The checks of a run draw their examples too, once and before the card is full.
     after = [calls[k + 1 : k + 3] for k, call in enumerate(calls) if call == "refill"]
     assert after and all(a == ["room", "examples"] for a in after), calls
+
+
+def test_our_own_recordings_are_learned_from_and_never_judged_on(home, monkeypatch):
+    given, make = {}, train.Material
+
+    def seen(voices, *args):
+        given[voices.name] = args[-1]
+        # What comes of the folder has its own tests.
+        return make(voices, *args[:-1])
+
+    monkeypatch.setattr(train, "Material", seen)
+    run = ["b", "--hidden", "8", "--return", "--inside", "0", "--loops", "2", "--pool", "4", "--steps", "1"]
+    run += ["--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu", "--own", str(home / "own")]
+    train.main(run)
+    assert given == {"train": home / "own", "valid": None}

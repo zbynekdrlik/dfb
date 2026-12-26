@@ -18,6 +18,10 @@ SILENT, STEADY = 0.05, 0.06
 ENDS = 0.25
 #: How often a recorded voice comes from each collection; those that are missing are left out.
 SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadito": 0.06, "emvd": 0.06}
+#: The same for our own voice, when the training is given one.
+OWN = 0.15
+#: The collections that are speech and not singing.
+SPOKEN = ("vctk", "own")
 #: What stands behind the voice, and how often. `played` are recorded instruments.
 BEHIND = {"hiss": 0.4, "hum": 0.08, "tones": 0.12, "chords": 0.15, "played": 0.25}
 INSTRUMENTS = ("guitar", "drums")
@@ -204,7 +208,8 @@ def through(x, halls):
 
 
 class Material:
-    def __init__(self, voices, bank, stage, device, seed):
+    def __init__(self, voices, bank, stage, device, seed, own=None):
+        """`own`: a folder from `dfbtrain.own`, whose rooms come as often as their number says."""
         self.rng = np.random.default_rng(seed)
         self.behind = Behind(stage, device, seed)
         self.device = device
@@ -218,14 +223,20 @@ class Material:
         share = np.array([SHARES[k] for k in self.kinds])
         self.share = share / share.sum()
         banks = [bank] if isinstance(bank, str | Path) else bank
+        if own is not None:
+            self.people["own"] = [np.load(p, mmap_mode="r") for p in sorted(Path(own).glob("voice_*.npy"))]
+            self.kinds.append("own")
+            self.share = np.append(self.share * (1 - OWN), OWN)
+            banks = [*banks, Path(own) / "rooms.dfir"]
         self.rooms = [room for b in banks for room in rooms.read_bank(b)]
 
     def _voice(self, sung=None):
         """`sung`: the share of singing among the recorded voices, else as in `SHARES`."""
         rng, share = self.rng, self.share
         if sung is not None:
-            spoken = np.array([k == "vctk" for k in self.kinds])
-            share = np.where(spoken, 1 - sung, sung * share / share[~spoken].sum())
+            spoken = np.array([k in SPOKEN for k in self.kinds])
+            alone = share / np.where(spoken, share[spoken].sum(), share[~spoken].sum())
+            share = np.where(spoken, 1 - sung, sung) * alone
         kind = rng.random()
         if kind < SILENT:
             return np.zeros(SAMPLES, np.float32)

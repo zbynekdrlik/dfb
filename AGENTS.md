@@ -29,6 +29,7 @@ uv run python -m dfbtrain.voices fetch  # then prepare, then clips
 uv run python -m dfbtrain.fetch halls   # and singers; then dfbtrain.measured
 uv run python -m dfbtrain.stage fetch   # guitar and drums; then clips, public pieces for `harm`
 uv run python -m dfbtrain.rooms ~/data/dfb/rooms/test.dfir --count 100 --seed 900001
+uv run python -m dfbtrain.own <folder> --clips <dry takes> --hall <measured bank>  # for `--own <folder>` of a training
 uv run python -m dfbtrain.watch <name>  # training with a watch over the card; weights land in
                                         # ~/data/dfb/runs/<name>, a file <name>.stop there ends it
 cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
@@ -52,7 +53,7 @@ cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/ow
 - Voices never go into git and never leave our machines. Data lives in `~/data/dfb`, at most 30 GB.
 - Training data: only licences that allow any use. No EARS, GTSinger, OpenSinger or Vocal92, and no URSing (artificial reverb). No code from No-Feed, it has no licence.
 - Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.
-- The network is no gate: stage sound and pauses stay as they are (owner, 22.12.2026). Limits of `harm`: voice 0.5 dB, pauses 1 dB. `~/data/dfb/own` holds passages of our own microphones and never leaves this machine.
+- The network is no gate: stage sound and pauses stay as they are (owner, 22.12.2026). Limits of `harm`: voice 0.5 dB, pauses 1 dB. `~/data/dfb/own` holds passages of our own microphones and never leaves this machine, with one exception (owner, 26.12.2026): the preacher's dry takes and the measured hall may go to dev2 for the time of a training, into a folder no other project can read, and are deleted there afterwards. That yes covers nobody else's voice.
 - **`clean` is the number that counts** (owner, 25.12.2026): how much louder the voice is in the hall with no more whistling beside the words than today's channel has at its working gain. A tone that swells with every word is as unacceptable as a howl. A processing that only turns down scores zero. Below it stands how far one can go until 4 dB swell beside the words, where the owner still found a hall fine.
 - `hangs` is what stays behind the words at 200 to 800 Hz, the "bathroom" the owner heard on 25.12.2026. It has no limit yet.
 - Speech and singing are reported apart, and speech also in the halls `front-*`: there the microphone stands in front of the loudspeaker, as in our hall.

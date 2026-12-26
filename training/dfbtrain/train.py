@@ -300,6 +300,7 @@ def main(argv=None):
     ap.add_argument(
         "--rooms", nargs="*", default=["", "measured-", "front-"], help="banks, by the start of their names"
     )
+    ap.add_argument("--own", type=Path, help="a folder from `dfbtrain.own`: our own voice and hall")
     ap.add_argument("--lost", type=float, default=3.0, help="how much more lost voice costs than left noise")
     ap.add_argument("--beside", type=float, default=0.02, help="how much whistling beside the voice costs")
     ap.add_argument("--loops", type=int, default=LOOPS, help="loops made at once")
@@ -330,7 +331,8 @@ def main(argv=None):
 
     def make(part, seed):
         banks = [HOME / "rooms" / f"{b}{part}.dfir" for b in args.rooms]
-        return Material(HOME / "voices" / part, banks, HOME / "stage" / part, device, seed)
+        own = args.own if part == "train" else None
+        return Material(HOME / "voices" / part, banks, HOME / "stage" / part, device, seed, own)
 
     def cost_of(net, mic, target, back):
         keeps = calm(mic, target)
