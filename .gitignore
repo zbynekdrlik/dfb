@@ -1,0 +1,24 @@
+/target
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.env
+*.env.local
+TARGETS.md
+credentials.json
+*.pem
+*.key
+# Voices never go into git.
+*.wav
+*.flac
+*.opus
+*.parquet
+*.dfir
+*.npy
+# Nor weights that learned from our own.
+*.dfnn
+!/models/voice.dfnn
+!/crates/dfb-core/tests/data/*.dfnn
+mutants.out*/
+.playwright-mcp/

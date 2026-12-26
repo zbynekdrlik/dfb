@@ -1,0 +1,152 @@
+"""Many feedback loops at once on the GPU, to make training material.
+
+The same loop as `crates/dfb-bench/src/closed_loop.rs`, one step of 64 samples at a time. The gate
+and the compressor work per step here, not per sample; the benchmark in Rust has the exact ones.
+"""
+
+import math
+from dataclasses import dataclass
+
+import torch
+
+from dfbtrain import features as F
+from dfbtrain.canceller import Canceller
+
+
+@dataclass
+class Setting:
+    """One loop per row."""
+
+    rooms: torch.Tensor  # (batch, 2, taps): the two places of the microphone
+    delay: torch.Tensor  # samples outside of processing and room, at least one step
+    gain_db: torch.Tensor  # at the start and at the end, (batch, 2)
+    walk: torch.Tensor  # how much of the way to the second place the microphone goes, 0 to 1
+    channel_db: torch.Tensor  # voice level for gate and compressor; NaN for none
+    shift: torch.Tensor | None = None  # how far a canceller moves what goes out, hertz; None for not at all
+
+
+class Streaming:
+    """The network step by step, as `Stft` in Rust does it."""
+
+    def __init__(self, net, batch, device):
+        a, s = F.windows()
+        self.net = net
+        self.analysis = torch.tensor(a, dtype=torch.float32, device=device)
+        self.synthesis = torch.tensor(s, dtype=torch.float32, device=device)
+        self.input = torch.zeros(batch, F.N_FFT, device=device)
+        self.expected = torch.zeros(batch, F.N_FFT, device=device)
+        self.tail = torch.zeros(batch, F.HOP, device=device)
+        self.state = net.start(batch, device)
+
+    def __call__(self, block, back=None):
+        """`back` is what a canceller expects to return in this step. A network with one input gets
+        the microphone without it."""
+        if back is not None and self.net.inputs == 1:
+            block, back = block - back, None
+        self.input = torch.cat([self.input[:, F.HOP :], block], 1)
+        spectrum = torch.fft.rfft(self.input * self.analysis)
+        power = F.power_of(spectrum, self.analysis)
+        if back is None:
+            gains, self.state = self.net.step(power, self.state)
+            gains = gains if self.net.inputs == 1 else gains[0]
+        else:
+            self.expected = torch.cat([self.expected[:, F.HOP :], back], 1)
+            wrong = torch.fft.rfft(self.expected * self.analysis)
+            both = self.net.step(power, self.state, F.power_of(wrong, self.analysis))
+            (gains, shares), self.state = both
+            spectrum = spectrum - shares * wrong
+        last = torch.fft.irfft(spectrum * gains, F.N_FFT)[:, -2 * F.HOP :] * self.synthesis
+        out = self.tail + last[:, : F.HOP]
+        self.tail = last[:, F.HOP :]
+        return out
+
+
+def _nothing(block, back=None):
+    return block if back is None else block - back
+
+
+def _share(seconds):
+    """How much of the way to its goal a smoothed value goes in one step."""
+    return 1 - math.exp(-F.STEP_S / seconds)
+
+
+HOLD = 1 - _share(0.02)
+OPEN, CLOSE, ATTACK, RELEASE = _share(0.005), _share(0.15), _share(0.01), _share(0.12)
+
+
+def _toward(now, goal, up, down):
+    return now + torch.where(goal > now, up, down) * (goal - now)
+
+
+class Channel:
+    """Gate (15 dB below the voice, 12 dB deep) and compressor (3:1 above the voice)."""
+
+    def __init__(self, voice_db):
+        self.off = torch.isnan(voice_db)
+        self.voice = 10 ** (torch.nan_to_num(voice_db) / 20)
+        self.envelope = torch.zeros_like(voice_db)
+        self.gate = torch.full_like(voice_db, 0.25)
+        self.squeeze = torch.ones_like(voice_db)
+
+    def __call__(self, block):
+        self.envelope = torch.maximum(block.abs().amax(1), self.envelope * HOLD)
+        level = self.envelope * 0.5 / self.voice
+        self.gate = _toward(self.gate, torch.where(level > 0.18, 1.0, 0.25), OPEN, CLOSE)
+        goal = torch.where(level > 1, level.clamp(min=1e-6) ** (-2 / 3), 1.0)
+        self.squeeze = _toward(self.squeeze, goal, RELEASE, ATTACK)
+        gain = torch.where(self.off, 1.0, self.gate * self.squeeze)
+        return block * gain[:, None]
+
+
+@torch.no_grad()
+def run(source, setting, net=None, stays=None, guided=False, halls=None):
+    """The microphone, (batch, samples), with `net` or nothing in the channel, and the return a
+    canceller expected in it. The canceller is there with `stays`, one value for each loop;
+    `guided` lets it learn only from what the network took away. With `halls` it begins with what is
+    learned there and leaves there what it has learned."""
+    batch, samples = source.shape
+    hop, device = F.HOP, source.device
+    steps = samples // hop
+    assert int(setting.delay.min()) >= hop, "a loop shorter than one step"
+
+    taps = setting.rooms.shape[-1]
+    parts = -(-taps // hop)
+    irs = torch.nn.functional.pad(setting.rooms, (0, parts * hop - taps)).reshape(batch, 2, parts, hop)
+    irs = torch.fft.rfft(irs, 2 * hop).flip(2)
+    here, way = irs[:, 0], (irs[:, 1] - irs[:, 0]) * setting.walk[:, None, None]
+    walking = bool(setting.walk.any())
+
+    past = torch.zeros(batch, 2 * parts, hop + 1, dtype=torch.complex64, device=device)
+    longest = int(setting.delay.max())
+    speaker = torch.zeros(batch, longest + samples, device=device)
+    rows = torch.arange(batch, device=device)[:, None]
+    reach = torch.arange(-hop, hop, device=device)[None] + longest - setting.delay[:, None]
+    process = Streaming(net, batch, device) if net is not None else _nothing
+    canceller = Canceller(process, stays, guided, setting.shift) if stays is not None else None
+    if halls is not None and halls.learned is not None:
+        canceller.go_on(halls.learned)
+    process = canceller or process
+    channel = Channel(setting.channel_db)
+    ramp = torch.linspace(0, 1, steps, device=device)[:, None]
+    gains = 10 ** ((setting.gain_db[:, 0] + ramp * (setting.gain_db[:, 1] - setting.gain_db[:, 0])) / 20)
+    mic = torch.zeros(batch, steps * hop, device=device)
+    expected = torch.zeros_like(mic)
+
+    for k in range(steps):
+        at = k * hop
+        where = reach + at
+        heard = speaker[rows, where.clamp(min=0)] * (where >= 0)
+        slot = k % parts
+        past[:, slot] = past[:, slot + parts] = torch.fft.rfft(heard)
+        filters = here + way * (k / steps) if walking else here
+        back = (past[:, slot + 1 : slot + 1 + parts] * filters).sum(1)
+        back = torch.fft.irfft(back, 2 * hop)[:, hop:]
+        block = (source[:, at : at + hop] + back).clamp(-1, 1)
+        out = channel(process(block))
+        mic[:, at : at + hop] = block
+        if canceller is not None:
+            expected[:, at : at + hop] = canceller.back
+        speaker[:, longest + at : longest + at + hop] = torch.tanh(out * gains[k, :, None])
+    if halls is not None:
+        halls.learned = [x.cpu() for x in canceller.learned()]
+    return mic, expected

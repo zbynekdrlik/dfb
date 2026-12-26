@@ -1,0 +1,576 @@
+use clap::{Parser, Subcommand};
+use dfb_bench::{
+    HOP, RATE,
+    canceller::{Canceller, Settings},
+    closed_loop::{ClosedLoop, Nothing, Processor},
+    filter::{Live, PlainShift, VoiceFilter},
+    from_db,
+    notch::NotchBank,
+    quality::harm,
+    rms,
+    room::{Room, read_bank},
+    score::{
+        BEARABLE_DB, Beside, Case, Clean, LOUDER_DB, Report, band_for, clean, hall_hears, quantile,
+        report, today_rings_at,
+    },
+    voices::{read_clips, read_wav, wav_files, write_wav},
+};
+use dfb_core::{Network, Stft};
+use rayon::prelude::*;
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+/// How many dB louder a microphone can go before it rings.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Scores a processing on a bank of rooms and a folder of voices.
+    Score {
+        #[arg(long)]
+        rooms: PathBuf,
+        #[arg(long)]
+        voices: PathBuf,
+        /// `none`, `notch` or `net:<weights>`; `cancel+` in front adds the
+        /// canceller. `live:<weights>` is what will ship, `live=3:<weights>`
+        /// moves its output by 3 Hz.
+        #[arg(long)]
+        processor: String,
+        /// The microphone walks to its second place during each run.
+        #[arg(long)]
+        moving: bool,
+        /// A folder of music that the loudspeaker plays as well.
+        #[arg(long)]
+        band: Option<PathBuf>,
+        /// How loud the music is against the voice in the hall, dB.
+        #[arg(long, default_value_t = 3.0, allow_hyphen_values = true)]
+        band_db: f32,
+        /// Only the first cases.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Where every single score goes.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Only how much louder it gets without more whistling beside the words than
+    /// today: the number that counts, in a quarter of the time of `score`.
+    Clean {
+        #[arg(long)]
+        rooms: PathBuf,
+        #[arg(long)]
+        voices: PathBuf,
+        #[arg(long)]
+        processor: String,
+        #[arg(long)]
+        limit: Option<usize>,
+        /// So many of the next clips of the folder are spoken or sung in the
+        /// same loop first, as in a service. With none it was switched on just now.
+        #[arg(long, default_value_t = 0)]
+        known: usize,
+        /// Another folder for those clips: a singer in a hall known from speech.
+        #[arg(long, requires = "known")]
+        before: Option<PathBuf>,
+        /// The microphone walks to its second place while it is measured.
+        #[arg(long)]
+        moving: bool,
+    },
+    /// Writes what the hall hears without and with a processing: at today's
+    /// working gain, and some decibels above the point where it rings today.
+    Listen {
+        #[arg(long)]
+        rooms: PathBuf,
+        #[arg(long)]
+        voices: PathBuf,
+        #[arg(long)]
+        processor: String,
+        /// Numbers of the cases, as in the score.
+        #[arg(long, value_delimiter = ',')]
+        cases: Vec<usize>,
+        /// Decibels above today's ringing point.
+        #[arg(long, default_value_t = 3.0)]
+        louder: f32,
+        /// As in `clean`.
+        #[arg(long, default_value_t = 0)]
+        known: usize,
+        /// As in `clean`.
+        #[arg(long, requires = "known")]
+        before: Option<PathBuf>,
+        out: PathBuf,
+    },
+    /// Time of one step of 1.33 ms, for the 48 kHz and the 96 kHz version.
+    Cpu {
+        /// `net:<weights>` and `live:<weights>` are also timed at 96 kHz.
+        #[arg(long)]
+        processor: String,
+        /// Seconds of sound for each version.
+        #[arg(long, default_value_t = 60)]
+        seconds: usize,
+    },
+    /// Sends a recording through a processing, without any loop.
+    Process {
+        #[arg(long)]
+        processor: String,
+        source: PathBuf,
+        out: PathBuf,
+    },
+    /// What a processing does to recordings that need none. Fails when one of
+    /// them is changed by more than the ear lets pass.
+    Harm {
+        #[arg(long)]
+        processor: String,
+        folder: PathBuf,
+    },
+    /// Runs one loop and writes what the microphone hears.
+    Loop {
+        #[arg(long)]
+        rooms: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        room: usize,
+        #[arg(long)]
+        delay: usize,
+        #[arg(long, allow_hyphen_values = true)]
+        gain: f32,
+        #[arg(long)]
+        moving: bool,
+        /// What to put into the channel, as in the score.
+        #[arg(long, default_value = "none")]
+        processor: String,
+        source: PathBuf,
+        out: PathBuf,
+    },
+}
+
+type Make = Box<dyn Fn() -> Box<dyn Processor> + Sync>;
+
+/// The shift of `live` or `live=<hertz>` and whether howls are cut out; not with `bare` in place of
+/// `live`. `None` for anything else.
+fn live_kind(kind: &str) -> Option<(f32, bool)> {
+    let (name, shift) = kind.split_once('=').unwrap_or((kind, "0"));
+    let cut = match name {
+        "live" => true,
+        "bare" => false,
+        _ => return None,
+    };
+    Some((shift.parse().ok()?, cut))
+}
+
+/// A maker of processors and the delay they add, in samples.
+fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
+    if let Some((front, inner)) = name.split_once('+') {
+        // The kind of canceller, with `=<taps>,<stays>,<shift>` for experiments.
+        let (kind, values) = front.split_once('=').unwrap_or((front, ""));
+        let build: fn(&Make, Settings) -> Canceller<Box<dyn Processor>> = match kind {
+            "cancel" => |make, s| Canceller::new(make(), s),
+            "guided" => |make, s| Canceller::guided(make(), s),
+            _ => return Err(format!("unknown processor `{name}`").into()),
+        };
+        let mut s = Settings::default();
+        if !values.is_empty() {
+            let [taps, stays, shift] = values.split(',').collect::<Vec<_>>()[..] else {
+                return Err(format!("three values belong into `{front}`").into());
+            };
+            (s.taps, s.stays, s.shift) = (taps.parse()?, stays.parse()?, shift.parse()?);
+        }
+        let (make, delay) = processor(inner)?;
+        return Ok((Box::new(move || Box::new(build(&make, s))), delay));
+    }
+    match name.split_once(':') {
+        None if name == "none" => Ok((Box::new(|| Box::new(Nothing)), 0)),
+        None if name == "notch" => Ok((Box::new(|| Box::<NotchBank>::default()), 0)),
+        // The opponent every workstation has among its own effects.
+        None if name.starts_with("shift=") => {
+            let hz = name["shift=".len()..].parse()?;
+            Ok((Box::new(move || Box::new(PlainShift::new(hz))), 0))
+        }
+        Some(("net", path)) => {
+            let weights = std::fs::read(path)?;
+            VoiceFilter::new(&weights)?;
+            let make = move || -> Box<dyn Processor> {
+                Box::new(VoiceFilter::new(&weights).expect("the same weights loaded before"))
+            };
+            Ok((Box::new(make), HOP))
+        }
+        // The canceller and a network that hears the return, as they will ship.
+        Some((kind, path)) if live_kind(kind).is_some() => {
+            let (shift, cut) = live_kind(kind).unwrap_or_default();
+            let weights = std::fs::read(path)?;
+            Live::new(&weights, shift, cut)?;
+            let make = move || -> Box<dyn Processor> {
+                Box::new(Live::new(&weights, shift, cut).expect("the same weights loaded before"))
+            };
+            Ok((Box::new(make), HOP))
+        }
+        _ => Err(format!("unknown processor `{name}`").into()),
+    }
+}
+
+/// Values at each of [`LOUDER_DB`].
+fn curve(values: &[f32]) -> String {
+    let at = |(l, v): (&f32, &f32)| format!("{l:+.0}: {v:.1}");
+    let all: Vec<String> = LOUDER_DB.iter().zip(values).map(at).collect();
+    all.join(", ")
+}
+
+fn print(name: &str, r: &Report) {
+    println!(
+        "{name}: {} cases | clean {:+.1} dB (worst tenth {:+.1}) | useful {:+.1} dB (worst tenth {:+.1}) | ringing point {:+.1} dB | \
+         voice lost there {:.1}, at normal gain {:.1}, 6 dB louder {:.1} dB | \
+         a running howl ends after {:.1} s, {} stay, one after a jump to a louder place after {:.1} s, {} stay",
+        r.cases,
+        r.clean_db,
+        r.clean_db_worst_tenth,
+        r.useful_db,
+        r.useful_db_worst_tenth,
+        r.gain_db,
+        r.voice_lost_db,
+        r.voice_lost_normal_db,
+        r.voice_lost_louder_db,
+        r.stop_howl_s,
+        r.howls_that_stay,
+        r.stop_jump_s,
+        r.jump_howls_that_stay
+    );
+    println!(
+        "  swells beside the voice today {:.1}, with it at {}",
+        r.swell_today_db,
+        curve(&r.swell_db)
+    );
+    println!(
+        "  quality today {:.1}, with it at {}",
+        r.quality_today_db,
+        curve(&r.quality_db)
+    );
+    println!(
+        "  left in the pauses today {:.1} dB, with it at {} (worst tenth {})",
+        r.pauses_today_db,
+        curve(&r.pauses_db),
+        curve(&r.pauses_db_worst_tenth)
+    );
+}
+
+/// Room k with voice k. Delays of 4 to 25 ms and three voice levels, mixed so
+/// that no two properties go together.
+fn cases<'a>(bank: &'a [Room], clips: &'a [Vec<f32>], moving: bool) -> Vec<Case<'a>> {
+    bank.iter()
+        .zip(clips)
+        .enumerate()
+        .map(|(k, (room, voice))| Case {
+            room,
+            voice,
+            delay: 192 + (k * 389) % 1009,
+            level_db: [-50.0, -44.0, -38.0][(k * 7 + k / 3) % 3],
+            moving,
+            band: Vec::new(),
+        })
+        .collect()
+}
+
+/// Milliseconds of each step on noise bursts, as in a real pause and song.
+fn step_times(hop: usize, seconds: usize, mut step: impl FnMut(&mut [f32])) -> Vec<f32> {
+    let mut state = 1u32;
+    let mut block = vec![0.0f32; hop];
+    let steps = seconds * 750;
+    let mut times = Vec::with_capacity(steps);
+    for k in 0..steps {
+        let size = if (k / 400).is_multiple_of(2) {
+            0.05
+        } else {
+            1e-6
+        };
+        for s in &mut block {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *s = ((state >> 8) as f32 / (1 << 23) as f32 - 1.0) * size;
+        }
+        let start = Instant::now();
+        step(&mut block);
+        times.push(start.elapsed().as_secs_f32() * 1000.0);
+    }
+    times
+}
+
+fn recording(path: &Path) -> Result<Vec<f32>, Box<dyn Error>> {
+    let (x, rate) = read_wav(path)?;
+    if rate != RATE as u32 {
+        return Err(format!("{} has the rate {rate}", path.display()).into());
+    }
+    Ok(x)
+}
+
+/// A recording through a processing without any loop, in line with the source.
+fn through(p: &mut dyn Processor, x: &[f32], delay: usize) -> Vec<f32> {
+    let mut y = x.to_vec();
+    y.resize((x.len() + delay).next_multiple_of(HOP), 0.0);
+    for block in y.as_chunks_mut::<HOP>().0 {
+        p.process(block);
+    }
+    y[delay..delay + x.len()].to_vec()
+}
+
+/// The next `count` clips of the folder after clip `k`, one after the other.
+fn heard_before(clips: &[Vec<f32>], k: usize, count: usize) -> Vec<f32> {
+    let next = clips.iter().cycle().skip(k + 1).take(count);
+    next.flatten().copied().collect()
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    match Args::parse().command {
+        Command::Score {
+            rooms,
+            voices,
+            processor: name,
+            moving,
+            band,
+            band_db,
+            limit,
+            json,
+        } => {
+            let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
+            let mut cases = cases(&bank, &clips, moving);
+            cases.truncate(limit.unwrap_or(usize::MAX));
+            if let Some(folder) = band {
+                let music = read_clips(&folder)?;
+                for (case, music) in cases.iter_mut().zip(music.iter().cycle()) {
+                    case.band = band_for(case.room, case.delay, case.level_db, music, band_db);
+                }
+            }
+            if cases.is_empty() {
+                return Err("no rooms or no voices".into());
+            }
+            let (make, delay) = processor(&name)?;
+            let result = report(&cases, make, delay);
+            print(&name, &result);
+            if let Some(path) = json {
+                std::fs::write(path, serde_json::to_string_pretty(&result)?)?;
+            }
+        }
+        Command::Clean {
+            rooms,
+            voices,
+            processor: name,
+            limit,
+            known,
+            before,
+            moving,
+        } => {
+            let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
+            let earlier = before.map(|folder| read_clips(&folder)).transpose()?;
+            let earlier = earlier.as_ref().unwrap_or(&clips);
+            let mut cases = cases(&bank, &clips, moving);
+            cases.truncate(limit.unwrap_or(usize::MAX));
+            let (make, delay) = processor(&name)?;
+            let all: Vec<_> = cases
+                .par_iter()
+                .enumerate()
+                .map(|(k, c)| clean(c, &heard_before(earlier, k, known), make().as_mut(), delay))
+                .collect();
+            let hangs = |b: &Beside| b.hangs_db.unwrap_or(f32::NAN);
+            for (k, c) in all.iter().enumerate() {
+                let swells: Vec<f32> = c.with.iter().map(|b| b.swell_db).collect();
+                println!(
+                    "{k:3} {:+6.1} dB, swells {:.1} today, with it at {}",
+                    c.louder_db,
+                    c.today.swell_db,
+                    curve(&swells)
+                );
+            }
+            for (k, c) in all.iter().enumerate() {
+                let behind: Vec<f32> = c.with.iter().map(hangs).collect();
+                println!(
+                    "{k:3} hangs {:.1} today, with it at {}",
+                    hangs(&c.today),
+                    curve(&behind)
+                );
+            }
+            let middle = |of: &dyn Fn(&Clean) -> f32| {
+                quantile(all.iter().map(of).filter(|v| v.is_finite()), 0.5)
+            };
+            let curves = |of: &dyn Fn(&Beside) -> f32| -> Vec<f32> {
+                (0..LOUDER_DB.len())
+                    .map(|k| middle(&|c| of(&c.with[k])))
+                    .collect()
+            };
+            println!(
+                "behind the words 200 to 800 Hz against the words: {:.1} dB today, with it at {}",
+                middle(&|c| hangs(&c.today)),
+                curve(&curves(&hangs))
+            );
+            println!(
+                "up to {BEARABLE_DB:.1} dB beside the words: {:+.1} dB (worst tenth {:+.1}, worst {:+.1})",
+                middle(&|c| c.bearable_db),
+                quantile(all.iter().map(|c| c.bearable_db), 0.1),
+                quantile(all.iter().map(|c| c.bearable_db), 0.0),
+            );
+            println!(
+                "{name}: {} cases | clean {:+.1} dB (worst tenth {:+.1}) | swells {:.1} today, with it at {}",
+                all.len(),
+                quantile(all.iter().map(|c| c.louder_db), 0.5),
+                quantile(all.iter().map(|c| c.louder_db), 0.1),
+                middle(&|c| c.today.swell_db),
+                curve(&curves(&|b| b.swell_db))
+            );
+        }
+        Command::Listen {
+            rooms,
+            voices,
+            processor: name,
+            cases: chosen,
+            louder,
+            known,
+            before,
+            out,
+        } => {
+            let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
+            let earlier = before.map(|folder| read_clips(&folder)).transpose()?;
+            let earlier = earlier.as_ref().unwrap_or(&clips);
+            let cases = cases(&bank, &clips, false);
+            let make = processor(&name)?.0;
+            std::fs::create_dir_all(&out)?;
+            for k in chosen {
+                let case = cases.get(k).ok_or("no such case")?;
+                let today = today_rings_at(case);
+                let before = heard_before(earlier, k, known);
+                // Every file at the same loudness and never limited: the point
+                // is how the voice sounds. The names say how loud it was.
+                let write = |what: &str, x: Vec<f32>| {
+                    let factor = from_db(-26.0) / rms(&x).max(1e-9);
+                    let x: Vec<f32> = x.iter().map(|s| s * factor).collect();
+                    write_wav(&out.join(format!("{k:03}-{what}.wav")), &x, RATE as u32)
+                };
+                let normal = hall_hears(case, &[], today - 6.0, &mut Nothing);
+                write("1-normal-today", normal)?;
+                write(
+                    "2-normal-dfb",
+                    hall_hears(case, &before, today - 6.0, make().as_mut()),
+                )?;
+                write(
+                    "3-louder-today",
+                    hall_hears(case, &[], today + louder, &mut Nothing),
+                )?;
+                write(
+                    "4-louder-dfb",
+                    hall_hears(case, &before, today + louder, make().as_mut()),
+                )?;
+            }
+        }
+        Command::Cpu {
+            processor: name,
+            seconds,
+        } => {
+            let print = |rate: usize, times: &[f32]| {
+                let at = |share| quantile(times.iter().copied(), share);
+                println!(
+                    "{rate} kHz: mean {:.3} ms, median {:.3} ms, 99 % under {:.3} ms, 99.9 % under {:.3} ms, longest {:.3} ms of 1.333 ms",
+                    times.iter().sum::<f32>() / times.len() as f32,
+                    at(0.5),
+                    at(0.99),
+                    at(0.999),
+                    at(1.0)
+                );
+            };
+            let mut p = processor(&name)?.0();
+            print(48, &step_times(HOP, seconds, |b| p.process(b)));
+            let (kind, weights) = name.split_once(':').unwrap_or_default();
+            let live = live_kind(kind);
+            if kind == "net" || live.is_some() {
+                let net = Network::load(&std::fs::read(weights)?)?;
+                let times = if kind == "net" {
+                    let mut stft = Stft::new(2048, 2 * HOP, net);
+                    step_times(2 * HOP, seconds, |b| {
+                        let _ = stft.process_hop(b);
+                    })
+                } else {
+                    let (shift, cut) = live.unwrap_or_default();
+                    let mut live = dfb_core::Canceller::new(2048, 2 * HOP, net);
+                    live.shift(shift);
+                    live.cut_howls(cut);
+                    step_times(2 * HOP, seconds, |b| {
+                        let _ = live.process_hop(b);
+                    })
+                };
+                print(96, &times);
+            }
+        }
+        Command::Process {
+            processor: name,
+            source,
+            out,
+        } => {
+            let x = recording(&source)?;
+            let (make, delay) = processor(&name)?;
+            write_wav(&out, &through(make().as_mut(), &x, delay), RATE as u32)?;
+        }
+        Command::Harm {
+            processor: name,
+            folder,
+        } => {
+            let (make, delay) = processor(&name)?;
+            let mut too_much = 0;
+            for file in wav_files(&folder)? {
+                let x = recording(&file)?;
+                let h = harm(&x, &through(make().as_mut(), &x, delay), 0);
+                too_much += usize::from(!h.is_small());
+                println!(
+                    "{}: voice {:+.1} dB, pauses {:+.1} dB, quality {:.1}{}",
+                    file.file_stem().unwrap_or_default().display(),
+                    h.voice_db,
+                    h.pauses_db,
+                    h.quality_db,
+                    if h.is_small() { "" } else { "  <- too much" }
+                );
+            }
+            if too_much > 0 {
+                return Err(format!("{too_much} recordings are changed too much").into());
+            }
+        }
+        Command::Loop {
+            rooms,
+            room,
+            delay,
+            gain,
+            moving,
+            processor: name,
+            source,
+            out,
+        } => {
+            let bank = read_bank(&rooms)?;
+            let room = bank.get(room).ok_or("no such room")?;
+            let (x, rate) = read_wav(&source)?;
+            let mut p = processor(&name)?.0();
+            let run = ClosedLoop::new(room, delay, gain, moving).run(&x, p.as_mut());
+            write_wav(&out, &run.mic, rate)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_heard_before_is_never_the_clip_itself_and_may_come_from_another_folder() {
+        let clips = [vec![0.0], vec![1.0], vec![2.0]];
+        assert_eq!(heard_before(&clips, 1, 2), [2.0, 0.0]);
+        // More cases than the other folder has clips.
+        assert_eq!(heard_before(&clips[..2], 5, 2), [0.0, 1.0]);
+
+        let line = "bench clean --rooms r --voices sung --processor none";
+        let parsed = |more: &str| Args::try_parse_from(format!("{line}{more}").split(' '));
+        let Command::Clean { known, before, .. } =
+            parsed(" --known 2 --before said").unwrap().command
+        else {
+            panic!("not `clean`");
+        };
+        assert_eq!((known, before), (2, Some(PathBuf::from("said"))));
+        // Alone it would measure a hall nobody has heard.
+        assert!(parsed(" --before said").is_err());
+    }
+}

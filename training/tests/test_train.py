@@ -1,0 +1,116 @@
+import numpy as np
+import pytest
+import torch
+from test_mix import make_stage
+
+from dfbtrain import export, mix, own, rooms, train
+from dfbtrain import features as F
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    rng = np.random.default_rng(0)
+    (tmp_path / "rooms").mkdir()
+    for k, part in enumerate(("train", "valid")):
+        voices = tmp_path / "voices" / part
+        voices.mkdir(parents=True)
+        for name in ("vctk_p1", "vocalset_male1"):
+            np.save(voices / f"{name}.npy", (rng.standard_normal(6 * F.RATE) * 1000).astype(np.int16))
+        make_stage(tmp_path / "stage" / part)
+        rooms.make_bank(tmp_path / "rooms" / f"{part}.dfir", 3, seed=k)
+    monkeypatch.setattr(train, "HOME", tmp_path)
+    # Half a second is long enough for these tests; a loop of four takes a minute.
+    for module in (mix, train):
+        monkeypatch.setattr(module, "SAMPLES", 24_000)
+    return tmp_path
+
+
+def test_a_training_that_goes_on_fills_its_pool_with_what_it_has_learned(home, monkeypatch):
+    """Loops around an untrained network would teach it mistakes that it has long unlearned."""
+    seen = []
+
+    def heard(batch, kind, net, halls=None):
+        seen.append({name: value.clone() for name, value in net.state_dict().items()})
+        return batch.source, torch.zeros_like(batch.source)
+
+    monkeypatch.setattr(train, "heard", heard)
+    run = ["a", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8"]
+    run += ["--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu", "--every", "3"]
+    train.main([*run, "--steps", "3"])
+    saved = torch.load(home / "runs" / "a" / "checkpoint.pt", weights_only=True)
+    seen.clear()
+    train.main([*run, "--steps", "4"])
+    assert all(seen[0][name].equal(value) for name, value in saved["steady"].items())
+
+
+def test_new_examples_find_room_on_the_card(home, monkeypatch):
+    """What the last steps held of the card is given back before every refill. The transforms of a
+    refill take their tables from the card itself, and a full card ended a training that way."""
+    calls = []
+    fill, batch = train.fill, train.Material.batch
+
+    def filled(*args, **kwargs):
+        calls.append("refill")
+        return fill(*args, **kwargs)
+
+    def drawn(*args, **kwargs):
+        calls.append("examples")
+        return batch(*args, **kwargs)
+
+    monkeypatch.setattr(train, "fill", filled)
+    monkeypatch.setattr(train.Material, "batch", drawn)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("room"))
+    run = ["b", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8"]
+    train.main(
+        [
+            *run,
+            "--batch",
+            "2",
+            "--judged",
+            "1",
+            "--rooms",
+            "",
+            "--device",
+            "cpu",
+            "--every",
+            "1",
+            "--steps",
+            "1",
+        ]
+    )
+    # The checks of a run draw their examples too, once and before the card is full.
+    after = [calls[k + 1 : k + 3] for k, call in enumerate(calls) if call == "refill"]
+    assert after and all(a == ["room", "examples"] for a in after), calls
+
+
+def test_our_own_recordings_are_learned_from_and_never_judged_on(home, monkeypatch):
+    given, make = {}, train.Material
+
+    def seen(voices, *args):
+        given[voices.name] = args[-1]
+        # What comes of the folder has its own tests.
+        return make(voices, *args[:-1])
+
+    monkeypatch.setattr(train, "Material", seen)
+    run = ["b", "--hidden", "8", "--return", "--inside", "0", "--loops", "2", "--pool", "4", "--steps", "1"]
+    run += ["--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu", "--own", str(home / "own")]
+    train.main(run)
+    assert given == {"train": home / "own", "valid": None}
+
+
+def test_weights_say_when_they_have_learned_from_our_own_recordings(home):
+    ours = home / "own"
+    ours.mkdir()
+    np.save(ours / "voice_000.npy", np.full(6 * F.RATE, 1000, np.int16))
+    rooms.make_bank(ours / "rooms.dfir", 3, seed=5)
+    small = ["--hidden", "8", "--return", "--inside", "0", "--loops", "2", "--pool", "4", "--steps", "1"]
+    small += ["--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu"]
+
+    def data(name, *more):
+        train.main([name, *small, *more])
+        return export.unpack((home / "runs" / name / "last.dfnn").read_bytes())[1]["data"]
+
+    assert own.MARK not in data("public")
+    assert own.MARK in data("ours", "--own", str(ours))
+    # What was learned stays in the weights, whatever they learn from later.
+    assert own.MARK in data("later", "--init", str(home / "runs" / "ours" / "last.dfnn"))

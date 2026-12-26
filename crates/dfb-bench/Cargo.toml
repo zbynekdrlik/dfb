@@ -1,0 +1,19 @@
+[package]
+name = "dfb-bench"
+description = "Closed-loop benchmark: how many dB louder a microphone can go before it rings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dfb-core = { path = "../dfb-core" }
+realfft.workspace = true
+hound.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+
+[lints]
+workspace = true

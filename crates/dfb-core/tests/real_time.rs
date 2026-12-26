@@ -1,0 +1,210 @@
+//! The audio thread: no allocation, and silence is not slower than sound.
+
+use dfb_core::{Canceller, Fault, FrameGain, HowlFilter, Network, PairGain, Stft};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    time::Duration,
+};
+
+thread_local! {
+    static CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+// SAFETY: every call goes to the system allocator unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        CALLS.with(|c| c.set(c.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        CALLS.with(|c| c.set(c.get() + 1));
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// A gain with a memory that dies away, as the state of a network does.
+struct Leaky(Vec<f32>);
+
+impl FrameGain for Leaky {
+    fn gains(&mut self, power: &[f32], out: &mut [f32]) {
+        for ((s, p), o) in self.0.iter_mut().zip(power).zip(out) {
+            *s = 0.9 * *s + 0.1 * p;
+            *o = *s / (*s + 1e-9);
+        }
+    }
+    fn reset(&mut self) {
+        self.0.fill(0.0);
+    }
+}
+
+impl PairGain for Leaky {
+    fn gains_and_shares(&mut self, p: &[f32], _: &[f32], g: &mut [f32], s: &mut [f32]) {
+        self.gains(p, g);
+        s.fill(0.7);
+    }
+}
+
+fn canceller() -> Canceller<Leaky> {
+    Canceller::new(1024, 64, Leaky(vec![0.0; 513]))
+}
+
+/// All that will ship: a small network, its canceller, the cuts and the shift.
+fn whole() -> Canceller<Network> {
+    let mut c = Canceller::load(include_bytes!("data/pair.dfnn")).unwrap();
+    c.cut_howls(true);
+    c.shift(3.0);
+    c
+}
+
+/// A loop: what goes out comes back 500 samples later, half as loud.
+struct Echo(Vec<f32>);
+
+impl Echo {
+    fn new() -> Self {
+        Self(vec![0.0; 500])
+    }
+    fn step(&mut self, c: &mut Canceller<Leaky>, voice: impl Fn(usize) -> f32) -> [f32; 64] {
+        let mut block: [f32; 64] = std::array::from_fn(|n| voice(n) + self.0[n] * 0.5);
+        assert_eq!(c.process_hop(&mut block), Fault::None);
+        self.0.drain(..64);
+        self.0.extend_from_slice(&block);
+        block
+    }
+}
+
+fn filter() -> Stft<Leaky> {
+    Stft::new(1024, 64, Leaky(vec![0.0; 513]))
+}
+
+#[test]
+fn no_allocation_while_processing() {
+    let mut stft = filter();
+    let mut block = [0.1f32; 64];
+    let before = CALLS.with(Cell::get);
+    for _ in 0..100 {
+        stft.process_hop(&mut block);
+    }
+    assert_eq!(CALLS.with(Cell::get), before);
+
+    let (mut c, mut all) = (canceller(), whole());
+    let before = CALLS.with(Cell::get);
+    for k in 0..400 {
+        // The jump makes it start again once, on that path too.
+        block.fill(if k == 200 { 0.9 } else { 0.01 });
+        c.process_hop(&mut block);
+        block.fill(if k == 200 { f32::NAN } else { 0.01 });
+        all.process_hop(&mut block);
+    }
+    assert_eq!(CALLS.with(Cell::get), before);
+}
+
+#[test]
+fn no_allocation_while_a_howl_is_cut() {
+    let mut filter = HowlFilter::new(64);
+    let (mut most, before) = (0, CALLS.with(Cell::get));
+    for k in 0..4_000 {
+        // Tones enough to fill every list, one after the other and all at once.
+        let block: [f32; 64] = std::array::from_fn(|n| {
+            let t = (k * 64 + n) as f32 / 48_000.0;
+            (1..40)
+                .filter(|h| k > 2_000 || k / 50 == *h)
+                .map(|h| 0.01 * (std::f32::consts::TAU * (523.0 * h as f32 * t).fract()).sin())
+                .sum()
+        });
+        filter.process(&block, &mut block.clone());
+        most = most.max(filter.active());
+    }
+    assert_eq!(CALLS.with(Cell::get), before);
+    assert!(most > 0, "nothing was cut");
+}
+
+#[test]
+fn a_bad_sample_is_not_learned() {
+    let mut c = canceller();
+    let mut echo = Echo::new();
+    let voice = |k: usize| move |n: usize| ((k * 64 + n) as f32 * 0.05).sin() * 0.1;
+    for k in 0..300 {
+        echo.step(&mut c, voice(k));
+    }
+    let mut bad = [0.1f32; 64];
+    bad[9] = f32::NAN;
+    assert_eq!(c.process_hop(&mut bad), Fault::Input);
+    assert_eq!(bad, [0.0; 64]);
+    for k in 301..900 {
+        let out = echo.step(&mut c, voice(k));
+        assert!(
+            out.iter().all(|v| v.is_finite() && v.abs() < 1.0),
+            "step {k}"
+        );
+    }
+}
+
+/// Processor time of this thread. The clock on the wall also counts the time
+/// that other programs take on a busy machine.
+fn own_time() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `t` is a valid place for the result.
+    let code = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    assert_eq!(code, 0);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+#[test]
+fn silence_stays_fast() {
+    let (mut a, mut b) = (filter(), filter());
+    warm_up(|x| b.process_hop(x));
+    compare("filter", |x| a.process_hop(x), |x| b.process_hop(x));
+    let (mut a, mut b) = (canceller(), canceller());
+    warm_up(|x| b.process_hop(x));
+    compare("canceller", |x| a.process_hop(x), |x| b.process_hop(x));
+    let (mut a, mut b) = (whole(), whole());
+    warm_up(|x| b.process_hop(x));
+    compare("all of it", |x| a.process_hop(x), |x| b.process_hop(x));
+}
+
+/// Sound before the silence, so that there is something that can die away.
+fn warm_up(mut step: impl FnMut(&mut [f32]) -> Fault) {
+    for k in 0..2000 {
+        step(&mut [0.1 * (k as f32).sin(); 64]);
+    }
+}
+
+fn compare(
+    what: &str,
+    mut loud: impl FnMut(&mut [f32]) -> Fault,
+    mut quiet: impl FnMut(&mut [f32]) -> Fault,
+) {
+    fn run(step: &mut impl FnMut(&mut [f32]) -> Fault, sample: fn(usize) -> f32) -> Duration {
+        let start = own_time();
+        for _ in 0..500 {
+            let mut block: [f32; 64] = std::array::from_fn(sample);
+            step(&mut block);
+        }
+        own_time() - start
+    }
+    // A minute of silence: a memory that dies away would have reached the
+    // smallest numbers a processor knows, which are slow to work with.
+    for _ in 0..90 {
+        run(&mut quiet, |_| 0.0);
+    }
+    // In turns, so that both meet the same machine; the best of twenty counts.
+    let (mut sound, mut silence) = (Duration::MAX, Duration::MAX);
+    for _ in 0..20 {
+        sound = sound.min(run(&mut loud, |n| (n as f32 * 0.3).sin() * 0.1));
+        silence = silence.min(run(&mut quiet, |_| 0.0));
+    }
+    println!("{what}, 500 steps: sound {sound:?}, silence {silence:?}");
+    assert!(
+        silence < sound * 2,
+        "{what}: silence {silence:?}, sound {sound:?}"
+    );
+}

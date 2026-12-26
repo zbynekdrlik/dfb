@@ -1,0 +1,253 @@
+//! The voice filter as a VST3 plug-in for one microphone. This file is all that knows the framework; what it
+//! does with the sound stands in the modules.
+
+pub mod again;
+pub mod channel;
+pub mod log;
+pub mod steps;
+pub mod watch;
+pub mod weights;
+
+use channel::{Channel, lower};
+use log::Log;
+use nice_plug::prelude::*;
+use std::{path::Path, sync::Arc};
+use watch::Watch;
+
+#[derive(Default)]
+pub struct Dfb {
+    settings: Arc<Settings>,
+    channel: Option<Channel>,
+    /// Both channels of a track as one.
+    mono: Vec<f32>,
+    log: Option<Log>,
+}
+
+#[derive(Params)]
+struct Settings {
+    #[id = "amount"]
+    amount: FloatParam,
+    #[id = "off"]
+    off: BoolParam,
+    #[id = "drop"]
+    drop: FloatParam,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let all = FloatRange::Linear { min: 0.0, max: 1.0 };
+        let drops = FloatRange::Linear {
+            min: 0.0,
+            max: 24.0,
+        };
+        Self {
+            amount: FloatParam::new("Amount", 1.0, all)
+                .with_unit(" %")
+                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_string_to_value(formatters::s2v_f32_percentage()),
+            off: BoolParam::new("Bypass", false).make_bypass(),
+            drop: FloatParam::new("Safety drop", 12.0, drops)
+                .with_unit(" dB")
+                .with_step_size(0.5),
+        }
+    }
+}
+
+const fn layout(channels: u32) -> AudioIOLayout {
+    AudioIOLayout {
+        main_input_channels: NonZeroU32::new(channels),
+        main_output_channels: NonZeroU32::new(channels),
+        ..AudioIOLayout::const_default()
+    }
+}
+
+impl Dfb {
+    /// Ready for a rate and for blocks of up to `most` samples. It never says no: the host asks for sound
+    /// all the same, and nice-plug would end the whole host. Where it cannot work, the microphone goes
+    /// through lower.
+    fn prepare(&mut self, rate: f32, most: usize, folder: Option<&Path>) {
+        let watch = Arc::new(Watch::default());
+        // First of all the old ones: a channel for another rate must not go on.
+        (self.log, self.channel) = (None, None);
+        self.mono = vec![0.0; most];
+        let version = Self::VERSION;
+        let (net, which) = weights::network(folder);
+        let mut about = format!("dfb {version} at {rate} Hz, blocks up to {most}, {which}");
+        match Channel::new(rate, net, watch.clone()) {
+            Ok(channel) => self.channel = Some(channel),
+            Err(e) => {
+                about += &format!("; NOTHING IS FILTERED, the microphone goes through lower: {e}")
+            }
+        }
+        self.log = folder.and_then(|folder| {
+            Log::start(folder, &about, watch)
+                .map_err(|e| nice_error!("dfb: no log in {}: {e}", folder.display()))
+                .ok()
+        });
+    }
+
+    /// The sides of a track in place, all with the same sound afterwards.
+    fn run(&mut self, sides: &mut [&mut [f32]]) {
+        let s = &self.settings;
+        let Some(channel) = &mut self.channel else {
+            let level = lower(s.drop.value());
+            sides
+                .iter_mut()
+                .flat_map(|side| side.iter_mut())
+                .for_each(|v| *v *= level);
+            return;
+        };
+        channel.set(s.amount.value(), s.off.value(), s.drop.value());
+        let share = 1.0 / sides.len().max(1) as f32;
+        // A host that hands over more than it said still gets all of it back.
+        for from in (0..sides.first().map_or(0, |s| s.len())).step_by(self.mono.len().max(1)) {
+            let n = (sides[0].len() - from).min(self.mono.len());
+            let mono = &mut self.mono[..n];
+            mono.fill(0.0);
+            for side in sides.iter() {
+                for (m, s) in mono.iter_mut().zip(&side[from..]) {
+                    *m += share * s;
+                }
+            }
+            channel.run(mono);
+            for side in sides.iter_mut() {
+                side[from..from + n].copy_from_slice(mono);
+            }
+        }
+    }
+}
+
+impl Plugin for Dfb {
+    const NAME: &'static str = "dfb";
+    const VENDOR: &'static str = "zbynekdrlik";
+    const URL: &'static str = "https://github.com/zbynekdrlik/dfb";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+    /// The tracks of Live have two channels, also with one microphone.
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[layout(2), layout(1)];
+
+    type Editor = ();
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.settings.clone()
+    }
+
+    fn activate(
+        &mut self,
+        _: &AudioIOLayout,
+        config: &BufferConfig,
+        _: &mut impl ActivateContext<Self>,
+    ) -> bool {
+        // It does not tell the host its delay: the host would hold back all the other tracks.
+        let most = config.max_buffer_size as usize;
+        self.prepare(config.sample_rate, most, log::folder().as_deref());
+        true
+    }
+
+    fn deactivate(&mut self) {
+        self.log = None;
+    }
+
+    fn reset(&mut self) {
+        if let Some(channel) = &mut self.channel {
+            channel.reset();
+        }
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _: &mut AuxiliaryBuffers,
+        _: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        self.run(buffer.as_slice());
+        // It keeps working in silence: Windows would move its memory out to the disk.
+        ProcessStatus::KeepAlive
+    }
+}
+
+impl Vst3Plugin for Dfb {
+    const VST3_CLASS_ID: [u8; 16] = *b"dfb.voice.filter";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
+        &[Vst3SubCategory::Fx, Vst3SubCategory::Restoration];
+}
+
+nice_export_vst3!(Dfb);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sound(samples: usize, hz: f32) -> Vec<f32> {
+        let turn = std::f32::consts::TAU * hz / 48_000.0;
+        (0..samples)
+            .map(|n| 0.1 * (turn * n as f32).sin() * (0.0004 * n as f32).sin())
+            .collect()
+    }
+
+    /// Both sides, or the one, through the plug-in in blocks of 256.
+    fn through(dfb: &mut Dfb, sides: &mut [Vec<f32>]) {
+        let blocks = sides[0].len() / 256;
+        for k in 0..blocks {
+            let part = k * 256..(k + 1) * 256;
+            let mut now: Vec<&mut [f32]> = sides.iter_mut().map(|s| &mut s[part.clone()]).collect();
+            dfb.run(&mut now);
+        }
+    }
+
+    fn silent_folder(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("dfb-lib-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn both_sides_of_a_track_get_what_the_channel_makes_of_their_mean() {
+        let (left, right) = (sound(48_128, 180.0), sound(48_128, 410.0));
+        let mut mean: Vec<f32> = left
+            .iter()
+            .zip(&right)
+            .map(|(l, r)| 0.5 * (l + r))
+            .collect();
+        let mut alone = vec![mean.clone()];
+        let net = weights::network(None).0;
+        let mut channel = Channel::new(48_000.0, net, Arc::default()).unwrap();
+        mean.chunks_mut(256).for_each(|b| channel.run(b));
+        let mut track = vec![left, right];
+        for sides in [&mut track, &mut alone] {
+            let mut dfb = Dfb::default();
+            dfb.prepare(48_000.0, 512, None);
+            through(&mut dfb, sides);
+            assert!(sides.iter().all(|s| *s == mean), "{} sides", sides.len());
+        }
+        assert!(mean.iter().any(|s| s.abs() > 0.01), "nothing came out");
+    }
+
+    /// The host asks for sound also after a plug-in has said no, and nice-plug then ends the whole host.
+    #[test]
+    fn at_a_rate_it_does_not_know_the_microphone_goes_through_lower() {
+        let folder = silent_folder("rate");
+        let mut dfb = Dfb::default();
+        // It has worked before, at a rate it knows.
+        dfb.prepare(96_000.0, 512, None);
+        for rate in [44_100.0, 192_000.0] {
+            dfb.prepare(rate, 512, Some(&folder));
+            let microphone = sound(4_096, 300.0);
+            let mut sides = vec![microphone.clone(), microphone.clone()];
+            through(&mut dfb, &mut sides);
+            for (o, m) in sides.iter().flat_map(|s| s.iter().zip(&microphone)) {
+                assert!((o - 10f32.powf(-12.0 / 20.0) * m).abs() < 1e-6, "{rate} Hz");
+            }
+        }
+        dfb.log = None;
+        let texts: Vec<String> = std::fs::read_dir(&folder)
+            .expect("somebody has to learn why nothing is filtered")
+            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+            .collect();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(
+            texts.iter().any(|t| t.contains("not at 44100 Hz")),
+            "{texts:?}"
+        );
+    }
+}

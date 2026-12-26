@@ -1,0 +1,71 @@
+# dfb
+
+A neural network on a microphone channel that lets only the voice through, so the voice can be louder before the PA rings. Built for our own FOH; the repository is public since 22.12.2026.
+
+- Design (approved by the owner): `docs/superpowers/specs/2026-12-22-voice-network-design.md`
+- Plan of stages 1 and 2: `docs/superpowers/plans/2026-12-22-benchmark-and-first-network.md`
+- Status, decisions and numbers: ticket #1
+
+## Parts
+
+| Path | What |
+|---|---|
+| `crates/dfb-core` | what will ship: windows, network, canceller, fault handling. No allocation while processing |
+| `crates/dfb-bench` | the loop microphone, processing, loudspeaker, room; the score every version is judged by |
+| `crates/dfb-plugin` | the VST3 plug-in around `dfb-core`. Only `lib.rs` knows the framework (`nice-plug`, pinned) |
+| `models/` | the weights that ship, `voice.dfnn`, with how they were made, what they reach and whom to credit |
+| `training/` | rooms, voices, training (Python, PyTorch, `uv`) |
+
+The Rust and the Python side compute the same thing. Three tests hold them together: `crates/dfb-core/tests/parity.rs`, `training/tests/test_loop.py`, `training/tests/test_model.py`. On a busy computer run the Python ones with `OMP_NUM_THREADS=1`; with a thread for every core they take many times longer. After a change of the network's input or shape, make the parity files again: `uv run python -m dfbtrain.export ../crates/dfb-core/tests/data`.
+
+## Commands
+
+```bash
+cargo test --workspace                  # Rust
+crates/dfb-plugin/check.sh              # the plug-in in a test host (pluginval)
+cargo build --release -p dfb-plugin --target x86_64-pc-windows-gnu   # dfb_plugin.dll, for Live as dfb.vst3
+cd training && uv run pytest            # Python; builds the benchmark too
+uv run python -m dfbtrain.voices fetch  # then prepare, then clips
+uv run python -m dfbtrain.fetch halls   # and singers; then dfbtrain.measured
+uv run python -m dfbtrain.stage fetch   # guitar and drums; then clips, public pieces for `harm`
+uv run python -m dfbtrain.rooms ~/data/dfb/rooms/test.dfir --count 100 --seed 900001
+uv run python -m dfbtrain.own <folder> --clips <dry takes> --hall <measured bank>  # for `--own <folder>` of a training
+uv run python -m dfbtrain.watch <name>  # training with a watch over the card; weights land in
+                                        # ~/data/dfb/runs/<name>, a file <name>.stop there ends it
+cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
+  --voices ~/data/dfb/bench/valid --processor net:<weights>
+# with the canceller and the cuts, for a network with two inputs: `live:<weights>`; `bare:<weights>`
+#   without the cuts, as the training sees it; `live=3:<weights>` with everything moved up by 3 Hz
+# `clean` in place of `score` makes only the number that counts, in a quarter of the time. With `--known 2`
+#   the hall was heard for 16 s before, which is how a microphone lives; without it, it was just switched on.
+#   `--before <folder>` takes those 16 s from there: a singer in a hall known from speech
+#   `--moving` walks while it is measured. `listen --known 2` writes the sound of a case
+uv run python -m dfbtrain.judge <weights>  # rough, on the card of dev2, only to compare steps of one training
+# the opponents without a network: `none`, `notch`, and `shift=3`, a frequency shift alone
+# `harm` must pass before any gain counts
+cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
+#   and the same with ~/data/dfb/bench/stage-valid
+```
+
+## Rules
+
+- **This repository and its tickets are public.** Keep out of both: recordings and names of our people, paths and names of machines in the venue, and weights trained on our people's voices, unless the owner says yes to that.
+- Voices never go into git and never leave our machines. Data lives in `~/data/dfb`, at most 30 GB.
+- Training data: only licences that allow any use. No EARS, GTSinger, OpenSinger or Vocal92, and no URSing (artificial reverb). No code from No-Feed, it has no licence.
+- Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.
+- The network is no gate: stage sound and pauses stay as they are (owner, 22.12.2026). Limits of `harm`: voice 0.5 dB, pauses 1 dB. `~/data/dfb/own` holds passages of our own microphones and never leaves this machine, with one exception (owner, 26.12.2026): the preacher's dry takes and the measured hall may go to dev2 for the time of a training, into a folder no other project can read, and are deleted there afterwards. That yes covers nobody else's voice.
+- **`clean` is the number that counts** (owner, 25.12.2026): how much louder the voice is in the hall with no more whistling beside the words than today's channel has at its working gain. A tone that swells with every word is as unacceptable as a howl. A processing that only turns down scores zero. Below it stands how far one can go until 4 dB swell beside the words, where the owner still found a hall fine.
+- `hangs` is what stays behind the words at 200 to 800 Hz, the "bathroom" the owner heard on 25.12.2026. It has no limit yet.
+- Speech and singing are reported apart, and speech also in the halls `front-*`: there the microphone stands in front of the loudspeaker, as in our hall.
+- **A training is judged at its end.** The rate falls to zero only with the last step; halfway its weights are worse, and that once looked as if longer were worse. The mean of several steps is better than each of them.
+- `useful` says when the loop runs away, no more. At that level it whistles long since, so it is never given as the gain.
+- `left in the pauses` is what still rings on while nobody speaks, against the voice. A gain counts only as far as the pauses stay quiet; `useful` alone hides a quiet ringing.
+- The shift of the output is a setting of each microphone in hertz, 0 is off. How much of it singing bears is for the owner's ears, not for a number.
+- **No training on dev1**, not even a short one (owner, 23.12.2026). Twice within a day its graphics card fell off the bus during our training and the whole machine had to be restarted, with everybody's work on it. Tests and the benchmark on the processor may run there.
+- On dev2 a training runs only inside a pause that the project using its card has confirmed, the short test included, and with an end (`--minutes`).
+- What the network must leave alone belongs into the target of the training: stage sound, room, held notes. Only the expected return tells feedback from a held note.
+- **The quality of the network comes first** (owner, 23.12.2026). The training is not made smaller or changed to fit a computer; the computer is freed for it, by agreement with the projects that use it.
+- **Nor is the network kept small for the processor** (owner, 24.12.2026): the best quality at the least delay decides. If a larger network is clearly better, the hardware for it is asked for, a graphics card included. The limits of time per step in the design are for the computer as it is now.
+- The FOH PC carries the hall: tests there run in a program of their own (stage 4, since 26.12.2026). Changes in a Live set go through fohmixer.
+- The plug-in writes block sizes, time per step and faults every 10 s to `%LOCALAPPDATA%\dfb` (`DFB_LOG_DIR` elsewhere); a dropout is judged from there. The same line says what is expected to come back from the hall and what goes out, against the microphone, and which howls were cut. A line `RINGS AGAIN AND AGAIN` follows when a real howl was cut in 3 of the last 30 looks. A `voice.dfnn` in that folder goes before the weights built in, after the plug-in is loaded again; the first line of the log names the network. It does not report its delay to the host on purpose.
+- The version is in `Cargo.toml` (`workspace.package`) and `training/pyproject.toml`; both are the same.
