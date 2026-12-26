@@ -869,6 +869,7 @@ mod tests {
     impl Hall<'_> {
         fn learned_db(&self, c: &mut Canceller<Unused>, voice: &[f32]) -> f32 {
             let (rooms, hop) = (self.rooms, c.back.len());
+            c.from_pa = self.feed;
             let mut hall = Convolver::new(hop);
             let mut fourier = Fourier::new(2 * hop);
             let mut enter = |room: &[f32], hall: &mut Convolver| {
