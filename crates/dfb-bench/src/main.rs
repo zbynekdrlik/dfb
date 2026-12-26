@@ -75,6 +75,9 @@ enum Command {
         /// same loop first, as in a service. With none it was switched on just now.
         #[arg(long, default_value_t = 0)]
         known: usize,
+        /// Another folder for those clips: a singer in a hall known from speech.
+        #[arg(long, requires = "known")]
+        before: Option<PathBuf>,
         /// The microphone walks to its second place while it is measured.
         #[arg(long)]
         moving: bool,
@@ -97,6 +100,9 @@ enum Command {
         /// As in `clean`.
         #[arg(long, default_value_t = 0)]
         known: usize,
+        /// As in `clean`.
+        #[arg(long, requires = "known")]
+        before: Option<PathBuf>,
         out: PathBuf,
     },
     /// Time of one step of 1.33 ms, for the 48 kHz and the 96 kHz version.
@@ -351,16 +357,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             processor: name,
             limit,
             known,
+            before,
             moving,
         } => {
             let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
+            let earlier = before.map(|folder| read_clips(&folder)).transpose()?;
+            let earlier = earlier.as_ref().unwrap_or(&clips);
             let mut cases = cases(&bank, &clips, moving);
             cases.truncate(limit.unwrap_or(usize::MAX));
             let (make, delay) = processor(&name)?;
             let all: Vec<_> = cases
                 .par_iter()
                 .enumerate()
-                .map(|(k, c)| clean(c, &heard_before(&clips, k, known), make().as_mut(), delay))
+                .map(|(k, c)| clean(c, &heard_before(earlier, k, known), make().as_mut(), delay))
                 .collect();
             let hangs = |b: &Beside| b.hangs_db.unwrap_or(f32::NAN);
             for (k, c) in all.iter().enumerate() {
@@ -415,16 +424,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             cases: chosen,
             louder,
             known,
+            before,
             out,
         } => {
             let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
+            let earlier = before.map(|folder| read_clips(&folder)).transpose()?;
+            let earlier = earlier.as_ref().unwrap_or(&clips);
             let cases = cases(&bank, &clips, false);
             let make = processor(&name)?.0;
             std::fs::create_dir_all(&out)?;
             for k in chosen {
                 let case = cases.get(k).ok_or("no such case")?;
                 let today = today_rings_at(case);
-                let before = heard_before(&clips, k, known);
+                let before = heard_before(earlier, k, known);
                 // Every file at the same loudness and never limited: the point
                 // is how the voice sounds. The names say how loud it was.
                 let write = |what: &str, x: Vec<f32>| {
@@ -537,4 +549,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_heard_before_is_never_the_clip_itself_and_may_come_from_another_folder() {
+        let clips = [vec![0.0], vec![1.0], vec![2.0]];
+        assert_eq!(heard_before(&clips, 1, 2), [2.0, 0.0]);
+        // More cases than the other folder has clips.
+        assert_eq!(heard_before(&clips[..2], 5, 2), [0.0, 1.0]);
+
+        let line = "bench clean --rooms r --voices sung --processor none";
+        let parsed = |more: &str| Args::try_parse_from(format!("{line}{more}").split(' '));
+        let Command::Clean { known, before, .. } =
+            parsed(" --known 2 --before said").unwrap().command
+        else {
+            panic!("not `clean`");
+        };
+        assert_eq!((known, before), (2, Some(PathBuf::from("said"))));
+        // Alone it would measure a hall nobody has heard.
+        assert!(parsed(" --before said").is_err());
+    }
 }
