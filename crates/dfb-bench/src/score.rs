@@ -13,19 +13,20 @@ use crate::{
     closed_loop::{ClosedLoop, Nothing, Processor, Run},
     from_db,
     hang::hangs_db,
+    left::voice_level_db,
+    played::Played,
     quality::quality_db,
     rms,
-    room::Room,
-    swell::swell_db,
+    room::{Room, first_sound},
+    swell::{Meant, swell_beside_db},
 };
 use rayon::prelude::*;
-use realfft::{RealFftPlanner, num_complex::Complex32};
 use serde::Serialize;
 
 /// Highest gain tried above the calculated limit, dB.
 const CEILING_DB: f32 = 24.0;
 /// What the engineer leaves free below the point where it rings, dB.
-const MARGIN_DB: f32 = 6.0;
+pub(crate) const MARGIN_DB: f32 = 6.0;
 
 /// One microphone on one stage.
 pub struct Case<'a> {
@@ -38,6 +39,22 @@ pub struct Case<'a> {
     pub moving: bool,
     /// What else the loudspeaker plays, at its level; empty for nothing.
     pub band: Vec<f32>,
+}
+
+/// How much sooner than its first sound the PA is expected, samples: 10 ms, 3.4 m. Somebody sets that by hand.
+const SOONER: usize = 480;
+
+impl Case<'_> {
+    /// How soon a canceller has to expect the PA, at any place that the microphone comes to.
+    pub fn pa_heard_after(&self) -> usize {
+        let places = if self.moving {
+            &self.room.places[..]
+        } else {
+            &self.room.places[..1]
+        };
+        let first = places.iter().map(|p| first_sound(p)).min().unwrap_or(0);
+        (self.delay + first).saturating_sub(SOONER)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -98,7 +115,7 @@ pub const BEARABLE_DB: f32 = 4.0;
 pub const JUMP_DB: f32 = 10.0;
 
 /// What happens two seconds into the voice.
-enum Event<'a> {
+pub(crate) enum Event<'a> {
     Nothing,
     /// The processing is switched on. Until then it does not even listen.
     SwitchedOn,
@@ -117,6 +134,8 @@ struct Channel<'a> {
     chain: Chain,
     /// What came out of the processing, for the look at the voice.
     clean: Vec<f32>,
+    /// And out of the channel.
+    sent: Vec<f32>,
 }
 
 impl Processor for Channel<'_> {
@@ -128,11 +147,16 @@ impl Processor for Channel<'_> {
         }
         self.clean.extend_from_slice(block);
         self.chain.process(block);
+        self.sent.extend_from_slice(block);
+    }
+    fn hear_pa(&mut self, pa: &[f32]) {
+        self.first.hear_pa(pa);
     }
     fn reset(&mut self) {
         self.first.reset();
         self.chain.reset();
         self.clean.clear();
+        self.sent.clear();
     }
 }
 
@@ -146,14 +170,16 @@ const END: usize = (0.5 * crate::RATE) as usize;
 const RINGS_ON_DB: f32 = -20.0;
 
 /// One processing on one stage.
-struct Trial<'a> {
+pub(crate) struct Trial<'a> {
     case: &'a Case<'a>,
     p: &'a mut dyn Processor,
     /// The voice, and the same with the silence behind it.
-    voice: Vec<f32>,
+    pub(crate) voice: Vec<f32>,
     longer: Vec<f32>,
     /// What the processing has heard in this hall before, see [`Trial::after`].
     before: Vec<f32>,
+    /// What else is played, from the beginning of that on, see [`Trial::with_played`].
+    played: Option<&'a Played>,
     /// Level of the voice behind the processing, dBFS. Gate and compressor are
     /// set up for it. Set up for the microphone, the compressor would have less
     /// to do behind a processing that turns down, and that would look like gain.
@@ -164,7 +190,7 @@ struct Trial<'a> {
 }
 
 impl<'a> Trial<'a> {
-    fn new(case: &'a Case<'a>, p: &'a mut dyn Processor) -> Self {
+    pub(crate) fn new(case: &'a Case<'a>, p: &'a mut dyn Processor) -> Self {
         let scale = from_db(case.level_db) / rms(case.voice).max(1e-9);
         let steps = case.voice.len() / HOP * HOP;
         let voice: Vec<f32> = case.voice[..steps].iter().map(|v| v * scale).collect();
@@ -187,6 +213,7 @@ impl<'a> Trial<'a> {
             voice,
             longer,
             before: Vec::new(),
+            played: None,
             channel_db,
             open,
         }
@@ -194,19 +221,44 @@ impl<'a> Trial<'a> {
 
     /// Somebody speaks as loud in the same loop first, at the first place of the microphone. Only the voice of
     /// the case is measured. A search for the ringing point leaves it out.
-    fn after(mut self, before: &[f32]) -> Self {
+    pub(crate) fn after(mut self, before: &[f32]) -> Self {
         let scale = from_db(self.case.level_db) / rms(before).max(1e-9);
         let steps = before.len() / HOP * HOP;
         self.before = before[..steps].iter().map(|v| v * scale).collect();
         self
     }
 
-    /// The loop, and what came out of the processing.
+    /// Other sound that is meant to be there, by the PA in place of the band of the case. A search for the ringing
+    /// point leaves it out too: how loud today's channel is set does not hang on what is played beside it.
+    pub(crate) fn with_played(mut self, played: Option<&'a Played>) -> Self {
+        self.played = played;
+        self
+    }
+
+    /// The loop, and what came out of the processing, while the voice is there.
     fn pass(&mut self, gain_db: f32, silence: bool, event: &Event) -> (Run, Vec<f32>) {
+        let (mut run, mut clean, before) = self.whole_pass(gain_db, silence, event);
+        for sound in [&mut run.mic, &mut run.speaker, &mut clean] {
+            sound.drain(..before);
+        }
+        (run, clean)
+    }
+
+    /// The same with what was before the voice, and how long that was.
+    pub(crate) fn whole_pass(
+        &mut self,
+        gain_db: f32,
+        silence: bool,
+        event: &Event,
+    ) -> (Run, Vec<f32>, usize) {
         self.p.reset();
         let measured = !silence && matches!(event, Event::Nothing);
         let before: &[f32] = if measured { &self.before } else { &[] };
-        let source = [before, if silence { &self.longer } else { &self.voice }].concat();
+        let played = self.played.filter(|_| measured);
+        let mut source = [before, if silence { &self.longer } else { &self.voice }].concat();
+        for (s, d) in source.iter_mut().zip(played.iter().flat_map(|p| &p.direct)) {
+            *s += d;
+        }
         let mut channel = Channel {
             first: self.p,
             asleep: match event {
@@ -215,20 +267,22 @@ impl<'a> Trial<'a> {
             },
             chain: Chain::new(self.channel_db),
             clean: Vec::with_capacity(source.len()),
+            sent: Vec::with_capacity(source.len()),
         };
         let mut closed =
             ClosedLoop::new(self.case.room, self.case.delay, gain_db, self.case.moving)
-                .with_band(&self.case.band)
+                .with_band(played.map_or(&self.case.band, |p| &p.by_pa))
                 .still_for(before.len() / HOP);
         if let Event::Jump(place) = event {
             closed = closed.with_jump(BEFORE, place);
         }
         let mut run = closed.run(&source, &mut channel);
-        let mut clean = channel.clean;
-        for sound in [&mut run.mic, &mut run.speaker, &mut clean] {
-            sound.drain(..before.len());
+        if played.is_some() {
+            // The part of this microphone: how loud its voice is must not be read from the music beside it.
+            let gain = from_db(gain_db);
+            run.speaker = channel.sent.iter().map(|s| (s * gain).tanh()).collect();
         }
-        (run, clean)
+        (run, channel.clean, before.len())
     }
 
     /// The sound that comes back once to a place, without the loop.
@@ -346,7 +400,12 @@ impl<'a> Trial<'a> {
     fn swell(&self, clean: &[f32], delay: usize) -> f32 {
         let up = from_db(-self.voice_in(clean, delay));
         let clean: Vec<f32> = clean.iter().map(|s| s * up).collect();
-        swell_db(&self.voice, &clean, delay)
+        let under_the_voice = |x: &'a [f32]| x.get(self.before.len()..).unwrap_or(&[]);
+        let meant = self.played.map_or(Meant::default(), |p| Meant {
+            music: under_the_voice(&p.returned),
+            direct: under_the_voice(&p.direct),
+        });
+        swell_beside_db(&self.voice, meant, &clean, delay)
     }
 
     fn swell_at(&mut self, gain_db: f32, delay: usize) -> f32 {
@@ -358,7 +417,10 @@ impl<'a> Trial<'a> {
         let (_, clean) = self.pass(gain_db, false, &Event::Nothing);
         Beside {
             swell_db: self.swell(&clean, delay),
-            hangs_db: hangs_db(&self.voice, &clean, delay),
+            // Other sound hangs behind the words too, and is meant to.
+            hangs_db: (self.played.is_none())
+                .then(|| hangs_db(&self.voice, &clean, delay))
+                .flatten(),
         }
     }
 
@@ -405,51 +467,6 @@ pub fn left_in_pauses_db(source: &[f32], mic: &[f32]) -> Option<f32> {
         .flat_map(|k| (k * LOOK..((k + 1) * LOOK).min(mic.len())).map(|n| mic[n] - source[n]))
         .collect();
     (!left.is_empty()).then(|| crate::db(rms(&left) / level))
-}
-
-/// Level of the voice inside `out` against the dry `voice`, dB. Only what
-/// still follows the voice counts, so noise or feedback cannot pose as voice.
-pub fn voice_level_db(voice: &[f32], out: &[f32], delay: usize) -> f32 {
-    const SIZE: usize = 1024;
-    const BANDS: usize = 24;
-    let fft = RealFftPlanner::<f32>::new().plan_fft_forward(SIZE);
-    let window: Vec<f32> = (0..SIZE)
-        .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / SIZE as f32).cos())
-        .collect();
-    let spectrum = |x: &[f32]| {
-        let mut t: Vec<f32> = x.iter().zip(&window).map(|(a, w)| a * w).collect();
-        let mut s = fft.make_output_vec();
-        fft.process(&mut t, &mut s)
-            .expect("buffer sizes come from the plan");
-        s
-    };
-    // Bands of equal width on a scale that is fine at low frequencies.
-    let band = |k: usize| {
-        let hz = k as f32 * crate::RATE / SIZE as f32;
-        let erb = 21.4 * (1.0 + 0.00437 * hz).log10();
-        ((erb / 42.0 * BANDS as f32) as usize).min(BANDS - 1)
-    };
-    let (mut cross, mut own) = ([Complex32::default(); BANDS], [0.0f32; BANDS]);
-    let len = voice.len().min(out.len().saturating_sub(delay));
-    for at in (0..len.saturating_sub(SIZE)).step_by(SIZE / 2) {
-        let v = spectrum(&voice[at..at + SIZE]);
-        let o = spectrum(&out[at + delay..at + delay + SIZE]);
-        for k in 1..v.len() {
-            cross[band(k)] += o[k] * v[k].conj();
-            own[band(k)] += v[k].norm_sqr();
-        }
-    }
-    let kept: f32 = cross
-        .iter()
-        .zip(&own)
-        .filter(|(_, e)| **e > 0.0)
-        .map(|(c, e)| c.norm_sqr() / e)
-        .sum();
-    let all: f32 = own.iter().sum();
-    if all <= 0.0 {
-        return 0.0;
-    }
-    10.0 * (kept / all).max(1e-6).log10()
 }
 
 /// Music at a level against the voice in the hall: `db` above the voice when
@@ -499,10 +516,23 @@ pub struct Clean {
 /// was heard in the same loop until then, by today's channel as well: the hall
 /// still rings from it. With nothing the processing was switched on just now.
 pub fn clean(case: &Case, before: &[f32], p: &mut dyn Processor, delay: usize) -> Clean {
+    clean_beside(case, before, None, p, delay)
+}
+
+/// The same while other sound is `played`, before the voice and under it.
+pub fn clean_beside(
+    case: &Case,
+    before: &[f32],
+    played: Option<&Played>,
+    p: &mut dyn Processor,
+    delay: usize,
+) -> Clean {
     let mut nothing = Nothing;
     let (mut today, mut with) = (
-        Trial::new(case, &mut nothing).after(before),
-        Trial::new(case, p).after(before),
+        Trial::new(case, &mut nothing)
+            .after(before)
+            .with_played(played),
+        Trial::new(case, p).after(before).with_played(played),
     );
     let normal = today.first_ring() - MARGIN_DB;
     let now = today.beside(normal, 0);
@@ -835,6 +865,146 @@ mod tests {
             assert!(c.louder_db.abs() < 0.1, "case {k}: {c:?}");
             assert_eq!(c.today.swell_db, c.with[0].swell_db, "case {k}");
         });
+    }
+
+    /// Music by the PA for as long as the clip before, and under the voice.
+    fn beside_music(case: &Case, before: usize) -> Played {
+        let music = noise(before + case.voice.len(), 40).into_iter();
+        let mut last = 0.0;
+        // Not white, as no music is.
+        let music = music.map(move |x| {
+            last = 0.8 * last + x;
+            last
+        });
+        Played::new(case, before, music, -10.0, None)
+    }
+
+    /// Today's channel rings with the music as well as with the voice, and so does the same channel again.
+    #[test]
+    fn nothing_scores_zero_beside_music_too() {
+        (0..4u64).into_par_iter().for_each(|k| {
+            let c = in_case(k, |case| {
+                let before = vec![0.0; 6 * 48_000];
+                let played = beside_music(case, before.len());
+                clean_beside(case, &before, Some(&played), &mut Nothing, 0)
+            });
+            assert!(c.louder_db.abs() < 0.1, "case {k}: {c:?}");
+            assert_eq!(c.today.swell_db, c.with[0].swell_db, "case {k}");
+        });
+    }
+
+    /// So far down the PA plays hardly anything but the music.
+    #[test]
+    fn music_does_not_pose_as_the_voice_in_the_hall() {
+        in_case(1, |case| {
+            let played = beside_music(case, 0);
+            let hall = |played| {
+                let mut nothing = Nothing;
+                let mut trial = Trial::new(case, &mut nothing).with_played(played);
+                trial.hall(-55.0, 0)
+            };
+            let (alone, beside) = (hall(None), hall(Some(&played)));
+            // The compressor hears what comes back of the music as well, and turns down a little more.
+            assert!(
+                (alone - beside).abs() < 2.0,
+                "{alone}, beside it {beside} dB"
+            );
+        });
+    }
+
+    /// Knows what is right and gives it, one step late.
+    struct Knows {
+        right: Vec<f32>,
+        at: usize,
+    }
+    impl Processor for Knows {
+        fn process(&mut self, block: &mut [f32]) {
+            match self.at.checked_sub(HOP) {
+                Some(at) => block.copy_from_slice(&self.right[at..at + HOP]),
+                None => block.fill(0.0),
+            }
+            self.at += HOP;
+        }
+        fn reset(&mut self) {
+            self.at = 0;
+        }
+    }
+
+    /// The voice alone, or with all that comes back of the music: both are perfect, however loud it is.
+    #[test]
+    fn nothing_swells_when_only_right_sound_is_left() {
+        in_case(1, |case| {
+            let before = vec![0.0; 2 * 48_000];
+            let played = beside_music(case, before.len());
+            let mut nothing = Nothing;
+            let voice = Trial::new(case, &mut nothing).after(&before).voice;
+            for with_music in [0.0, 1.0] {
+                let mut right = [&before[..], &voice].concat();
+                for (r, m) in right.iter_mut().zip(&played.returned) {
+                    *r += with_music * m;
+                }
+                let mut knows = Knows { right, at: 0 };
+                let c = clean_beside(case, &before, Some(&played), &mut knows, HOP);
+                for beside in &c.with {
+                    assert!(beside.swell_db < 1e-3, "{with_music}: {c:?}");
+                }
+                assert!((c.louder_db - LOUDER_DB[7]).abs() < 1.0, "{c:?}");
+            }
+        });
+    }
+
+    /// The hall brings back half of everything, and the music is played twice as loud: only the loop is quieter.
+    #[test]
+    fn half_the_return_is_6_db_louder_beside_music_too() {
+        for k in 0..2 {
+            let (room, voice) = (test_room(k), syllables(k));
+            let quieter = crate::room::Room {
+                places: (room.places.iter())
+                    .map(|p| p.iter().map(|h| h * 0.5).collect())
+                    .collect(),
+            };
+            let case = |room| Case {
+                room,
+                voice: &voice,
+                delay: 400,
+                level_db: -44.0,
+                moving: false,
+                band: Vec::new(),
+            };
+            let (loud, soft) = (case(&room), case(&quieter));
+            let normal = today_rings_at(&loud) - MARGIN_DB;
+            let music = [&loud, &soft].map(|case| beside_music(case, 0));
+            let limit = Trial::new(&loud, &mut Nothing)
+                .with_played(Some(&music[0]))
+                .swell_at(normal, 0);
+            let mut nothing = Nothing;
+            let mut with = Trial::new(&soft, &mut nothing).with_played(Some(&music[1]));
+            let swells: Vec<f32> = (LOUDER_DB.iter())
+                .map(|l| with.swell_at(normal + l, 0))
+                .collect();
+            let gain = with.clean_up_to(normal, &swells, limit, 0) - normal;
+            assert!((5.5..=6.5).contains(&gain), "room {k}: {gain} dB");
+        }
+    }
+
+    #[test]
+    fn the_pa_is_expected_10_ms_before_the_nearest_place_is_reached() {
+        let place = |first: usize| [vec![0.0; first], vec![1.0, 0.5]].concat();
+        let room = Room {
+            places: vec![place(900), place(700)],
+        };
+        let after = |moving| {
+            let case = Case {
+                room: &room,
+                voice: &[],
+                delay: 500,
+                level_db: -44.0,
+                moving,
+                band: Vec::new(),
+            };
+            case.pa_heard_after()
+        };
+        assert_eq!((after(false), after(true)), (920, 720));
     }
 
     #[test]

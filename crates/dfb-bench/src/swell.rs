@@ -4,6 +4,8 @@
 //! In every 10 ms and every band of the ear: how far does what was added to the voice stand above the level under
 //! which the voice itself hides it. The masking is the usual simple one: a band hides sound 12 dB below it, less
 //! and less in the bands beside it, and still a little after it has ended.
+//!
+//! When more than the voice is meant to be there, that is no whistling either: see [`Meant`].
 
 use realfft::{RealFftPlanner, num_complex::Complex32};
 
@@ -20,6 +22,21 @@ const DOWN_DB: f32 = 22.0 / PER_WIDTH;
 const AFTER_DB: f32 = 2.0;
 /// Quieter than this against the voice nobody hears it in a hall.
 const FLOOR_DB: f32 = -50.0;
+/// So many looks before and after one tell how much of the music is left: 0.2 s.
+const AROUND: usize = 10;
+
+/// What the microphone hears besides the voice without this channel, and is meant to. Each as long as the voice,
+/// or empty for nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Meant<'a> {
+    /// What the hall brings back of the music that the PA plays. A processing may leave it, take it away like the
+    /// return of the voice, or do anything between: the hall hears the music from the PA in any case. What is left
+    /// of it is right, and a tone in the place of what was taken away is a whistle.
+    pub music: &'a [f32],
+    /// What comes straight from the stage, all of it as right as the voice. How much of it is lost is for
+    /// [`crate::left::level_in_db`] to say.
+    pub direct: &'a [f32],
+}
 
 fn band(hz: f32) -> Option<usize> {
     let ear = |hz: f32| 21.4 * (1.0 + 0.00437 * hz).log10();
@@ -31,8 +48,9 @@ fn db(power: f32) -> f32 {
     10.0 * (power + 1e-20).log10()
 }
 
-/// For each 10 ms: the most that stands out in any band, dB. Below zero the voice hides all of it.
-pub fn stands_out_db(voice: &[f32], got: &[f32], delay: usize) -> Vec<f32> {
+/// For each 10 ms: the most that stands out in any band, dB. Below zero the voice, and all else that is meant to be
+/// there, hides all of it.
+pub fn stands_out_db(voice: &[f32], meant: Meant, got: &[f32], delay: usize) -> Vec<f32> {
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(SIZE);
     let window: Vec<f32> = (0..SIZE)
         .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / SIZE as f32).cos())
@@ -40,30 +58,33 @@ pub fn stands_out_db(voice: &[f32], got: &[f32], delay: usize) -> Vec<f32> {
     let bins: Vec<Option<usize>> = (0..=SIZE / 2)
         .map(|k| band(k as f32 * crate::RATE / SIZE as f32))
         .collect();
-    let sizes = |x: &[f32]| -> Vec<f32> {
-        let mut t: Vec<f32> = x.iter().zip(&window).map(|(a, w)| a * w).collect();
+    let spectrum = |x: &[f32], at: usize| -> Vec<Complex32> {
         let mut s: Vec<Complex32> = fft.make_output_vec();
-        fft.process(&mut t, &mut s)
-            .expect("buffer sizes come from the plan");
-        s.iter().map(|c| c.norm()).collect()
+        if !x.is_empty() {
+            let mut t: Vec<f32> = (x[at..at + SIZE].iter().zip(&window))
+                .map(|(a, w)| a * w)
+                .collect();
+            fft.process(&mut t, &mut s)
+                .expect("buffer sizes come from the plan");
+        }
+        s
     };
     let len = voice.len().min(got.len().saturating_sub(delay));
-    let frames: Vec<([f32; BANDS], [f32; BANDS])> = (0..len.saturating_sub(SIZE))
+    let looks: Vec<Look> = (0..len.saturating_sub(SIZE))
         .step_by(STEP)
-        .map(|at| {
-            let (v, g) = (
-                sizes(&voice[at..at + SIZE]),
-                sizes(&got[at + delay..at + delay + SIZE]),
-            );
-            let (mut own, mut added) = ([0.0; BANDS], [0.0; BANDS]);
-            for ((v, g), b) in v.iter().zip(&g).zip(&bins) {
-                if let Some(b) = b {
-                    own[*b] += v * v;
-                    // What the processing took away is no whistling.
-                    added[*b] += (g - v).max(0.0).powi(2);
-                }
-            }
-            (own, added)
+        .map(|at| Look {
+            right: (spectrum(voice, at).iter().zip(&spectrum(meant.direct, at)))
+                .map(|(v, d)| v + d)
+                .collect(),
+            music: spectrum(meant.music, at),
+            got: spectrum(got, at + delay),
+        })
+        .collect();
+    let goes: Vec<[(f32, f32); BANDS]> = looks.iter().map(|l| l.goes_with_music(&bins)).collect();
+    let frames: Vec<([f32; BANDS], [f32; BANDS])> = (looks.iter().enumerate())
+        .map(|(t, look)| {
+            let near = &goes[t.saturating_sub(AROUND)..(t + AROUND + 1).min(goes.len())];
+            look.own_and_added(&bins, &left_of_music(near))
         })
         .collect();
     let mut loud: Vec<f32> = frames.iter().map(|f| f.0.iter().sum()).collect();
@@ -91,9 +112,65 @@ pub fn stands_out_db(voice: &[f32], got: &[f32], delay: usize) -> Vec<f32> {
         .collect()
 }
 
+/// The spectra of one moment.
+struct Look {
+    /// The voice, and what comes straight from the stage.
+    right: Vec<Complex32>,
+    music: Vec<Complex32>,
+    got: Vec<Complex32>,
+}
+
+impl Look {
+    /// For each band: how what is there beside the right sound goes with the music, and the power of the music.
+    fn goes_with_music(&self, bins: &[Option<usize>]) -> [(f32, f32); BANDS] {
+        let mut sums = [(0.0, 0.0); BANDS];
+        for (((r, m), g), b) in (self.right.iter().zip(&self.music).zip(&self.got)).zip(bins) {
+            if let Some(b) = b {
+                sums[*b].0 += ((g - r) * m.conj()).re;
+                sums[*b].1 += m.norm_sqr();
+            }
+        }
+        sums
+    }
+
+    /// For each band the power of all that is meant to be there, and of what was added to it.
+    fn own_and_added(
+        &self,
+        bins: &[Option<usize>],
+        left: &[f32; BANDS],
+    ) -> ([f32; BANDS], [f32; BANDS]) {
+        let (mut own, mut added) = ([0.0; BANDS], [0.0; BANDS]);
+        for (((r, m), g), b) in (self.right.iter().zip(&self.music).zip(&self.got)).zip(bins) {
+            if let Some(b) = b {
+                own[*b] += (r + m).norm().powi(2);
+                // What the processing took away is no whistling.
+                added[*b] += (g.norm() - (r + m * left[*b]).norm()).max(0.0).powi(2);
+            }
+        }
+        (own, added)
+    }
+}
+
+/// The share of the music that is there in each band, between nothing and all, over the looks `near` one.
+fn left_of_music(near: &[[(f32, f32); BANDS]]) -> [f32; BANDS] {
+    std::array::from_fn(|b| {
+        let (goes, power) = (near.iter()).fold((0.0, 0.0), |s, n| (s.0 + n[b].0, s.1 + n[b].1));
+        if power > 0.0 {
+            f32::clamp(goes / power, 0.0, 1.0)
+        } else {
+            0.0
+        }
+    })
+}
+
 /// All of it as one number: the mean over time of what stands out, zero where the voice hides everything.
 pub fn swell_db(voice: &[f32], got: &[f32], delay: usize) -> f32 {
-    let out = stands_out_db(voice, got, delay);
+    swell_beside_db(voice, Meant::default(), got, delay)
+}
+
+/// The same with other sound that is meant to be there.
+pub fn swell_beside_db(voice: &[f32], meant: Meant, got: &[f32], delay: usize) -> f32 {
+    let out = stands_out_db(voice, meant, got, delay);
     out.iter().map(|d| d.max(0.0)).sum::<f32>() / out.len().max(1) as f32
 }
 
@@ -106,7 +183,7 @@ mod tests {
         from_db,
         limit::critical_gain_db,
         rms,
-        testing::test_room,
+        testing::{noise, test_room},
     };
 
     /// Words of a voice at 140 Hz with all its harmonics: 0.4 s on, 0.2 s off.
@@ -145,6 +222,19 @@ mod tests {
         swell_db(voice, &got, 0)
     }
 
+    /// All of these at once, each as loud as its number says.
+    fn mix(parts: &[(&[f32], f32)]) -> Vec<f32> {
+        let at = |n: usize| parts.iter().map(|(x, size)| size * x[n]).sum();
+        (0..parts[0].0.len()).map(at).collect()
+    }
+
+    /// Noise so many dB against the voice.
+    fn music(voice: &[f32], seed: u64, db: f32) -> Vec<f32> {
+        let x = noise(voice.len(), seed);
+        let size = rms(voice) * from_db(db) / rms(&x);
+        x.iter().map(|x| x * size).collect()
+    }
+
     #[test]
     fn the_voice_alone_does_not_swell() {
         let voice = words();
@@ -181,6 +271,78 @@ mod tests {
         assert!(tone > 1.0, "{tone} dB");
         let inaudible = with(&voice, &whistle(&voice, 2900.0, -70.0));
         assert!(inaudible < 0.1, "{inaudible} dB");
+    }
+
+    /// The hall hears the music from the PA in any case, whatever a processing does with its return.
+    #[test]
+    fn any_share_of_the_music_is_right_and_a_whistle_beside_it_is_not() {
+        let voice = words();
+        let (music, tone) = (music(&voice, 5, -10.0), whistle(&voice, 2900.0, -6.0));
+        let beside = |got: &[f32]| {
+            let meant = Meant {
+                music: &music,
+                direct: &[],
+            };
+            swell_beside_db(&voice, meant, got, 0)
+        };
+        for left in [0.0, 0.3, 0.7, 1.0] {
+            let right = [(&voice[..], 1.0), (&music[..], left)];
+            let (none, some) = (
+                beside(&mix(&right)),
+                beside(&mix(&[right[0], right[1], (&tone, 1.0)])),
+            );
+            assert!(none < 1e-3, "{none} dB with {left} of the music");
+            assert!(some > 2.0, "{some} dB with {left} of the music");
+        }
+        let all = mix(&[(&voice, 1.0), (&music, 1.0)]);
+        assert!(swell_db(&voice, &all, 0) > 1.0, "nobody said it is meant");
+    }
+
+    /// A tone of the music is gone, and a whistle as loud came in its place.
+    #[test]
+    fn a_whistle_where_the_music_was_taken_away_counts() {
+        let voice = words();
+        let (music, tone) = (whistle(&voice, 1000.0, -6.0), whistle(&voice, 1012.0, -6.0));
+        let meant = Meant {
+            music: &music,
+            direct: &[],
+        };
+        let of = |got: &[f32]| swell_beside_db(&voice, meant, got, 0);
+        let instead = of(&mix(&[(&voice, 1.0), (&tone, 1.0)]));
+        let beside = of(&mix(&[(&voice, 1.0), (&music, 1.0), (&tone, 1.0)]));
+        assert!(instead > 0.7 * beside, "{instead}, beside it {beside} dB");
+        assert!(beside > 2.0, "{beside} dB");
+    }
+
+    #[test]
+    fn what_comes_straight_from_the_stage_is_as_right_as_the_voice() {
+        let voice = words();
+        let (music, direct) = (music(&voice, 5, -10.0), music(&voice, 6, -10.0));
+        let tone = whistle(&voice, 2900.0, -6.0);
+        let meant = Meant {
+            music: &music,
+            direct: &direct,
+        };
+        let of = |got: &[f32]| swell_beside_db(&voice, meant, got, 0);
+        let right = [(&voice[..], 1.0), (&direct[..], 1.0), (&music[..], 0.6)];
+        assert!(of(&mix(&right)) < 1e-3, "{} dB", of(&mix(&right)));
+        let more = mix(&[right[0], right[1], right[2], (&tone, 1.0)]);
+        assert!(of(&more) > 2.0, "{} dB", of(&more));
+    }
+
+    #[test]
+    fn silence_that_is_meant_changes_nothing() {
+        let voice = words();
+        let got = mix(&[(&voice, 1.0), (&whistle(&voice, 2900.0, -6.0), 1.0)]);
+        let silence = vec![0.0; voice.len()];
+        let meant = Meant {
+            music: &silence,
+            direct: &silence,
+        };
+        assert_eq!(
+            stands_out_db(&voice, meant, &got, 0),
+            stands_out_db(&voice, Meant::default(), &got, 0)
+        );
     }
 
     #[test]

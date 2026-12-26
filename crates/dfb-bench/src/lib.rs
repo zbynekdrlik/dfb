@@ -7,11 +7,14 @@ pub mod closed_loop;
 pub mod filter;
 pub mod fir;
 pub mod hang;
+pub mod left;
 pub mod limit;
 pub mod notch;
+pub mod played;
 pub mod quality;
 pub mod room;
 pub mod score;
+pub mod stage;
 pub mod swell;
 pub mod voices;
 
