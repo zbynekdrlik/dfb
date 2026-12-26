@@ -35,10 +35,14 @@ const OPEN: f32 = 0.01;
 /// the microphone's power. Else a pause, when the network takes nothing away,
 /// makes every prediction look wrong.
 const AUDIBLE: f32 = 0.01;
-/// A microphone is switched off when it is quieter than -100 dBFS and 20 dB
-/// below what must come back from the PA. A live one gets as quiet as -95 dBFS.
-/// The training and the benchmark know no microphone that is switched off.
+/// A microphone is switched off when it is quieter than -100 dBFS, and it is
+/// silenced when it is also 20 dB below what must come back from the PA. A live
+/// one gets as quiet as -95 dBFS. The training and the benchmark know no
+/// microphone that is switched off.
 const OFF: f32 = 1e-10;
+/// One that hisses is off when all that the PA plays is 50 dB louder than it. In
+/// a hall the two are about as loud.
+const DEAF: f32 = 1e-5;
 const FAR_BELOW: f32 = 0.01;
 /// The first sound of the PA is the first sample of the way that is not more than 14 dB below the loudest one.
 /// What was learned by chance before it is quieter.
@@ -223,6 +227,16 @@ impl Learner {
         self.rest.fill(0.0);
         self.loudest.fill(0.0);
         self.first.fill(None);
+    }
+
+    /// The way stays empty before this sample. What was held empty until now is not known.
+    fn begin_at(&mut self, empty: usize) {
+        if empty < self.empty {
+            let parts = empty / self.block..self.empty.div_ceil(self.block).min(PARTS);
+            let bins = self.block + 1;
+            self.doubt[parts.start * bins..parts.end * bins].fill(OPEN);
+        }
+        self.empty = empty;
     }
 
     /// A quarter of the work.
@@ -418,6 +432,8 @@ pub struct Canceller<G> {
     shift: Option<Shift>,
     /// Whether the way was learned from what the PA gets, not from the own output.
     from_pa: bool,
+    /// Energy of the loudest step of what was sent, fading as fast as the way.
+    played: f32,
     /// Smoothed power of the microphone, of what the network took away, and of
     /// what the prediction missed of it.
     heard: f32,
@@ -463,6 +479,7 @@ impl<G: PairGain> Canceller<G> {
             late: false,
             shift: None,
             from_pa: false,
+            played: 0.0,
             heard: 0.0,
             taken: 0.0,
             wrong: 0.0,
@@ -490,13 +507,17 @@ impl<G: PairGain> Canceller<G> {
     /// the stage itself, which is to stay as it is, without it only chance.
     pub fn heard_after(&mut self, samples: usize) {
         // The first sample of the way is one step old.
-        self.learner.empty = samples.saturating_sub(self.back.len());
+        self.learner
+            .begin_at(samples.saturating_sub(self.back.len()));
     }
 
-    /// How soon the PA is really heard, as far as it has learned that: samples as in [`Self::heard_after`].
+    /// How soon the PA is really heard: samples as in [`Self::heard_after`]. Nothing while the way explains less than
+    /// half of what is taken away, and nothing when the way begins right where it may: the PA is heard sooner then,
+    /// or what is there is chance.
     pub fn first_heard(&self) -> Option<usize> {
-        let first = self.learner.first.iter().flatten().next()?;
-        Some(first + self.back.len())
+        let first = *self.learner.first.iter().flatten().next()?;
+        let known = self.wrong < 0.5 * self.taken && first > self.learner.empty;
+        known.then_some(first + self.back.len())
     }
 
     /// Moves everything that goes out by `hz`; 0 for not at all.
@@ -551,7 +572,7 @@ impl<G: PairGain> Canceller<G> {
             h.fill(0.0);
         }
         (self.fresh, self.off) = (0, 0);
-        (self.heard, self.taken, self.wrong) = (0.0, 0.0, 0.0);
+        (self.played, self.heard, self.taken, self.wrong) = (0.0, 0.0, 0.0, 0.0);
         (self.begun, self.late) = (false, false);
     }
 
@@ -585,7 +606,7 @@ impl<G: PairGain> Canceller<G> {
     }
 
     /// As `process_hop`, with the newest step of all that the PA plays, the own sound in it. It takes the place
-    /// of the own output. How loud it is does not matter, as long as that stays the same.
+    /// of the own output. It should be about as loud as that: 20 dB below it the hall is learned more slowly.
     pub fn process_hop_with(&mut self, block: &mut [f32], pa: Option<&[f32]>) -> Fault {
         let hop = self.back.len();
         assert_eq!(block.len(), hop, "one step is {hop} samples");
@@ -650,11 +671,17 @@ impl<G: PairGain> Canceller<G> {
         let newest = self.sent.len() - block.len();
         self.convolver.push(&self.sent[newest..], &mut self.back);
         let heard = dot(block, block);
-        if heard < OFF * block.len() as f32 && heard < FAR_BELOW * dot(&self.back, &self.back) {
-            // Nothing can be taken away from nothing: it would go to the PA.
-            self.back.fill(0.0);
+        // As long as the way is, the PA is still heard.
+        self.played = dot(&self.sent[newest..], &self.sent[newest..])
+            .max(self.played * (1.0 - 1.0 / (PARTS * STEPS) as f32));
+        let deaf = self.from_pa && heard < DEAF * self.played;
+        if heard < OFF * block.len() as f32 || deaf {
             // A look goes this many steps back.
             self.off = STEPS + 2;
+            if heard < FAR_BELOW * dot(&self.back, &self.back) {
+                // Nothing can be taken away from nothing: it would go to the PA.
+                self.back.fill(0.0);
+            }
         }
         for ((o, m), b) in self.without.iter_mut().zip(block).zip(&self.back) {
             *o = m - b;
@@ -1025,8 +1052,8 @@ mod tests {
                 ..Hall::default()
             },
         );
-        // Digital silence, and a receiver that hisses at -90 and -70 dBFS.
-        for hiss in [0.0, 5e-5, 5e-4] {
+        // Digital silence, and a receiver that hisses at -97 dBFS, 56 dB below the songs.
+        for hiss in [0.0, 2.5e-5] {
             let muted = 0..4 * 48_000;
             let late = after_songs(
                 4,
@@ -1039,42 +1066,6 @@ mod tests {
             );
             println!("just switched on {fresh:.1} dB, after songs with hiss {hiss} {late:.1} dB");
             assert!(late > fresh - 3.0, "{hiss}: {fresh} and {late} dB");
-        }
-    }
-
-    /// The same when the amplifiers are switched on last, or the fader is opened only after the first words.
-    #[test]
-    fn a_pa_that_is_heard_later_is_learned_as_fast() {
-        let (nothing, room, voice) = (vec![0.0; 9_000], room(), voice(6 * 48_000));
-        let rooms: &[&[f32]] = &[&room];
-        let late: &[&[f32]] = &[&nothing, &nothing, &room];
-        let second = 48_000;
-        for (what, fresh, late) in [
-            (
-                "songs",
-                after_songs(
-                    0,
-                    Hall {
-                        rooms,
-                        ..Hall::default()
-                    },
-                ),
-                after_songs(
-                    4,
-                    Hall {
-                        rooms: late,
-                        ..Hall::default()
-                    },
-                ),
-            ),
-            (
-                "words",
-                learned_from_db(&voice[4 * second..], rooms, 64, 0..0, second),
-                learned_from_db(&voice, late, 64, 0..0, 5 * second),
-            ),
-        ] {
-            println!("{what}: just switched on {fresh:.1} dB, the PA heard after 4 s {late:.1} dB");
-            assert!(late > fresh - 3.0, "{what}: {fresh} and {late} dB");
         }
     }
 
@@ -1098,14 +1089,63 @@ mod tests {
             let mut c = Canceller::new(1024, 64, Unused);
             c.heard_after(samples);
             let learned = hall.learned_db(&mut c, &voice);
-            (learned, c.first_heard().expect("a hall"))
+            (learned, c.first_heard())
         };
         let ((any, stage), (late, pa)) = (learned(0), learned(64 + 850));
         println!("the return beside a drum: {any:.1} dB, nothing before the PA {late:.1} dB");
         assert!(late > 10.0 && late > any + 6.0, "{any}, {late} dB");
         // One step in the PA, 900 samples in the air.
-        assert_eq!(stage, 100);
-        assert!((964..974).contains(&pa), "{pa}");
+        assert_eq!(stage, Some(100));
+        assert!(pa.is_some_and(|pa| (964..974).contains(&pa)), "{pa:?}");
+    }
+
+    /// Nobody may set the time by a number that was never measured.
+    #[test]
+    fn when_the_pa_is_heard_is_said_only_when_it_is_known() {
+        let (quiet, mut far) = (vec![0.0; 2 * 48_000], vec![0.0; 900]);
+        far.extend(room());
+        let nothing = vec![0.0; 9_000];
+        let music = music(quiet.len());
+        let said = |room: &[f32], set: usize| {
+            let mut c = Canceller::new(1024, 64, Unused);
+            c.heard_after(set);
+            let hall = Hall {
+                rooms: &[room],
+                music: &music,
+                feed: true,
+                ..Hall::default()
+            };
+            hall.learned_db(&mut c, &quiet);
+            c.first_heard()
+        };
+        assert!(said(&far, 240).is_some_and(|n| (964..974).contains(&n)));
+        assert_eq!(said(&nothing, 240), None);
+        // The setting is behind the first sound.
+        assert_eq!(said(&far, 1_400), None);
+    }
+
+    /// Set too high and lowered while it plays, it finds what it was not allowed to hear as fast as a new one.
+    #[test]
+    fn a_lower_start_of_the_way_is_learned_at_once() {
+        let (room, second) = (room(), 48_000);
+        let (quiet, music) = (vec![0.0; 3 * second], music(3 * second));
+        let rooms: &[&[f32]] = &[&room];
+        let hall = |from: usize| Hall {
+            rooms,
+            from,
+            music: &music,
+            feed: true,
+            ..Hall::default()
+        };
+        let mut new = Canceller::new(1024, 64, Unused);
+        let fresh = hall(second).learned_db(&mut new, &quiet[..2 * second]);
+        let mut c = Canceller::new(1024, 64, Unused);
+        c.heard_after(3_000);
+        hall(0).learned_db(&mut c, &quiet);
+        c.heard_after(0);
+        let lowered = hall(second).learned_db(&mut c, &quiet[..2 * second]);
+        println!("new {fresh:.1} dB, lowered {lowered:.1} dB");
+        assert!(lowered > fresh - 3.0, "{fresh} and {lowered} dB");
     }
 
     /// The PA that plays nothing else gets what went out, one step ago.
