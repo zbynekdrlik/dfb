@@ -55,15 +55,25 @@ jobs:
       - run: echo /opt/rust/cargo/bin >> "$GITHUB_PATH"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The coverage tools are installed for this toolchain, not for the newest one.
-      # Not with nextest: it gives every test a process of its own, and the scores that several tests look at
-      # would be made again for each of them.
-      # Every thread counts in the same memory, and the threads of one process wait for each other there: a test on
-      # six threads took 552 s, on one 134 s. With the counts of a loop kept in registers until it ends, 32 s.
-      - name: Tests with coverage
+      - name: All tests
+        run: nice -n 10 cargo test --workspace --locked
+      # Counting every line makes the inner loops up to 40 times slower: the threads of a process wait for each other at
+      # the counters, and no loop with a counter becomes vector instructions. So
+      #  - a loop counts in a register until it ends (a test of 552 s takes 32 s). The compiler crashes on
+      #    `real_time.rs` with that, which is why only unit tests and `parity` are counted;
+      #  - the tests that run the whole shipped network are left to the step above.
+      # RUSTFLAGS takes the place of `.cargo/config.toml`, so the processor is named here again.
+      # The coverage tools are installed for this toolchain, not for the newest one. Not with nextest: it gives every
+      # test a process of its own, and the scores that several tests look at would be made again for each of them.
+      - name: Coverage
         env:
-          RUSTFLAGS: -C llvm-args=-do-counter-promotion
-        run: nice -n 10 cargo +1.99.1 llvm-cov --workspace --locked --ignore-filename-regex 'main\.rs' --fail-under-lines 90
+          RUSTFLAGS: -C target-cpu=x86-64-v3 -C llvm-args=-do-counter-promotion
+        run: >
+          nice -n 10 cargo +1.99.1 llvm-cov --workspace --locked --lib --test parity
+          --ignore-filename-regex 'main\.rs' --fail-under-lines 90 --
+          --skip any_blocks_give_the_same_sound --skip switched_off_it_passes_the_microphone_lower
+          --skip the_levels_are_counted --skip the_canceller_knows_of_an_odd_block_and_of_a_break
+          --skip both_sides_of_a_track_get
       - name: The plug-in in a host
         run: nice -n 10 crates/dfb-plugin/check.sh
 
