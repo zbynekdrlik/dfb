@@ -47,26 +47,28 @@ class Streaming:
         self.analysis = torch.tensor(a, dtype=torch.float32, device=device)
         self.synthesis = torch.tensor(s, dtype=torch.float32, device=device)
         self.input = torch.zeros(batch, F.N_FFT, device=device)
-        self.expected = torch.zeros(batch, F.N_FFT, device=device)
+        self.expected, self.sent = torch.zeros(2, batch, F.N_FFT, device=device)
         self.tail = torch.zeros(batch, F.HOP, device=device)
         self.state = net.start(batch, device)
 
-    def __call__(self, block, back=None):
-        """`back` is what a canceller expects to return in this step. A network with one input gets
-        the microphone without it."""
+    def __call__(self, block, back=None, sent=None):
+        """`back` is what a canceller expects to return in this step, and `sent` the newest that it knows of what
+        went to the PA. A network with one input gets the microphone without the return."""
         if back is not None and self.net.inputs == 1:
             block, back = block - back, None
         self.input = torch.cat([self.input[:, F.HOP :], block], 1)
         spectrum = torch.fft.rfft(self.input * self.analysis)
-        power = F.power_of(spectrum, self.analysis)
         if back is None:
-            gains, self.state = self.net.step(power, self.state)
+            gains, self.state = self.net.step(F.power_of(spectrum, self.analysis), self.state)
             gains = gains if self.net.inputs == 1 else gains[0]
         else:
             self.expected = torch.cat([self.expected[:, F.HOP :], back], 1)
-            wrong = torch.fft.rfft(self.expected * self.analysis)
-            both = self.net.step(power, self.state, F.power_of(wrong, self.analysis))
-            (gains, shares), self.state = both
+            wrong, played = torch.fft.rfft(self.expected * self.analysis), None
+            if self.net.inputs > 2:
+                self.sent = torch.cat([self.sent[:, F.HOP :], sent], 1)
+                played = torch.fft.rfft(self.sent * self.analysis)
+            power, *more = F.looks(self.analysis, spectrum, wrong, played)
+            (gains, shares), self.state = self.net.step(power, self.state, *more)
             spectrum = spectrum - shares * wrong
         last = torch.fft.irfft(spectrum * gains, F.N_FFT)[:, -2 * F.HOP :] * self.synthesis
         out = self.tail + last[:, : F.HOP]
@@ -74,7 +76,7 @@ class Streaming:
         return out
 
 
-def _nothing(block, back=None):
+def _nothing(block, back=None, _sent=None):
     return block if back is None else block - back
 
 
@@ -113,8 +115,8 @@ class Channel:
 
 @torch.no_grad()
 def run(source, setting, net=None, stays=None, guided=False, halls=None, music=None, loud=None):
-    """The microphone, (batch, samples), with `net` or nothing in the channel, and the return a
-    canceller expected in it. The canceller is there with `stays`, one value for each loop;
+    """The microphone, (batch, samples), with `net` or nothing in the channel, the return a canceller
+    expected in it, and what it heard of the PA in each step. The canceller is there with `stays`, one value for each loop;
     `guided` lets it learn only from what the network took away. With `halls` it begins with what is
     learned there and leaves there what it has learned. `music`, as long as the source, is what the PA plays
     beside it, `loud` times in each loop."""
@@ -153,7 +155,7 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
     whole = setting.gain_db[:, 0] + ramp * (setting.gain_db[:, 1] - setting.gain_db[:, 0])
     gains, heard_of_it = 10 ** ((whole - setting.reach_db()) / 20), 10 ** (setting.reach_db() / 20)[:, None]
     mic = torch.zeros(batch, steps * hop, device=device)
-    expected = torch.zeros_like(mic)
+    expected, sent = torch.zeros_like(mic), torch.zeros_like(mic)
     pa = torch.zeros(batch, hop, device=device)
 
     for k in range(steps):
@@ -173,6 +175,8 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
         block = (source[:, at : at + hop] + back).clamp(-1, 1)
         if canceller is not None and feed is not None:
             canceller.hear_pa(pa)
+        if canceller is not None:
+            sent[:, at : at + hop] = canceller.sent[:, -hop:]
         out = channel(process(block)) * gains[k, :, None]
         if music is not None:
             out = out + music[:, at : at + hop] * loud[:, None]
@@ -183,4 +187,4 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
         pa = out * feed[:, None] if feed is not None else out
     if halls is not None:
         halls.learned = [x.cpu() for x in canceller.learned()]
-    return mic, expected
+    return mic, expected, sent

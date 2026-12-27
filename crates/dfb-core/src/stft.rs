@@ -12,18 +12,27 @@ pub trait FrameGain {
     fn reset(&mut self);
 }
 
+/// What there is to hear in a step, a power for each frequency.
+pub struct Heard<'a> {
+    pub mic: &'a [f32],
+    /// The return a canceller expects.
+    pub back: &'a [f32],
+    /// How much of these two is the same sound: as much as they are when they are equal, negative when one stands on
+    /// its head. Only for a gain that [`PairGain::hears_all`].
+    pub same: &'a [f32],
+    /// What goes to the PA. Only for a gain that [`PairGain::hears_all`].
+    pub sent: &'a [f32],
+}
+
 /// Also hears what a canceller expects to return from the PA, and decides how
 /// much of it to take away before the gain.
 pub trait PairGain: FrameGain {
-    /// `back` is the power of the prediction, `share` (0 to 1) the part of it
-    /// that is subtracted.
-    fn gains_and_shares(
-        &mut self,
-        power: &[f32],
-        back: &[f32],
-        gains: &mut [f32],
-        shares: &mut [f32],
-    );
+    /// Whether it makes use of all that is [`Heard`]. What it does not want is not worked out.
+    fn hears_all(&self) -> bool {
+        false
+    }
+    /// `share` (0 to 1) is the part of the prediction that is subtracted.
+    fn gains_and_shares(&mut self, heard: &Heard, gains: &mut [f32], shares: &mut [f32]);
 }
 
 /// What went wrong in a step. The output of a faulty step is silence.
@@ -101,6 +110,10 @@ pub struct Stft<G> {
     mic: Ear,
     /// The predicted return.
     back: Ear,
+    /// What goes to the PA.
+    sent: Ear,
+    /// How much of the first two is the same.
+    same: Vec<f32>,
     inverse: Arc<dyn ComplexToReal<f32>>,
     /// Output window over the last two steps, with the FFT's scale in it.
     synthesis: Vec<f32>,
@@ -157,7 +170,9 @@ impl<G: FrameGain> Stft<G> {
                 .map(|w| w * scale)
                 .collect(),
             mic: Ear::new(forward.clone(), n_fft, hop),
-            back: Ear::new(forward, n_fft, hop),
+            back: Ear::new(forward.clone(), n_fft, hop),
+            sent: Ear::new(forward, n_fft, hop),
+            same: vec![0.0; n_fft / 2 + 1],
             gains: vec![0.0; n_fft / 2 + 1],
             shares: vec![0.0; n_fft / 2 + 1],
             time: vec![0.0; n_fft],
@@ -211,6 +226,7 @@ impl<G: FrameGain> Stft<G> {
     pub fn reset(&mut self) {
         self.mic.input.fill(0.0);
         self.back.input.fill(0.0);
+        self.sent.input.fill(0.0);
         self.tail.fill(0.0);
         self.gain.reset();
     }
@@ -221,18 +237,30 @@ impl<G: FrameGain> Stft<G> {
 }
 
 impl<G: PairGain> Stft<G> {
-    /// Like `process_hop`, with the return a canceller expects in this step.
-    pub fn process_hop_with(&mut self, block: &mut [f32], back: &[f32]) -> Fault {
-        assert_eq!(block.len(), self.hop, "one step is {} samples", self.hop);
-        assert_eq!(back.len(), self.hop, "one step is {} samples", self.hop);
+    /// Like `process_hop`, with the return a canceller expects in this step, and the newest step it knows of what
+    /// was `sent` to the PA.
+    pub fn process_hop_with(&mut self, block: &mut [f32], back: &[f32], sent: &[f32]) -> Fault {
+        for x in [&*block, back, sent] {
+            assert_eq!(x.len(), self.hop, "one step is {} samples", self.hop);
+        }
         // Both are heard in any case, so that the two histories stay together.
         let good = self.mic.hear(block) & self.back.hear(back);
-        self.gain.gains_and_shares(
-            &self.mic.power,
-            &self.back.power,
-            &mut self.gains,
-            &mut self.shares,
-        );
+        if self.gain.hears_all() {
+            self.sent.hear(sent);
+            let level = self.mic.level * self.mic.level;
+            let both = self.mic.spectrum.iter().zip(&self.back.spectrum);
+            for (s, (m, b)) in self.same.iter_mut().zip(both) {
+                *s = (m.re * b.re + m.im * b.im) * level;
+            }
+        }
+        let heard = Heard {
+            mic: &self.mic.power,
+            back: &self.back.power,
+            same: &self.same,
+            sent: &self.sent.power,
+        };
+        self.gain
+            .gains_and_shares(&heard, &mut self.gains, &mut self.shares);
         if self.shares.iter().any(|s| !s.is_finite()) {
             self.gains.fill(f32::NAN);
         }
@@ -347,7 +375,7 @@ mod tests {
             fn reset(&mut self) {}
         }
         impl PairGain for Trust {
-            fn gains_and_shares(&mut self, _: &[f32], _: &[f32], g: &mut [f32], s: &mut [f32]) {
+            fn gains_and_shares(&mut self, _: &Heard, g: &mut [f32], s: &mut [f32]) {
                 g.fill(1.0);
                 s.fill(self.0);
             }
@@ -357,7 +385,7 @@ mod tests {
             let mut stft = Stft::new(1024, 64, Trust(share));
             let mut y = x.clone();
             for (b, p) in y.chunks_mut(64).zip(back.chunks(64)) {
-                assert_eq!(stft.process_hop_with(b, p), Fault::None);
+                assert_eq!(stft.process_hop_with(b, p, p), Fault::None);
             }
             for n in 64..x.len() {
                 let want = x[n - 64] - share * back[n - 64];
@@ -367,7 +395,10 @@ mod tests {
         // A share that is not a number: silence, not noise.
         let mut stft = Stft::new(1024, 64, Trust(f32::NAN));
         let mut b = x[..64].to_vec();
-        assert_eq!(stft.process_hop_with(&mut b, &back[..64]), Fault::Gain);
+        assert_eq!(
+            stft.process_hop_with(&mut b, &back[..64], &back[..64]),
+            Fault::Gain
+        );
         assert!(b.iter().all(|v| *v == 0.0));
     }
 

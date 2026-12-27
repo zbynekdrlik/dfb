@@ -1,11 +1,13 @@
 //! The network: a gain for each band from the present and the past only.
 //! `training/dfbtrain/{features,model}.py` is the same thing for training.
 
-use crate::{FrameGain, PairGain};
+use crate::{FrameGain, Heard, PairGain};
 use serde::Deserialize;
 use std::fmt;
 
 const MAGIC: &[u8; 5] = b"DFNN1";
+/// Power in a band below which nothing is compared, -120 dB.
+const NOTHING: f32 = 1e-12;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoadError(String);
@@ -26,7 +28,7 @@ pub(crate) fn bad(what: impl Into<String>) -> LoadError {
 struct Head {
     about: serde_json::Value,
     hidden: usize,
-    /// 1: the microphone. 2: also the return a canceller expects.
+    /// 1: the microphone. 2: also the return a canceller expects. 4: also how well that fits, and what goes to the PA.
     #[serde(default = "one")]
     inputs: usize,
     setup: Setup,
@@ -230,9 +232,9 @@ impl Network {
         let (n, setup) = (head.hidden, head.setup.clone());
         let (bands, bins) = (setup.bands, setup.window / 2 + 1);
         let edges = head.edges.clone();
-        let wide = head.inputs * bands;
+        let (wide, given) = (head.inputs * bands, head.inputs.min(2) * bands);
         if n == 0
-            || !(1..=2).contains(&head.inputs)
+            || !matches!(head.inputs, 1 | 2 | 4)
             || edges.len() != bands + 1
             || edges.first() != Some(&0)
             || edges.last() != Some(&bins)
@@ -272,12 +274,12 @@ impl Network {
             into: dense("into", n, wide)?,
             first: gru("first")?,
             second: gru("second")?,
-            out: dense("out", wide, 2 * n)?,
+            out: dense("out", given, 2 * n)?,
             level: setup.floor_db,
             seen: vec![0.0; wide],
             x: vec![0.0; n],
             both: vec![0.0; 2 * n],
-            bands: vec![0.0; wide],
+            bands: vec![0.0; given],
             edges,
             setup,
         })
@@ -337,14 +339,29 @@ fn spread(edges: &[usize], bins: usize) -> Vec<(usize, f32)> {
         .collect()
 }
 
+/// Mean of the bins of each band.
+fn means<'a>(edges: &'a [usize], power: &'a [f32]) -> impl Iterator<Item = f32> + 'a {
+    let mean = |w: &[usize]| power[w[0]..w[1]].iter().sum::<f32>() / (w[1] - w[0]) as f32;
+    edges.windows(2).map(mean)
+}
+
 impl Network {
     /// Levels of the bands against the running level, from place `at` on.
     fn look(&mut self, power: &[f32], at: usize) {
         let [least, most] = self.setup.range_db;
-        for (w, k) in self.edges.windows(2).zip(at..) {
-            let mean = power[w[0]..w[1]].iter().sum::<f32>() / (w[1] - w[0]) as f32;
+        for (mean, k) in means(&self.edges, power).zip(at..) {
             let level = (10.0 * (mean + 1e-20).log10() - self.level).clamp(least, most);
             self.seen[k] = (level - self.mean[k]) * self.scale[k];
+        }
+    }
+
+    /// How well the expected return fits the microphone in each band, from place `at` on: 1 when it is all there is,
+    /// about 0 when they have nothing in common.
+    fn compare(&mut self, heard: &Heard, at: usize) {
+        let sizes = means(&self.edges, heard.mic).zip(means(&self.edges, heard.back));
+        for (((m, b), same), k) in sizes.zip(means(&self.edges, heard.same)).zip(at..) {
+            let fit = same / ((m + NOTHING).sqrt() * (b + NOTHING).sqrt());
+            self.seen[k] = (fit - self.mean[k]) * self.scale[k];
         }
     }
 
@@ -390,12 +407,13 @@ impl Network {
 impl FrameGain for Network {
     /// `power` may have more bins than the network knows (a higher sample rate
     /// with a longer window); those get the gain of the highest band. A network
-    /// with two inputs takes this as "nothing is expected to return".
+    /// with more inputs takes this as "nothing is expected to return".
     fn gains(&mut self, power: &[f32], out: &mut [f32]) {
         self.start(power);
         let (bands, least) = (self.setup.bands, self.setup.range_db[0]);
         for k in bands..self.seen.len() {
-            self.seen[k] = (least - self.mean[k]) * self.scale[k];
+            let nothing = if k / bands == 2 { 0.0 } else { least };
+            self.seen[k] = (nothing - self.mean[k]) * self.scale[k];
         }
         self.think();
         self.spread_out(0, out);
@@ -409,21 +427,23 @@ impl FrameGain for Network {
 }
 
 impl PairGain for Network {
+    fn hears_all(&self) -> bool {
+        self.seen.len() > 2 * self.setup.bands
+    }
+
     /// A network with one input trusts no prediction.
-    fn gains_and_shares(
-        &mut self,
-        power: &[f32],
-        back: &[f32],
-        gains: &mut [f32],
-        shares: &mut [f32],
-    ) {
+    fn gains_and_shares(&mut self, heard: &Heard, gains: &mut [f32], shares: &mut [f32]) {
         if !self.hears_return() {
             shares.fill(0.0);
-            return self.gains(power, gains);
+            return self.gains(heard.mic, gains);
         }
         let bands = self.setup.bands;
-        self.start(power);
-        self.look(back, bands);
+        self.start(heard.mic);
+        self.look(heard.back, bands);
+        if self.hears_all() {
+            self.compare(heard, 2 * bands);
+            self.look(heard.sent, 3 * bands);
+        }
         self.think();
         self.spread_out(0, gains);
         self.spread_out(bands, shares);

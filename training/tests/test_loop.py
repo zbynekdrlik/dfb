@@ -36,7 +36,7 @@ def setting(bank, gain, delay, walk=0.0, shift=0.0):
 
 
 @pytest.mark.parametrize("walk", [0.0, 1.0])
-@pytest.mark.parametrize("inputs", [0, 1, 2])
+@pytest.mark.parametrize("inputs", [0, 1, 2, 4])
 @pytest.mark.parametrize(("cancel", "shift"), [("", 0.0), ("cancel", 0.0), ("guided", 0.0), ("guided", 3.0)])
 def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel, shift):
     rooms.make_bank(tmp_path / "bank.dfir", 2, seed=8)
@@ -68,8 +68,9 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel, shift)
         assert np.abs(got[k] - want).max() < 1e-6
 
 
+@pytest.mark.parametrize("inputs", [2, 4])
 @pytest.mark.parametrize("walk", [0.0, 1.0])
-def test_gpu_loop_equals_rust_loop_when_the_pa_plays_music(bench, tmp_path, walk):
+def test_gpu_loop_equals_rust_loop_when_the_pa_plays_music(bench, tmp_path, walk, inputs):
     """The canceller of the first loop hears what the PA plays, that of the second its own output."""
     rooms.make_bank(tmp_path / "bank.dfir", 2, seed=8)
     bank = rooms.read_bank(tmp_path / "bank.dfir")
@@ -80,7 +81,7 @@ def test_gpu_loop_equals_rust_loop_when_the_pa_plays_music(bench, tmp_path, walk
     gain, delay, after = [-4.0, -9.0], [200, 1111], [250, 0]
     fed = torch.tensor([1.0, 0.0])
     torch.manual_seed(2)
-    net = VoiceNet(16, 2)
+    net = VoiceNet(16, inputs)
     torch.nn.init.constant_(net.out.bias, 3.0)
     (tmp_path / "net.dfnn").write_bytes(export.pack(net, {}))
     loops = setting(bank, gain, delay, walk)
@@ -120,7 +121,7 @@ def test_a_microphone_far_from_the_loudspeakers_is_not_quiet_in_the_pa():
         loops.feed, loops.after = torch.ones(2), torch.zeros(2)
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(loop, "Canceller", Listener)
-            mic, _ = loop.run(
+            mic, *_ = loop.run(
                 x, loops, None, torch.full((2,), 0.9995), True, music=music, loud=torch.full((2,), loud)
             )
         return (mic - x).std(1), torch.cat(told, 1).std(1).tolist()
@@ -165,7 +166,7 @@ def test_a_prediction_that_makes_it_worse_starts_again_and_the_others_go_on():
     """No loop above comes to that point. The microphone may be carried elsewhere at once."""
     late = [torch.zeros(2, F.HOP)]
 
-    def lets_all_through(block, _):
+    def lets_all_through(block, *_):
         late.append(block)
         return late[-2]
 
@@ -192,7 +193,7 @@ def test_what_was_learned_of_a_hall_goes_on():
         """How much alike the expected and the real return are in the first quarter of a second, below 2 kHz. Above
         that a hand turns the return, and what was known of it is soon given up."""
         x = torch.randn(2, 4 * F.RATE, generator=random) * 0.01
-        mic, back = loop.run(x, where, None, torch.full((2,), 0.9995), halls=halls)
+        mic, back, _ = loop.run(x, where, None, torch.full((2,), 0.9995), halls=halls)
         real, expected = (torch.fft.rfft(s[:, : F.RATE // 4])[:, :500] for s in (mic - x, back))
         real, expected = (torch.view_as_real(s).flatten(1) for s in (real, expected))
         return torch.nn.functional.cosine_similarity(real, expected)
@@ -204,7 +205,7 @@ def test_what_was_learned_of_a_hall_goes_on():
 def test_a_loop_above_the_limit_howls_and_one_below_does_not():
     bank = np.stack([rooms.make_room(np.random.default_rng(4))] * 2).astype(np.float32)
     x = torch.randn(2, 96_000) * 1e-3
-    mic, _ = loop.run(x, setting(bank, [-3.0, 4.0], [500, 500]))
+    mic, *_ = loop.run(x, setting(bank, [-3.0, 4.0], [500, 500]))
     late = mic[:, -9600:].std(1)
     assert late[0] < 0.01 and late[1] > 0.1
 

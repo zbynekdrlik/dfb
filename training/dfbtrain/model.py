@@ -1,7 +1,8 @@
 """The network: a gain for each band, from the present and the past only.
 
 With two inputs it also hears what a canceller expects to return from the PA, and gives for each
-band the share of that prediction to take away before the gain.
+band the share of that prediction to take away before the gain. With four it hears besides how well
+that prediction fits the microphone, and what goes to the PA.
 """
 
 import torch
@@ -18,10 +19,13 @@ class VoiceNet(nn.Module):
         self.bands = F.Bands()
         self.register_buffer("mean", torch.full((wide,), -40.0))
         self.register_buffer("scale", torch.full((wide,), 1 / 20))
+        # How well the return fits is no level, it goes from -1 to 1.
+        fit = slice(2 * F.BANDS, 3 * F.BANDS)
+        self.mean[fit], self.scale[fit] = 0, 2
         self.into = nn.Linear(wide, hidden)
         self.first = nn.GRU(hidden, hidden, batch_first=True)
         self.second = nn.GRU(hidden, hidden, batch_first=True)
-        self.out = nn.Linear(2 * hidden, wide)
+        self.out = nn.Linear(2 * hidden, min(inputs, 2) * F.BANDS)
 
     def _gains(self, seen, a=None, b=None):
         x = torch.relu(self.into((seen - self.mean) * self.scale))
@@ -30,32 +34,36 @@ class VoiceNet(nn.Module):
         out = torch.sigmoid(self.out(torch.cat([one, two], -1)))
         return [self.bands.gains(o) for o in out.split(F.BANDS, -1)], a, b
 
-    def _look(self, power, back, level):
-        seen = F.network_input(self.bands, power, level)
-        if self.inputs == 1:
-            return seen
-        if back is None:
-            return torch.cat([seen, torch.full_like(seen, F.RANGE_DB[0])], -1)
-        return torch.cat([seen, F.network_input(self.bands, back, level)], -1)
+    def look(self, level, power, back=None, same=None, sent=None):
+        """The input itself, from what `features.looks` gives."""
+        seen = [F.network_input(self.bands, power, level)]
+        nothing = torch.full_like(seen[0], F.RANGE_DB[0])
+        if self.inputs > 1:
+            seen.append(nothing if back is None else F.network_input(self.bands, back, level))
+        if self.inputs > 2:
+            seen.append(torch.zeros_like(nothing) if back is None else F.fit(self.bands, same, power, back))
+            seen.append(nothing if back is None else F.network_input(self.bands, sent, level))
+        return torch.cat(seen, -1)
 
-    def forward(self, power, back=None):
-        """Gains for whole recordings: (batch, steps, bins) in and out. With two inputs also the
-        shares of the prediction, whose power is `back`."""
+    def forward(self, power, *more):
+        """Gains for whole recordings: (batch, steps, bins) in and out. With more inputs also the shares of the
+        prediction. They take what `features.looks` gives; the microphone alone means that nothing returns."""
         level = F.running_level(F.loudness(power))
-        out = self._gains(self._look(power, back, level))[0]
+        out = self._gains(self.look(level, power, *more))[0]
         return out[0] if self.inputs == 1 else tuple(out)
 
     @torch.no_grad()
-    def with_return(self):
-        """The same network with a second input it does not listen to yet."""
-        net = VoiceNet(self.hidden, 2).to(self.mean.device)
+    def with_return(self, inputs=2):
+        """The same network with more inputs, two or four, which it does not listen to yet."""
+        net = VoiceNet(self.hidden, inputs).to(self.mean.device)
         old, new = self.state_dict(), net.state_dict()
-        new["mean"][: F.BANDS], new["scale"][: F.BANDS] = old["mean"], old["scale"]
-        new["into.weight"].zero_()[:, : F.BANDS] = old["into.weight"]
+        heard, given = len(old["mean"]), len(old["out.bias"])
+        new["mean"][:heard], new["scale"][:heard] = old["mean"], old["scale"]
+        new["into.weight"].zero_()[:, :heard] = old["into.weight"]
         new["into.bias"].copy_(old["into.bias"])
-        new["out.weight"].zero_()[: F.BANDS] = old["out.weight"]
+        new["out.weight"].zero_()[:given] = old["out.weight"]
         # A small share: enough to learn from, too little to harm.
-        new["out.bias"].fill_(-3.0)[: F.BANDS] = old["out.bias"]
+        new["out.bias"].fill_(-3.0)[:given] = old["out.bias"]
         for name in old:
             if name.startswith(("first.", "second.")):
                 new[name].copy_(old[name])
@@ -89,10 +97,10 @@ class VoiceNet(nn.Module):
         zero = torch.zeros(1, batch, self.hidden, device=device)
         return torch.full((batch,), F.FLOOR_DB, device=device), zero, zero
 
-    def step(self, power, state, back=None):
-        """One step: (batch, bins) in and out, and the new state."""
+    def step(self, power, state, *more):
+        """One step of `forward`: (batch, bins) in and out, and the new state."""
         level, a, b = state
         level = F.next_level(level, F.loudness(power))
-        out, a, b = self._gains(self._look(power, back, level)[:, None], a, b)
+        out, a, b = self._gains(self.look(level, power, *more)[:, None], a, b)
         out = [o[:, 0] for o in out]
         return out[0] if self.inputs == 1 else tuple(out), (level, a, b)

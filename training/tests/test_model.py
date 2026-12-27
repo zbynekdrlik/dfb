@@ -90,6 +90,49 @@ def test_a_new_second_input_changes_nothing_at_first(net):
     assert again.inputs == 2 and torch.equal(again.out.weight, pair.out.weight)
 
 
+@pytest.mark.parametrize("before", [1, 2])
+def test_a_network_that_begins_to_hear_all_does_the_same_at_first_and_can_learn_more(net, before):
+    old = net if before == 1 else net.with_return()
+    whole = old.with_return(4)
+    looks = F.looks(WINDOW, *(F.spectra(sound(0.5, seed), WINDOW) for seed in (0, 1, 2)))
+    with torch.no_grad():
+        want = [old(looks[0])] if before == 1 else old(*looks[:2])
+        for got, w in zip(whole(*looks), want):
+            assert (got - w).abs().max() < 1e-6
+        # Step by step the same, with and without a prediction.
+        for given in (looks, looks[:1]):
+            all_, state = whole(*given), whole.start(1, "cpu")
+            for k in range(looks[0].shape[1]):
+                now, *more = (x[:, k] for x in given)
+                one, state = whole.step(now, state, *more)
+                for o, w in zip(one, all_):
+                    assert (o[0] - w[0, k]).abs().max() < 1e-4
+    sum(o.sum() for o in whole(*looks)).backward()
+    new = whole.into.weight.grad[:, before * F.BANDS :].reshape(net.hidden, -1, F.BANDS)
+    assert (new.abs().amax((0, 2)) > 0).all()
+    again, _ = export.unpack(export.pack(whole, {}))
+    assert again.inputs == 4 and torch.equal(again.out.weight, whole.out.weight)
+
+
+def test_the_fit_says_how_much_of_the_microphone_is_the_return():
+    bands = F.Bands()
+    n = F.RATE // 2 // F.HOP * F.HOP
+    x, y = torch.randn(2, 1, n, generator=torch.Generator().manual_seed(0)) * 0.05
+
+    def fit(mic, back):
+        power, wrong, same, _ = F.looks(WINDOW, *(F.spectra(s, WINDOW) for s in (mic, back, back)))
+        return F.fit(bands, same, power, wrong)[0, 20:100]
+
+    # Here and there a single frequency is as good as silent for a moment.
+    assert (fit(x, 0.1 * x) > 0.99).float().mean() > 0.99
+    assert (fit(x, -3 * x) < -0.99).float().mean() > 0.99
+    # As loud as each other, and nothing in common. A wide band knows it at once, a single frequency over time.
+    other = fit(x, y)
+    assert other[:, 1:100].mean(0).abs().mean() < 0.2 and other[:, -10:].abs().mean() < 0.35
+    # What nobody hears fits nothing.
+    assert fit(x, 1e-9 * x).abs().max() < 0.01 and fit(x, 0 * x).abs().max() == 0
+
+
 def test_a_wider_network_does_the_same_at_first_and_can_learn_more(net):
     pair = net.with_return()
     wide = pair.wider(2 * pair.hidden)

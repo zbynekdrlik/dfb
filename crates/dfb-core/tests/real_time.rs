@@ -1,6 +1,6 @@
 //! The audio thread: no allocation, and silence is not slower than sound.
 
-use dfb_core::{Canceller, Fault, FrameGain, HowlFilter, Network, PairGain, Stft};
+use dfb_core::{Canceller, Fault, FrameGain, Heard, HowlFilter, Network, PairGain, Stft};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -48,8 +48,8 @@ impl FrameGain for Leaky {
 }
 
 impl PairGain for Leaky {
-    fn gains_and_shares(&mut self, p: &[f32], _: &[f32], g: &mut [f32], s: &mut [f32]) {
-        self.gains(p, g);
+    fn gains_and_shares(&mut self, heard: &Heard, g: &mut [f32], s: &mut [f32]) {
+        self.gains(heard.mic, g);
         s.fill(0.7);
     }
 }
@@ -111,6 +111,18 @@ fn no_allocation_while_processing() {
         let pa = [if k == 100 { f32::NAN } else { 0.02 }; 64];
         c.heard_after(k);
         c.process_hop_with(&mut block, (k < 300).then_some(&pa));
+    }
+    assert_eq!(CALLS.with(Cell::get), before);
+}
+
+#[test]
+fn no_allocation_with_a_network_that_hears_all() {
+    let mut c = Canceller::load(include_bytes!("data/all.dfnn")).unwrap();
+    let before = CALLS.with(Cell::get);
+    for k in 0..200 {
+        let mut block = [if k == 100 { f32::NAN } else { 0.01 }; 64];
+        c.process_hop_with(&mut block, (k < 150).then_some(&[0.02; 64]));
+        assert!(block.iter().all(|v| v.is_finite()));
     }
     assert_eq!(CALLS.with(Cell::get), before);
 }

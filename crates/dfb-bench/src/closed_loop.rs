@@ -11,9 +11,10 @@ use crate::{
 /// [`HOP`] samples.
 pub trait Processor: Send {
     fn process(&mut self, block: &mut [f32]);
-    /// `back` is the return a canceller expects in this step. Whoever has no
-    /// opinion on it takes all of it away.
-    fn process_with(&mut self, block: &mut [f32], back: &[f32]) {
+    /// `back` is the return a canceller expects in this step, `sent` the newest
+    /// step it knows of what went to the PA. Whoever has no opinion on them
+    /// takes all of the return away.
+    fn process_with(&mut self, block: &mut [f32], back: &[f32], _sent: &[f32]) {
         for (b, r) in block.iter_mut().zip(back) {
             *b -= r;
         }
@@ -38,8 +39,8 @@ impl<P: Processor + ?Sized> Processor for Box<P> {
     fn process(&mut self, block: &mut [f32]) {
         (**self).process(block);
     }
-    fn process_with(&mut self, block: &mut [f32], back: &[f32]) {
-        (**self).process_with(block, back);
+    fn process_with(&mut self, block: &mut [f32], back: &[f32], sent: &[f32]) {
+        (**self).process_with(block, back, sent);
     }
     fn with_feed(&mut self, after: usize) -> bool {
         (**self).with_feed(after)

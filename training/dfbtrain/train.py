@@ -103,9 +103,9 @@ def calm(mic, target, music=0.0):
     return ((-20 - 10 * torch.log10(more + 1e-9)) / 10).clamp(0, 1)
 
 
-def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02, keeps=None):
+def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02, keeps=None, sent=None):
     """Difference of the compressed magnitudes. Lost voice counts `lost` times as much. `back` is the
-    expected return for a network that hears it.
+    expected return for a network that hears it, and `sent` what goes to the PA for one that hears that too.
 
     That difference asks for the right level everywhere, however quiet; it keeps the stage and the pauses
     as they are. Alone it counts a hiss that nobody hears more than a whistle with every word. So what the
@@ -121,7 +121,7 @@ def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02, keeps=No
         gains = net(F.power_of(heard, window))
     else:
         wrong = F.spectra(back, window)
-        gains, shares = net(F.power_of(heard, window), F.power_of(wrong, window))
+        gains, shares = net(*F.looks(window, heard, wrong, None if sent is None else F.spectra(sent, window)))
 
     def cost(rows):
         left = heard[rows] if shares is None else heard[rows] - shares[rows] * wrong[rows]
@@ -153,16 +153,17 @@ def learn(cost_of, signals, pieces=2):
 
 
 class Pool:
-    """Microphone signals, their targets and expected returns, in main memory as 16-bit numbers."""
+    """Microphone signals, their targets and expected returns, in main memory as 16-bit numbers. With `sent` also
+    what went to the PA, for a network that hears it."""
 
-    def __init__(self, size):
-        self.kept = torch.zeros(3, size, SAMPLES, dtype=torch.int16)
-        self.peaks = torch.zeros(3, size)
+    def __init__(self, size, sent=False):
+        self.kept = torch.zeros(3 + sent, size, SAMPLES, dtype=torch.int16)
+        self.peaks = torch.zeros(3 + sent, size)
         self.keeps = torch.ones(size)
         self.filled = self.next = 0
 
     def add(self, *signals, keeps=1.0):
-        """Microphone, target and return, and what `calm` says of each example. Each signal fills the 16 bits by
+        """Microphone, target, return and what was sent, and what `calm` says of each example. Each signal fills the 16 bits by
         itself: beside a howl a quiet stage would be rounded away, and silence would be taught."""
         size = self.kept.shape[1]
         where = (torch.arange(len(signals[0])) + self.next) % size
@@ -178,7 +179,7 @@ class Pool:
         pick = torch.randint(0, self.filled, (n,))
         peaks = self.peaks[:, pick]
         # A random level again: the network must not learn from it.
-        level = 10 ** ((torch.rand(n) * 40 - 40) / 20) / peaks.amax(0).clamp(min=1e-5)
+        level = 10 ** ((torch.rand(n) * 40 - 40) / 20) / peaks[:3].amax(0).clamp(min=1e-5)
         sizes = (peaks * level / 32767).to(device)[..., None]
         signals = [x[pick].to(device, non_blocking=True).float() * s for x, s in zip(self.kept, sizes)]
         return *signals, self.keeps[pick].to(device)
@@ -248,7 +249,7 @@ def in_known_halls(name, batch):
 
 
 def heard(batch, kind, net, halls=None):
-    """What the network hears in the loops of a batch: the microphone and the expected return. A
+    """What the network hears in the loops of a batch: the microphone, the expected return and what was sent. A
     network with one input gets the microphone without that return, and zeros."""
     stays = None
     if kind.canceller:
@@ -256,11 +257,11 @@ def heard(batch, kind, net, halls=None):
         slow, quick = math.log(1 - STAYS[1]), math.log(1 - STAYS[0])
         stays = 1 - torch.exp(torch.linspace(slow, quick, len(batch.source), device=batch.source.device))
     # Only a network that decides itself what to trust may teach the canceller.
-    pair = net.inputs == 2
+    pair = net.inputs > 1
     inside = net if kind.net else None
     music = {"music": batch.played, "loud": batch.loud()} if bool((batch.setting.feed > 0).any()) else {}
-    mic, back = loop.run(batch.source, batch.setting, inside, stays, guided=pair, halls=halls, **music)
-    return (mic, back) if pair else (mic - back, torch.zeros_like(back))
+    mic, back, sent = loop.run(batch.source, batch.setting, inside, stays, guided=pair, halls=halls, **music)
+    return (mic, back, sent) if pair else (mic - back, torch.zeros_like(back), sent)
 
 
 def kept_by_ear(batch, mic):
@@ -293,29 +294,30 @@ def fill(pool, material, net, n, *kinds, halls=None):
     batches = [material.batch(c, k.gain_db, k.sung, k.fed, f) for c, k, f in zip(counts, kinds, feeds) if c]
     if halls is None:
         b = batches[0] if len(batches) == 1 else mix.join(batches, order)
-        mic, back = heard(b, kinds[0], net)
+        mic, back, sent = heard(b, kinds[0], net)
     else:
         b = mix.join(batches, halls.order)
         # Twice the same examples would leave the loops too little of the card.
         del batches
         ends = torch.tensor([k.gain_db for c, k in zip(counts, kinds) for _ in range(c)])[halls.order]
         b = b.moved(halls.go_on(replace(b.setting), *ends.T))
-        mic, back = heard(b, kinds[0], net, halls)
-    pool.add(mic, b.source, back, keeps=kept_by_ear(b, mic))
+        mic, back, sent = heard(b, kinds[0], net, halls)
+    pool.add(mic, b.source, back, sent, keeps=kept_by_ear(b, mic))
 
 
 @torch.no_grad()
 def input_statistics(net, pool, window, device):
     seen = []
     for _ in range(8):
-        mic, _, back, _ = pool.draw(16, device)
-        power, wrong = (F.power_of(F.spectra(x, window), window) for x in (mic, back))
-        level = F.running_level(F.loudness(power))
-        parts = [F.network_input(net.bands, p, level) for p in (power, wrong)[: net.inputs]]
-        seen.append(torch.cat(parts, -1).flatten(0, 1))
+        mic, _, *more, _ = pool.draw(16, device)
+        looks = F.looks(window, *(F.spectra(x, window) for x in (mic, *more)))[: net.inputs]
+        seen.append(net.look(F.running_level(F.loudness(looks[0])), *looks).flatten(0, 1))
     seen = torch.cat(seen)
     net.mean.copy_(seen.mean(0))
-    net.scale.copy_(1 / seen.std(0).clamp(min=1))
+    # An even level tells nothing more when it is stretched. How well the return fits has no level.
+    least = torch.ones_like(net.scale)
+    least[2 * F.BANDS : 3 * F.BANDS] = 0.1
+    net.scale.copy_(1 / seen.std(0).clamp(min=least))
 
 
 def share_of_rate(progress):
@@ -357,7 +359,12 @@ def main(argv=None):
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--alone", action="store_true", help="no canceller in any loop")
     only.add_argument("--return", dest="pair", action="store_true", help="hears the expected return too")
+    ap.add_argument(
+        "--fit", action="store_true", help="with `--return`: and how well it fits, and what goes to the PA"
+    )
     args = ap.parse_args(argv)
+    if args.fit and not args.pair:
+        ap.error("`--fit` goes with `--return`")
     kinds = ALONE if args.alone else PAIR if args.pair else KINDS
     if args.pair:
         kinds = {name: replace(kind, fed=args.fed) for name, kind in kinds.items()}
@@ -381,20 +388,22 @@ def main(argv=None):
         own = args.own if part == "train" else None
         return Material(HOME / "voices" / part, banks, HOME / "stage" / part, device, seed, own)
 
-    def cost_of(net, mic, target, back, keeps):
-        return loss_of(net, mic, target, window, args.lost, back if args.pair else None, args.beside, keeps)
+    def cost_of(net, mic, target, back, *rest):
+        *sent, keeps = rest
+        given = back if args.pair else None
+        return loss_of(net, mic, target, window, args.lost, given, args.beside, keeps, *sent)
 
     material, checks = make("train", args.seed), make("valid", 1)
-    pool, held = Pool(args.pool), {}
+    held = {}
     halls = Halls(args.seed) if args.pair and args.inside == 0 and not args.new_halls else None
     for name, kind in kinds.items():
         held[name] = checks.batch(min(64, args.loops), kind.gain_db, fed=kind.fed)
-    net, before = (
-        export.unpack(args.init.read_bytes()) if args.init else (VoiceNet(args.hidden, 1 + args.pair), {})
-    )
+    inputs = 4 if args.fit else 1 + args.pair
+    net, before = export.unpack(args.init.read_bytes()) if args.init else (VoiceNet(args.hidden, inputs), {})
     ours = args.own or MARK in before.get("data", "")
-    if args.pair and net.inputs == 1:
-        net = net.with_return()
+    if net.inputs < inputs:
+        net = net.with_return(inputs)
+    pool = Pool(args.pool, sent=net.inputs > 2)
     if args.hidden > net.hidden:
         net = net.wider(args.hidden)
     net.to(device)
@@ -461,8 +470,8 @@ def main(argv=None):
                 checked = (one for name, b in held.items() for one in in_known_halls(name, b))
             with torch.no_grad():
                 for name, b, again in checked:
-                    mic, back = heard(b, kinds[name], steady, again)
-                    signals = (mic, b.source, back, kept_by_ear(b, mic))
+                    mic, back, sent = heard(b, kinds[name], steady, again)
+                    signals = (mic, b.source, back, *([sent] if net.inputs > 2 else []), kept_by_ear(b, mic))
                     parts = zip(*(x.split(32) for x in signals))
                     values = [cost_of(steady, *part).item() for part in parts]
                     row[f"{name} known" if name in row else name] = round(sum(values) / len(values), 5)

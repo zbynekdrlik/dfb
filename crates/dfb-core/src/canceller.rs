@@ -653,7 +653,8 @@ impl<G: PairGain> Canceller<G> {
             block.fill(0.0);
         }
         self.expect(block);
-        let fault = self.stft.process_hop_with(block, &self.back);
+        let newest = &self.sent[self.sent.len() - hop..];
+        let fault = self.stft.process_hop_with(block, &self.back, newest);
         if fault == Fault::Gain {
             let late = &self.mic[self.mic.len() - 2 * hop..];
             (block.iter_mut().zip(late)).for_each(|(b, m)| *b = self.fallback * m);
@@ -783,7 +784,7 @@ impl<G: PairGain> Canceller<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FrameGain;
+    use crate::{FrameGain, Heard};
 
     fn power(x: &[f32]) -> f32 {
         dot(x, x)
@@ -795,7 +796,7 @@ mod tests {
         fn reset(&mut self) {}
     }
     impl PairGain for Unused {
-        fn gains_and_shares(&mut self, _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32]) {}
+        fn gains_and_shares(&mut self, _: &Heard, _: &mut [f32], _: &mut [f32]) {}
     }
 
     fn noise(len: usize, mut s: u32) -> Vec<f32> {
@@ -1220,7 +1221,7 @@ mod tests {
         fn reset(&mut self) {}
     }
     impl PairGain for Trusting {
-        fn gains_and_shares(&mut self, _: &[f32], _: &[f32], g: &mut [f32], s: &mut [f32]) {
+        fn gains_and_shares(&mut self, _: &Heard, g: &mut [f32], s: &mut [f32]) {
             g.fill(1.0);
             s.fill(1.0);
         }
@@ -1233,7 +1234,7 @@ mod tests {
         fn reset(&mut self) {}
     }
     impl PairGain for Takes {
-        fn gains_and_shares(&mut self, _: &[f32], _: &[f32], g: &mut [f32], s: &mut [f32]) {
+        fn gains_and_shares(&mut self, _: &Heard, g: &mut [f32], s: &mut [f32]) {
             g.fill(self.0);
             s.fill(0.0);
         }

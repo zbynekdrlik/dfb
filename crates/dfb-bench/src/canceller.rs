@@ -287,7 +287,7 @@ impl<P: Processor> Processor for Canceller<P> {
             back.fill(0.0);
         }
         push(&mut self.clean, &less(block, &back));
-        self.inner.process_with(block, &back);
+        self.inner.process_with(block, &back, &self.sent[newest..]);
         push(&mut self.kept, block);
         if self.guided {
             // The prediction of the step before against what `inner` took away

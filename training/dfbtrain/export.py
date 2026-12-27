@@ -71,15 +71,18 @@ def fixture(folder):
     (folder / "sound.f32").write_bytes(x[0].numpy().astype("<f4").tobytes())
     (folder / "gains.f32").write_bytes(gains[::10].numpy().astype("<f4").tobytes())
 
-    # The same with a second input: the sound itself, later and quieter.
-    pair = VoiceNet(16, 2)
+    # The same with a second input, the sound itself, later and quieter, and with all four: what goes to the PA is
+    # the sound itself, louder.
     back = torch.nn.functional.pad(x, (500, 0))[:, :n] * 0.3
-    with torch.no_grad():
-        both = pair(*(F.power_of(F.spectra(s, window), window) for s in (x, back)))
-    (folder / "pair.dfnn").write_bytes(pack(pair, {"note": "random weights for the parity test"}))
     (folder / "back.f32").write_bytes(back[0].numpy().astype("<f4").tobytes())
-    for name, values in zip(("pair-gains", "pair-shares"), both):
-        (folder / f"{name}.f32").write_bytes(values[0, ::10].numpy().astype("<f4").tobytes())
+    for name, inputs, given in (("pair", 2, (x, back)), ("all", 4, (x, back, 4 * x))):
+        more = VoiceNet(16, inputs)
+        with torch.no_grad():
+            both = more(*F.looks(window, *(F.spectra(s, window) for s in given)))
+        (folder / f"{name}.dfnn").write_bytes(pack(more, {"note": "random weights for the parity test"}))
+        for what, values in zip(("gains", "shares"), both):
+            data = values[0, ::10].numpy().astype("<f4").tobytes()
+            (folder / f"{name}-{what}.f32").write_bytes(data)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 //! The network in Rust does what the one in Python was trained to do.
 //! The files in `data` come from `python -m dfbtrain.export <folder>`.
 
-use dfb_core::{Fault, FrameGain, Network, PairGain, Stft};
+use dfb_core::{Fault, FrameGain, Heard, Network, PairGain, Stft};
 
 const WEIGHTS: &[u8] = include_bytes!("data/small.dfnn");
 
@@ -63,28 +63,45 @@ impl FrameGain for PairSpy {
 }
 
 impl PairGain for PairSpy {
-    fn gains_and_shares(&mut self, p: &[f32], b: &[f32], g: &mut [f32], s: &mut [f32]) {
-        self.0.gains_and_shares(p, b, g, s);
+    fn hears_all(&self) -> bool {
+        self.0.hears_all()
+    }
+    fn gains_and_shares(&mut self, heard: &Heard, g: &mut [f32], s: &mut [f32]) {
+        self.0.gains_and_shares(heard, g, s);
         self.1.push((g.to_vec(), s.to_vec()));
     }
 }
 
 #[test]
 fn rust_equals_python_with_the_expected_return() {
-    let sound = numbers(include_bytes!("data/sound.f32"));
-    let back = numbers(include_bytes!("data/back.f32"));
     let gains = numbers(include_bytes!("data/pair-gains.f32"));
     let shares = numbers(include_bytes!("data/pair-shares.f32"));
     let net = Network::load(include_bytes!("data/pair.dfnn")).unwrap();
-    assert!(net.hears_return());
+    assert!(net.hears_return() && !net.hears_all());
+    same_as_python(net, &gains, &shares, 1e-3);
+}
+
+#[test]
+fn rust_equals_python_with_the_fit_and_the_pa() {
+    let gains = numbers(include_bytes!("data/all-gains.f32"));
+    let shares = numbers(include_bytes!("data/all-shares.f32"));
+    let net = Network::load(include_bytes!("data/all.dfnn")).unwrap();
+    assert!(net.hears_return() && net.hears_all());
+    // Twice as many weights, each rounded to a byte.
+    same_as_python(net, &gains, &shares, 2e-3);
+}
+
+/// `gains` and `shares` are those of every tenth step, `apart` how far one may be from ours.
+fn same_as_python(net: Network, gains: &[f32], shares: &[f32], apart: f32) {
+    let sound = numbers(include_bytes!("data/sound.f32"));
+    let back = numbers(include_bytes!("data/back.f32"));
     let mut stft = Stft::new(1024, 64, PairSpy(net, Vec::new()));
-    for (block, back) in sound
-        .as_chunks::<64>()
-        .0
-        .iter()
-        .zip(back.as_chunks::<64>().0)
-    {
-        assert_eq!(stft.process_hop_with(&mut block.clone(), back), Fault::None);
+    let backs = back.as_chunks::<64>().0;
+    for (block, back) in sound.as_chunks::<64>().0.iter().zip(backs) {
+        // Four times as loud goes to the PA.
+        let sent = block.map(|v| 4.0 * v);
+        let fault = stft.process_hop_with(&mut block.clone(), back, &sent);
+        assert_eq!(fault, Fault::None);
     }
     let wanted = gains
         .as_chunks::<513>()
@@ -95,7 +112,7 @@ fn rust_equals_python_with_the_expected_return() {
         let (g, s) = &stft.gain().1[k * 10];
         for (got, want) in g.iter().zip(want_g).chain(s.iter().zip(want_s)) {
             assert!(
-                (got - want).abs() < 1e-3,
+                (got - want).abs() < apart,
                 "step {}: {got} instead of {want}",
                 k * 10
             );

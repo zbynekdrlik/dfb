@@ -26,6 +26,8 @@ PAUSE_DB = 25.0
 #: Bins 2 to 170: about 100 Hz to 8 kHz.
 VOICE_BINS = (2, 171)
 RANGE_DB = (-80.0, 30.0)
+#: Power in a band below which nothing is compared, -120 dB.
+NOTHING = 1e-12
 
 
 def band_edges():
@@ -113,6 +115,24 @@ def spectra(x, window):
 def power_of(spectrum, window):
     """A full-scale tone has the power 1 in its bin."""
     return (spectrum.real**2 + spectrum.imag**2) * (2 / window.sum()) ** 2
+
+
+def looks(window, mic, back, sent=None):
+    """What a network with more than one input takes, from the spectra of the microphone, the expected return and,
+    for one that hears it, what goes to the PA: the power of each, and before the last how much of the first two is
+    the same sound, as a power too."""
+    out = [power_of(mic, window), power_of(back, window)]
+    if sent is None:
+        return out
+    same = (mic.real * back.real + mic.imag * back.imag) * (2 / window.sum()) ** 2
+    return [*out, same, power_of(sent, window)]
+
+
+def fit(bands, same, power, back):
+    """How well the expected return fits the microphone in each band: 1 when it is all there is, about 0 when they
+    have nothing in common, -1 when it stands on its head. Of what is quieter than NOTHING nobody can tell."""
+    sizes = [(p @ bands.down + NOTHING).sqrt() for p in (power, back)]
+    return (same @ bands.down) / (sizes[0] * sizes[1])
 
 
 def network_input(bands, power, level):

@@ -191,7 +191,7 @@ class Canceller:
             self._got_worse(block, block, block - self.back)
         expected = self.back
         self.clean = torch.cat([self.clean[:, F.HOP :], block - expected], 1)
-        out = self.inner(block, expected)
+        out = self.inner(block, expected, self.sent[:, -F.HOP :])
         self.kept = torch.cat([self.kept[:, F.HOP :], out], 1)
         if self.guided:
             # The prediction of the step before against what `inner` took away of it. Not against the

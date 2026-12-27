@@ -104,7 +104,7 @@ def test_music_that_the_canceller_hears_in_the_pa_is_a_return(material, band_onl
     late = slice(mix.SAMPLES // 2, None)
     stays = b.source[:, late].any(1)
     assert not stays[plays & fed].any() and stays[plays & ~fed].all()
-    mic, back = train.heard(b, train.PAIR["both"], VoiceNet(8, 2))
+    mic, back, _ = train.heard(b, train.PAIR["both"], VoiceNet(8, 2))
     added = (mic - b.source)[:, late].std(1) / b.played[:, late].std(1)
     assert ((added > 0.7) & (added < 1.4))[plays & fed].all(), added[plays & fed]
     assert (added < 0.4)[plays & ~fed].all(), added[plays & ~fed]
@@ -414,7 +414,7 @@ def test_it_is_known_how_loud_the_music_is_in_every_microphone(material, monkeyp
     b.setting.channel_db[:] = float("nan")
     b.source[:] = 0
     monkeypatch.setattr(train, "calm", lambda mic, target, music: music)
-    mic, _ = loop.run(b.source, b.setting, music=b.played, loud=b.loud())
+    mic, *_ = loop.run(b.source, b.setting, music=b.played, loud=b.loud())
     wrong = 10 * torch.log10(train.kept_by_ear(b, mic) / (mic**2).mean(1))
     assert wrong.abs().max() < 0.7, wrong
 
@@ -455,7 +455,7 @@ def test_a_network_that_hears_the_return_learns_what_it_will_meet(material):
     assert all(kind.canceller and kind.net for kind in train.PAIR.values())
     assert sum(kind.share for kind in train.PAIR.values()) == pytest.approx(1)
     b = material.batch(4, train.PAIR["apart"].gain_db)
-    mic, _ = train.heard(b, train.PAIR["apart"], VoiceNet(8, 2))
+    mic, *_ = train.heard(b, train.PAIR["apart"], VoiceNet(8, 2))
     added = (mic - b.source).std(1) / b.source.std(1)
     assert (added < 0.1).all(), added
 
@@ -709,6 +709,45 @@ def test_the_rate_goes_up_and_then_down():
     assert share[0] == pytest.approx(0.04) and share[100] == pytest.approx(0, abs=1e-9)
     assert max(share) == pytest.approx(share[5]) == 1
     assert share[5:] == sorted(share[5:], reverse=True)
+
+
+def test_pool_keeps_what_goes_to_the_pa_for_a_network_that_hears_it():
+    """A PA far louder than the microphone must not make the microphone quieter in the training."""
+    pool = train.Pool(1, sent=True)
+    x = torch.randn(4, 1, mix.SAMPLES) * torch.tensor([1, 0.5, 0.2, 50])[:, None, None] * 1e-3
+    pool.add(*x)
+    loudest = []
+    for _ in range(40):
+        mic, _, _, sent, _ = pool.draw(1, torch.device("cpu"))
+        assert sent.std() / mic.std() == pytest.approx(50, rel=0.05)
+        loudest.append(mic.abs().max().item())
+    assert 0.3 < max(loudest) <= 1.001 and min(loudest) > 0.009
+
+
+def test_a_network_learns_from_the_fit_whether_the_return_is_there():
+    """The same loudness of microphone and prediction every time: only the fit tells one from the other."""
+    window = torch.tensor(F.windows()[0], dtype=torch.float32)
+    one, other = torch.randn(2, 8, 12_000, generator=torch.Generator().manual_seed(0)) * 0.05
+    there = torch.arange(8) % 2 == 0
+    # Nothing but the return in half of them, nothing but a voice in the others.
+    voice = torch.where(there[:, None], 0.03 * other, one)
+    back = torch.where(there[:, None], one, other)
+    apart = {}
+    for inputs in (2, 4):
+        torch.manual_seed(0)
+        net, sent = VoiceNet(16, inputs), one if inputs == 4 else None
+        optimiser = torch.optim.AdamW(net.parameters(), 1e-2)
+        for _ in range(60):
+            loss = train.loss_of(net, one, voice, window, back=back, sent=sent)
+            optimiser.zero_grad()
+            loss.backward()
+            optimiser.step()
+        with torch.no_grad():
+            given = [F.spectra(x, window) for x in (one, back, one)][: 3 if inputs == 4 else 2]
+            shares = net(*F.looks(window, *given))[1][:, 100:]
+        apart[inputs] = (shares[there].mean() - shares[~there].mean()).item()
+    # Whoever hears only the loudness cannot know, and treats both alike.
+    assert abs(apart[2]) < 0.1 and apart[4] > 0.6
 
 
 def test_a_network_learns_which_prediction_to_trust():

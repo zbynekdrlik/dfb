@@ -31,7 +31,7 @@ def test_a_training_that_goes_on_fills_its_pool_with_what_it_has_learned(home, m
 
     def heard(batch, kind, net, halls=None):
         seen.append({name: value.clone() for name, value in net.state_dict().items()})
-        return batch.source, torch.zeros_like(batch.source)
+        return batch.source, *torch.zeros(2, *batch.source.shape)
 
     monkeypatch.setattr(train, "heard", heard)
     run = ["a", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8"]
@@ -152,3 +152,22 @@ def test_a_step_in_two_halves_learns_the_same_as_in_one(n):
     (whole, slopes), (halves, same) = found
     assert halves == pytest.approx(whole, rel=1e-5) and slopes.abs().max() > 0
     assert (same - slopes).abs().max() < 1e-4 * slopes.abs().max()
+
+
+def test_a_training_goes_on_with_a_network_that_begins_to_hear_all(home):
+    """From weights with two inputs to four, through every part of a training: loops, pool, steps, checks, file."""
+    run = ["--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8", "--steps", "1"]
+    run += ["--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu"]
+    train.main(["two", *run])
+    weights = home / "runs" / "two" / "last.dfnn"
+    assert export.unpack(weights.read_bytes())[0].inputs == 2
+    train.main(["four", *run, "--fit", "--init", str(weights)])
+    net, _ = export.unpack((home / "runs" / "four" / "last.dfnn").read_bytes())
+    assert net.inputs == 4
+    # One that hears all from the beginning finds out how its input is spread.
+    train.main(["new", *run, "--fit"])
+    net, _ = export.unpack((home / "runs" / "new" / "last.dfnn").read_bytes())
+    fit = slice(2 * F.BANDS, 3 * F.BANDS)
+    assert net.mean[fit].abs().max() < 1 and net.scale[fit].min() > 1
+    with pytest.raises(SystemExit):
+        train.main(["alone", *run[:2], "--fit"])
