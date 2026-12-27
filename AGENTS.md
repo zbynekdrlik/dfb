@@ -40,6 +40,8 @@ cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
 #   the hall was heard for 16 s before, which is how a microphone lives; without it, it was just switched on.
 #   `--before <folder>` takes those 16 s from there: a singer in a hall known from speech
 #   `--moving` walks while it is measured. `listen --known 2` writes the sound of a case
+#   `--hand 3` holds the microphone in a hand that moves by 3 cm, as a preacher's does (1 to 3). Only there the high
+#   tones whistle as they do in the hall. Each case says how loud and how high the loudest tone beside the words is
 # `clean ... --known 2 --band ~/data/dfb/bench/band --before-music --feed`: the PA plays music as well, 10 dB below
 #   the voice (`--music`), alone before the first word and then under it, and the canceller hears what the PA plays.
 #   `--stage 1.5` lets the same music also come straight from the stage, 1.5 m away
@@ -67,6 +69,7 @@ cargo run --release -p dfb-bench -- harm --processor live:<weights> ~/data/dfb/b
 - **A training is judged at its end.** The rate falls to zero only with the last step; halfway its weights are worse, and that once looked as if longer were worse. The mean of several steps is better than each of them.
 - `useful` says when the loop runs away, no more. At that level it whistles long since, so it is never given as the gain.
 - `left in the pauses` is what still rings on while nobody speaks, against the voice. A gain counts only as far as the pauses stay quiet; `useful` alone hides a quiet ringing.
+- The canceller gives up what it knows of the way the quicker the higher the tone, from 2 kHz on (`TURNS`): a hand turns the phase of a short wave. More of it, or some lower down, follows the hand better, but then a howl that had begun lasts for seconds. The same numbers stand in `dfb-core`, in the benchmark's own canceller and in `training/dfbtrain/canceller.py`.
 - The shift of the output is a setting of each microphone in hertz, 0 is off. How much of it singing bears is for the owner's ears, not for a number.
 - **No training on dev1**, not even a short one (owner, 23.12.2026). Twice within a day its graphics card fell off the bus during our training and the whole machine had to be restarted, with everybody's work on it. Tests and the benchmark on the processor may run there.
 - On dev2 a training runs only inside a pause that the project using its card has confirmed, the short test included, and with an end (`--minutes`).
