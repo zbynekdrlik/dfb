@@ -91,9 +91,12 @@ class Batch:
         fed = setting.feed > 0
         first = setting.after.clamp(max=210)
         late = (first + self.near * (setting.after - first)).long()
-        at = torch.arange(self.played.shape[1], device=self.played.device)[None] - late[:, None]
-        stage = self.played.gather(1, at.clamp(min=0)) * (at >= 0) * (fed * self.straight)[:, None]
-        return stage + through(self.played * ~fed[:, None], setting.rooms[:, 0])
+        out = through(self.played * ~fed[:, None], setting.rooms[:, 0])
+        # A few at a time: the places of all samples need more of the card than the samples.
+        for rows in (fed & (self.straight > 0)).nonzero()[:, 0].split(32):
+            at = torch.arange(out.shape[1], device=out.device)[None] - late[rows, None]
+            out[rows] = self.played[rows].gather(1, at.clamp(min=0)) * (at >= 0) * self.straight[rows, None]
+        return out
 
     def moved(self, setting):
         """The same sounds in the loops of `setting`: what the loudspeakers play comes through its halls."""
@@ -106,6 +109,19 @@ class Batch:
         here, there = self.setting.rooms.unbind(1)
         halfway = here + 0.5 * self.setting.walk[:, None] * (there - here)
         return loudness(self.played * (self.setting.feed > 0)[:, None], halfway)
+
+    def music(self):
+        """How loud the PA's music is in the microphone where the canceller hears it, as a power: the mean of the
+        way it walks."""
+        walk, out = self.setting.walk, torch.zeros_like(self.near)
+        played = self.played * self.loud()[:, None]
+        for rows in played.any(1).nonzero()[:, 0].split(32):
+            here, there = (heard_in(played[rows], self.setting.rooms[rows, k]) for k in (0, 1))
+            goes = there - here
+            # From the one place to the other: here + s * goes, s from nothing to `walk`.
+            parts = [(a * b).mean(1) for a, b in ((here, here), (here, goes), (goes, goes))]
+            out[rows] = parts[0] + walk[rows] * parts[1] + walk[rows] ** 2 / 3 * parts[2]
+        return out * 10 ** (self.setting.reach_db() / 10)
 
 
 def rolled(batch):
@@ -231,13 +247,17 @@ class Behind:
         return wet[:, : voice.shape[1]] * 10 ** (self.uniform(n, -22, -6)[:, None] / 20)
 
 
+def heard_in(x, halls):
+    size = x.shape[1] + halls.shape[1]
+    wet = torch.fft.rfft(x, size) * torch.fft.rfft(halls, size)
+    return torch.fft.irfft(wet, size)[:, : x.shape[1]]
+
+
 def _in_halls(x, halls):
     """Each sound through its hall, and how much louder it has to be to come out as loud as before. A few at a
     time, and no silence: beside a training there is little room on a card."""
-    size = x.shape[1] + halls.shape[1]
     for rows in x.any(1).nonzero()[:, 0].split(32) if x.any() else ():
-        wet = torch.fft.rfft(x[rows], size) * torch.fft.rfft(halls[rows], size)
-        wet = torch.fft.irfft(wet, size)[:, : x.shape[1]]
+        wet = heard_in(x[rows], halls[rows])
         yield rows, wet, x[rows].std(1) / wet.std(1).clamp(min=1e-9)
 
 
@@ -333,17 +353,20 @@ class Material:
             out[two] += self.behind.draw(count)
         return out / out.std(-1, keepdim=True).clamp(min=1e-6)
 
-    def batch(self, n, gain_db, sung=None, fed=0.0):
+    def batch(self, n, gain_db, sung=None, fed=0.0, feed=None):
         """`n` examples whose loop gain ends between the two values of `gain_db`. In a share `fed` of them the
-        canceller hears all that the PA plays."""
+        canceller hears all that the PA plays. `feed` (n): how loud, for those that will go on in a loop where that
+        is known already, else NaN."""
         voice = torch.tensor(np.stack([self._voice(sung) for _ in range(n)]), device=self.device)
         loud = (voice**2).mean(1).sqrt()
         level = self.behind.uniform(n, -55, -20)
-        voice = voice / loud.clamp(min=1e-6)[:, None] * 10 ** (level / 20)[:, None]
+        # A take in which somebody only breathes once is none.
+        voice = voice * (loud > 1e-4)[:, None] / loud.clamp(min=1e-4)[:, None] * 10 ** (level / 20)[:, None]
         chosen = self.rng.integers(0, len(self.rooms), n)
         halls = torch.tensor(np.stack([self.rooms[k] for k in chosen]), device=self.device)
         delay = self.behind.uniform(n, 192, 1200).long()
-        feed = 10 ** (self.behind.uniform(n, *FEED_DB) / 20) * (self.behind.uniform(n, 0, 1) < fed)
+        own = 10 ** (self.behind.uniform(n, *FEED_DB) / 20) * (self.behind.uniform(n, 0, 1) < fed)
+        feed = own if feed is None else torch.where(feed.isnan(), own, feed)
         sooner = self.behind.uniform(n, *SOONER) * F.RATE
         after = (delay + first_sound(halls) - sooner).clamp(min=0)
         behind = self.behind.draw(n)

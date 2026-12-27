@@ -182,7 +182,15 @@ class Halls:
 
     def __init__(self, seed=0, share=None):
         self.dice, self.share = torch.Generator().manual_seed(seed), share or GOES_ON
-        self.order = self.setting = self.learned = None
+        self.order = self.setting = self.learned = self.same = None
+
+    def feeds(self, n):
+        """Decides which of `n` loops go on, and says how loud the canceller hears the PA in them; NaN for the
+        others. The examples are drawn with that: what a PA plays hangs on it."""
+        self.same = torch.rand(n, generator=self.dice) < self.share
+        if self.setting is None or self.learned is None:
+            return None
+        return torch.where(self.same, self.setting.feed, float("nan"))
 
     def go_on(self, new, lowest, highest):
         """`new` with the halls of the loops that go on in place of its own. `lowest` and `highest`
@@ -195,8 +203,10 @@ class Halls:
         return new
 
     def _take_over(self, old, new, lowest, highest):
-        n = len(new.delay)
-        same = torch.rand(n, generator=self.dice) < self.share
+        n, same = len(new.delay), self.same
+        if same is None:
+            same = torch.rand(n, generator=self.dice) < self.share
+        self.same = None
         # Where the microphone came to, and as the other place the one it came from.
         walk = old.walk[:, None]
         here, there = old.rooms[:, 0], old.rooms[:, 1]
@@ -246,8 +256,7 @@ def heard(batch, kind, net, halls=None):
 
 def kept_by_ear(batch, mic):
     """`calm` for the loops of a batch."""
-    music = (batch.played**2).mean(1) * (batch.setting.feed > 0) * 10 ** (batch.setting.reach_db() / 10)
-    return calm(mic, batch.source, music)
+    return calm(mic, batch.source, batch.music())
 
 
 def fill(pool, material, net, n, *kinds, halls=None):
@@ -263,15 +272,20 @@ def fill(pool, material, net, n, *kinds, halls=None):
     # Every new size of a transform takes its tables from the card itself, past what PyTorch keeps for
     # later. After hours of steps PyTorch keeps all of the card, so it gives back what it does not use.
     torch.cuda.empty_cache()
-    batches = [material.batch(c, k.gain_db, k.sung, k.fed) for c, k in zip(counts, kinds) if c]
     # The place in a batch decides how quickly the canceller of a loop forgets.
     order = torch.randperm(n)
+    feeds = [None] * len(kinds)
+    if halls is not None:
+        # A loop that goes on keeps its place, and with it how quickly it forgets.
+        halls.order = order if halls.order is None else halls.order
+        known = halls.feeds(n)
+        if known is not None:
+            feeds = known[halls.order.argsort()].to(material.device).split(counts)
+    batches = [material.batch(c, k.gain_db, k.sung, k.fed, f) for c, k, f in zip(counts, kinds, feeds) if c]
     if halls is None:
         b = batches[0] if len(batches) == 1 else mix.join(batches, order)
         mic, back = heard(b, kinds[0], net)
     else:
-        # A loop that goes on keeps its place, and with it how quickly it forgets.
-        halls.order = order if halls.order is None else halls.order
         b = mix.join(batches, halls.order)
         # Twice the same examples would leave the loops too little of the card.
         del batches
