@@ -144,6 +144,38 @@ def test_a_silent_microphone_always_hears_something_that_stays(material, monkeyp
     assert (level > -14).all(), level
 
 
+@pytest.mark.parametrize("fed", [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)])
+def test_what_stays_is_right_for_the_loop_that_goes_on(material, monkeypatch, fed):
+    """A new example takes over the hall, the feed and the way of a loop before. What was drawn for its own left
+    silent microphones with nothing to keep, a thousand times as dear as all others, and sounds of the stage that
+    came later than the PA."""
+    monkeypatch.setattr(mix, "THROUGH_HALL", 1.0)
+    monkeypatch.setattr(mix, "OTHERS", 0.0)
+    monkeypatch.setattr(material, "_voice", lambda sung=None: np.zeros(mix.SAMPLES, np.float32))
+
+    def click(n):
+        x = torch.zeros(n, mix.SAMPLES)
+        x[:, F.RATE] = mix.SAMPLES**0.5
+        return x
+
+    monkeypatch.setattr(material.behind, "draw", click)
+    before, now = (material.batch(24, (-30.0, -20.0), fed=share) for share in fed)
+    before.setting.after[:12] = 100.0
+    halls = train.Halls(share=1.0)
+    end = before.setting.gain_db[:, 1]
+    halls.go_on(before.setting, end, end)
+    halls.learned = [torch.zeros(24, 1) for _ in range(3)]
+    b = now.moved(halls.go_on(replace(now.setting), end, end))
+    assert b.setting.after.equal(before.setting.after)
+    level = 20 * torch.log10(b.source.std(1) / b.played.std(1))
+    assert (level > -14).all(), level
+    if fed[0]:
+        late = b.source.abs().argmax(1) - F.RATE
+        assert (late <= b.setting.after).all() and (late[12:] >= 209).all(), late
+    else:
+        assert (in_its_hall(b) > 0.999).all()
+
+
 def test_the_pa_also_plays_other_voices_and_more_than_one_instrument(material, monkeypatch):
     drawn = []
     draw = material.behind.draw

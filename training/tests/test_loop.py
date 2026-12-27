@@ -101,6 +101,38 @@ def test_gpu_loop_equals_rust_loop_when_the_pa_plays_music(bench, tmp_path, walk
         assert np.abs(got[k] - want).max() < 1e-5, k
 
 
+def test_a_microphone_far_from_the_loudspeakers_is_not_quiet_in_the_pa():
+    """Little comes back then, of the music too. But the PA plays the voice as loud as always, and that is where a
+    canceller finds a return in a held note that is none."""
+    bank = np.stack([rooms.make_room(np.random.default_rng(4))] * 2).astype(np.float32)
+    x = torch.randn(2, 24_000, generator=torch.manual_seed(0)) * 0.01
+    music = torch.randn(2, 24_000, generator=torch.manual_seed(1)) * 0.01
+    told = []
+
+    class Listener(Canceller):
+        def hear_pa(self, pa):
+            told.append(pa)
+            super().hear_pa(pa)
+
+    def heard(gain, loud):
+        told.clear()
+        loops = setting(bank, gain, [500, 500])
+        loops.feed, loops.after = torch.ones(2), torch.zeros(2)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(loop, "Canceller", Listener)
+            mic, _ = loop.run(
+                x, loops, None, torch.full((2,), 0.9995), True, music=music, loud=torch.full((2,), loud)
+            )
+        return (mic - x).std(1), torch.cat(told, 1).std(1).tolist()
+
+    back, pa = heard([-14.0, -44.0], 0.0)
+    assert pa[1] == pytest.approx(pa[0], rel=0.05)
+    assert 20 * torch.log10(back[0] / back[1]).item() == pytest.approx(30, abs=0.5)
+    back, pa = heard([-14.0, -44.0], 1.0)
+    assert pa[1] == pytest.approx(pa[0], rel=0.05)
+    assert 20 * torch.log10(back[0] / back[1]).item() == pytest.approx(30, abs=0.5)
+
+
 def test_a_microphone_that_hears_nothing_of_the_pa_teaches_nothing():
     """The PA plays on when a microphone is turned down. From that it would learn that the hall has gone silent."""
     random = torch.manual_seed(0)
