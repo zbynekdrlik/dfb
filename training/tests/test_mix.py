@@ -350,6 +350,11 @@ def test_the_music_comes_through_the_hall_the_loop_goes_on_in(only_clicks, monke
         assert (in_its_hall(b) > 0.999).all(), in_its_hall(b)
 
 
+def hearing_the_pa():
+    """The canceller hears the music of the PA in most loops, as `--fed 0.6` asks for."""
+    return [replace(kind, fed=0.6) for kind in train.PAIR.values()]
+
+
 def test_a_loop_that_goes_on_keeps_the_sound_of_its_pa(only_clicks, monkeypatch):
     """What is learned from the one is no way from the other."""
     seen, halls = [], train.Halls()
@@ -361,7 +366,7 @@ def test_a_loop_that_goes_on_keeps_the_sound_of_its_pa(only_clicks, monkeypatch)
 
     monkeypatch.setattr(train, "heard", heard)
     for _ in range(2):
-        train.fill(train.Pool(48), only_clicks, None, 48, *train.PAIR.values(), halls=halls)
+        train.fill(train.Pool(48), only_clicks, None, 48, *hearing_the_pa(), halls=halls)
     first, second = seen
     # Its gain begins where it had ended.
     same = first.setting.gain_db[:, 1] == second.setting.gain_db[:, 0]
@@ -389,7 +394,7 @@ def test_a_loop_that_goes_on_plays_a_band_only_where_the_canceller_hears_it(only
     monkeypatch.setattr(train, "heard", heard)
     monkeypatch.setattr(only_clicks, "_band", lambda played, sung: played.roll(F.RATE, 1))
     for _ in range(3):
-        train.fill(train.Pool(48), only_clicks, None, 48, *train.PAIR.values(), halls=halls)
+        train.fill(train.Pool(48), only_clicks, None, 48, *hearing_the_pa(), halls=halls)
     for b in seen:
         band = b.played.abs().argmax(1) == 2 * F.RATE
         assert 0.4 < band.float().mean() < 0.8
