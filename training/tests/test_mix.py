@@ -253,7 +253,7 @@ def test_target_is_everything_the_microphone_hears_without_the_pa(material, monk
 def test_every_refill_has_all_kinds_in_their_shares(material, monkeypatch):
     """Of one kind at a time, the pool would often lack another, and the network forget it."""
     seen = []
-    heard = lambda b, kind, net: seen.append(b) or (b.source, torch.zeros_like(b.source))
+    heard = lambda b, kind, net: seen.append(b) or (b.source, *torch.zeros(2, *b.source.shape))
     monkeypatch.setattr(train, "heard", heard)
     pool = train.Pool(40)
     train.fill(pool, material, None, 40, *train.PAIR.values())
@@ -278,7 +278,7 @@ def test_most_loops_go_on_in_the_same_hall(material, monkeypatch):
         begins.append(halls.learned)
         # Each loop learns its own number.
         halls.learned = [torch.arange(1.0, 161)[:, None] * k for k in (1, 2, 3)]
-        return b.source, torch.zeros_like(b.source)
+        return b.source, *torch.zeros(2, *b.source.shape)
 
     monkeypatch.setattr(train, "heard", heard)
     monkeypatch.setattr(train, "GOES_ON", 0.75)
@@ -339,7 +339,7 @@ def test_the_music_comes_through_the_hall_the_loop_goes_on_in(only_clicks, monke
     def heard(b, kind, net, halls):
         seen.append(b)
         halls.learned = [torch.zeros(24, 1) for _ in range(3)]
-        return b.source, torch.zeros_like(b.source)
+        return b.source, *torch.zeros(2, *b.source.shape)
 
     monkeypatch.setattr(train, "heard", heard)
     # Where the canceller hears the music, it is not in the source at all.
@@ -362,7 +362,7 @@ def test_a_loop_that_goes_on_keeps_the_sound_of_its_pa(only_clicks, monkeypatch)
     def heard(b, kind, net, halls):
         seen.append(b)
         halls.learned = [torch.zeros(48, 1) for _ in range(3)]
-        return b.source, torch.zeros_like(b.source)
+        return b.source, *torch.zeros(2, *b.source.shape)
 
     monkeypatch.setattr(train, "heard", heard)
     for _ in range(2):
@@ -389,7 +389,7 @@ def test_a_loop_that_goes_on_plays_a_band_only_where_the_canceller_hears_it(only
     def heard(b, kind, net, halls):
         seen.append(b)
         halls.learned = [torch.zeros(48, 1) for _ in range(3)]
-        return b.source, torch.zeros_like(b.source)
+        return b.source, *torch.zeros(2, *b.source.shape)
 
     monkeypatch.setattr(train, "heard", heard)
     monkeypatch.setattr(only_clicks, "_band", lambda played, sung: played.roll(F.RATE, 1))

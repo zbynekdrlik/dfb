@@ -144,7 +144,7 @@ def test_a_microphone_that_hears_nothing_of_the_pa_teaches_nothing():
     fed, after = torch.full((2,), True), torch.full((2,), 500.0)
     # Nobody speaks, and a good network lets nothing through.
     canceller = Canceller(
-        lambda block, back: torch.zeros_like(block), torch.full((2,), 0.9995), True, None, fed, after
+        lambda block, back, sent: torch.zeros_like(block), torch.full((2,), 0.9995), True, None, fed, after
     )
 
     def hears(mic):
