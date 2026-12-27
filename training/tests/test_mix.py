@@ -176,7 +176,9 @@ def test_what_stays_is_right_for_the_loop_that_goes_on(material, monkeypatch, fe
     assert (level > -14).all(), level
     if fed[0]:
         late = b.source.abs().argmax(1) - F.RATE
-        assert (late <= b.setting.after).all() and (late[12:] >= 209).all(), late
+        # Not sooner than 1.5 m away, but a PA that is nearer still comes after it.
+        soonest = b.setting.after.clamp(max=210).long()
+        assert (late <= b.setting.after).all() and (late >= soonest).all(), late
     else:
         assert (in_its_hall(b) > 0.999).all()
 

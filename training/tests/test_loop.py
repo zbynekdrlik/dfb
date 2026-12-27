@@ -189,11 +189,13 @@ def test_what_was_learned_of_a_hall_goes_on():
     halls = types.SimpleNamespace(learned=None)
 
     def known():
-        """How much alike the expected and the real return are in the first quarter of a second."""
+        """How much alike the expected and the real return are in the first quarter of a second, below 2 kHz. Above
+        that a hand turns the return, and what was known of it is soon given up."""
         x = torch.randn(2, 4 * F.RATE, generator=random) * 0.01
         mic, back = loop.run(x, where, None, torch.full((2,), 0.9995), halls=halls)
-        first = slice(0, F.RATE // 4)
-        return torch.nn.functional.cosine_similarity((mic - x)[:, first], back[:, first])
+        real, expected = (torch.fft.rfft(s[:, : F.RATE // 4])[:, :500] for s in (mic - x, back))
+        real, expected = (torch.view_as_real(s).flatten(1) for s in (real, expected))
+        return torch.nn.functional.cosine_similarity(real, expected)
 
     new, later = known(), known()
     assert (new < 0.25).all() and (later > new + 0.25).all(), (new, later)
