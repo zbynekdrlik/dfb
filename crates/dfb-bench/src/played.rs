@@ -1,12 +1,7 @@
 //! What is played besides the voice and is meant to be heard: music, or somebody else who speaks. The PA plays it,
 //! and it may also come straight from the stage to the microphone.
 
-use crate::{
-    HOP, RATE,
-    closed_loop::{ClosedLoop, Nothing},
-    from_db, rms,
-    score::Case,
-};
+use crate::{HOP, RATE, closed_loop::Nothing, from_db, rms, score::Case};
 
 /// Samples for each metre that sound flies.
 const METRE: f32 = RATE / 343.0;
@@ -37,7 +32,7 @@ impl Played {
         let sound: Vec<f32> = sound.take((still + case.voice.len() / HOP) * HOP).collect();
         let hall = |played: &[f32]| {
             // So quiet that nothing of this channel is in it.
-            ClosedLoop::new(case.room, case.delay, -200.0, case.moving)
+            case.closed_loop(-200.0)
                 .still_for(still)
                 .with_band(played)
                 .run(&vec![0.0; sound.len()], &mut Nothing)
@@ -105,6 +100,7 @@ mod tests {
             delay: 700,
             level_db: -44.0,
             moving: false,
+            hand_cm: 0.0,
             band: Vec::new(),
         };
         let begins = 1_000;

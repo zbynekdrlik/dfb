@@ -18,7 +18,7 @@ use crate::{
     quality::quality_db,
     rms,
     room::{Room, first_sound},
-    swell::{Meant, swell_beside_db},
+    swell::{Meant, StandsOut, stands_out},
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -37,6 +37,8 @@ pub struct Case<'a> {
     /// Level of the voice at the microphone, dBFS.
     pub level_db: f32,
     pub moving: bool,
+    /// How far the hand moves the microphone all the time, see [`ClosedLoop::in_hand`]; 0 for a stand.
+    pub hand_cm: f32,
     /// What else the loudspeaker plays, at its level; empty for nothing.
     pub band: Vec<f32>,
 }
@@ -45,6 +47,12 @@ pub struct Case<'a> {
 const SOONER: usize = 480;
 
 impl Case<'_> {
+    /// Its loop, with everything but what is played.
+    pub(crate) fn closed_loop(&self, gain_db: f32) -> ClosedLoop<'_> {
+        ClosedLoop::new(self.room, self.delay, gain_db, self.moving)
+            .in_hand(self.hand_cm, self.delay as u64)
+    }
+
     /// How soon a canceller has to expect the PA, at any place that the microphone comes to.
     pub fn pa_heard_after(&self) -> usize {
         let places = if self.moving {
@@ -71,7 +79,7 @@ pub struct Score {
     /// that counts: `useful_db` only says when the loop runs away.
     pub clean_db: f32,
     /// What swells beside the voice at today's working gain, today, and with the
-    /// processing at each of [`LOUDER_DB`], see [`swell_db`].
+    /// processing at each of [`LOUDER_DB`], see [`StandsOut::swell_db`].
     pub swell_today_db: f32,
     pub swell_db: Vec<f32>,
     /// Voice level the processing takes away just below `gain_on`.
@@ -269,10 +277,11 @@ impl<'a> Trial<'a> {
             clean: Vec::with_capacity(source.len()),
             sent: Vec::with_capacity(source.len()),
         };
-        let mut closed =
-            ClosedLoop::new(self.case.room, self.case.delay, gain_db, self.case.moving)
-                .with_band(played.map_or(&self.case.band, |p| &p.by_pa))
-                .still_for(before.len() / HOP);
+        let mut closed = self
+            .case
+            .closed_loop(gain_db)
+            .with_band(played.map_or(&self.case.band, |p| &p.by_pa))
+            .still_for(before.len() / HOP);
         if let Event::Jump(place) = event {
             closed = closed.with_jump(BEFORE, place);
         }
@@ -397,7 +406,7 @@ impl<'a> Trial<'a> {
     /// What swells beside the voice in `clean`. A processing that turns down
     /// turns the whistling down as well, which makes nothing cleaner: the voice
     /// counts at the same level always.
-    fn swell(&self, clean: &[f32], delay: usize) -> f32 {
+    fn stands_out(&self, clean: &[f32], delay: usize) -> StandsOut {
         let up = from_db(-self.voice_in(clean, delay));
         let clean: Vec<f32> = clean.iter().map(|s| s * up).collect();
         let under_the_voice = |x: &'a [f32]| x.get(self.before.len()..).unwrap_or(&[]);
@@ -405,18 +414,20 @@ impl<'a> Trial<'a> {
             music: under_the_voice(&p.returned),
             direct: under_the_voice(&p.direct),
         });
-        swell_beside_db(&self.voice, meant, &clean, delay)
+        stands_out(&self.voice, meant, &clean, delay)
     }
 
     fn swell_at(&mut self, gain_db: f32, delay: usize) -> f32 {
         let (_, clean) = self.pass(gain_db, false, &Event::Nothing);
-        self.swell(&clean, delay)
+        self.stands_out(&clean, delay).swell_db()
     }
 
     fn beside(&mut self, gain_db: f32, delay: usize) -> Beside {
         let (_, clean) = self.pass(gain_db, false, &Event::Nothing);
+        let beside = self.stands_out(&clean, delay);
         Beside {
-            swell_db: self.swell(&clean, delay),
+            swell_db: beside.swell_db(),
+            whistle_db: beside.whistle_db(),
             // Other sound hangs behind the words too, and is meant to.
             hangs_db: (self.played.is_none())
                 .then(|| hangs_db(&self.voice, &clean, delay))
@@ -496,6 +507,8 @@ pub fn hall_hears(case: &Case, before: &[f32], gain_db: f32, p: &mut dyn Process
 #[derive(Clone, Copy, Debug)]
 pub struct Beside {
     pub swell_db: f32,
+    /// The loudest tone that stands beside the voice for a quarter of a second, see [`StandsOut::whistle_db`].
+    pub whistle_db: f32,
     pub hangs_db: Option<f32>,
 }
 
@@ -560,13 +573,13 @@ pub fn score(case: &Case, p: &mut dyn Processor, delay: usize) -> Score {
     let (gain_off, gain_on) = (today.first_ring(), with.first_ring());
     let normal = gain_off - MARGIN_DB;
     let mic_today = today.pass(normal, false, &Event::Nothing).0.mic;
-    let swell_today = today.swell(&mic_today, 0);
+    let swell_today = today.stands_out(&mic_today, 0).swell_db();
     let (mut quality, mut pauses, mut swells) = (Vec::new(), Vec::new(), Vec::new());
     for louder in LOUDER_DB {
         let (run, clean) = with.pass(normal + louder, false, &Event::Nothing);
         quality.push(quality_db(&with.voice, &clean, delay));
         pauses.push(left_in_pauses_db(&with.voice, &run.mic));
-        swells.push(with.swell(&clean, delay));
+        swells.push(with.stands_out(&clean, delay).swell_db());
     }
     let clean_gain = with.clean_up_to(normal, &swells, swell_today, delay);
     Score {
@@ -709,6 +722,7 @@ mod tests {
             delay: 300 + 100 * k as usize,
             level_db: -44.0,
             moving: false,
+            hand_cm: 0.0,
             band: Vec::new(),
         })
     }
@@ -765,6 +779,7 @@ mod tests {
                 delay: 400,
                 level_db: -44.0,
                 moving: false,
+                hand_cm: 0.0,
                 band: Vec::new(),
             };
             let quieter = crate::room::Room {
@@ -797,6 +812,7 @@ mod tests {
                 delay: 400,
                 level_db: -44.0,
                 moving: false,
+                hand_cm: 0.0,
                 band: Vec::new(),
             };
             let as_it_is = clean(&case, &[], &mut Nothing, 0);
@@ -836,6 +852,7 @@ mod tests {
                 delay: 400,
                 level_db: -44.0,
                 moving,
+                hand_cm: 0.0,
                 band: Vec::new(),
             };
             let normal = today_rings_at(&case) - MARGIN_DB;
@@ -969,6 +986,7 @@ mod tests {
                 delay: 400,
                 level_db: -44.0,
                 moving: false,
+                hand_cm: 0.0,
                 band: Vec::new(),
             };
             let (loud, soft) = (case(&room), case(&quieter));
@@ -1000,6 +1018,7 @@ mod tests {
                 delay: 500,
                 level_db: -44.0,
                 moving,
+                hand_cm: 0.0,
                 band: Vec::new(),
             };
             case.pa_heard_after()
@@ -1034,6 +1053,7 @@ mod tests {
             delay: 500,
             level_db: -44.0,
             moving: false,
+            hand_cm: 0.0,
             band: Vec::new(),
         };
         let today = today_rings_at(&case(&voice[..]));
@@ -1075,6 +1095,7 @@ mod tests {
             delay: 500,
             level_db: -44.0,
             moving: true,
+            hand_cm: 0.0,
             band: Vec::new(),
         };
         let first = crate::limit::critical_gain_db(room.start(), 500);
@@ -1103,6 +1124,7 @@ mod tests {
             delay: 500,
             level_db: -44.0,
             moving: false,
+            hand_cm: 0.0,
             band: Vec::new(),
         };
         let today = today_rings_at(&case);

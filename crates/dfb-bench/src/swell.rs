@@ -24,6 +24,8 @@ const AFTER_DB: f32 = 2.0;
 const FLOOR_DB: f32 = -50.0;
 /// So many looks before and after one tell how much of the music is left: 0.2 s.
 const AROUND: usize = 10;
+/// Looks that a tone stands to be a whistle: a quarter of a second.
+const STANDS: usize = 25;
 
 /// What the microphone hears besides the voice without this channel, and is meant to. Each as long as the voice,
 /// or empty for nothing.
@@ -49,9 +51,38 @@ fn db(power: f32) -> f32 {
     10.0 * (power + 1e-20).log10()
 }
 
-/// For each 10 ms: the most that stands out in any band, dB. Below zero the voice, and all else that is meant to be
-/// there, hides all of it.
-pub fn stands_out_db(voice: &[f32], meant: Meant, got: &[f32], delay: usize) -> Vec<f32> {
+/// How far what was added to the voice stands above what hides it, dB: every 10 ms and in every band.
+pub struct StandsOut(Vec<[f32; BANDS]>);
+
+impl StandsOut {
+    /// The most in any band, for each 10 ms. Below zero the voice, and all else that is meant to be there, hides all
+    /// of it.
+    pub fn most_db(&self) -> Vec<f32> {
+        (self.0.iter())
+            .map(|bands| bands.iter().copied().fold(f32::MIN, f32::max))
+            .collect()
+    }
+
+    /// All of it as one number: the mean over time of what stands out, zero where the voice hides everything.
+    pub fn swell_db(&self) -> f32 {
+        let most = self.most_db();
+        most.iter().map(|d| d.max(0.0)).sum::<f32>() / most.len().max(1) as f32
+    }
+
+    /// The loudest tone that stands beside the voice: above what hides it for a quarter of a second in the same
+    /// band. This is the single whistle that all turn round for, at whatever frequency; in a mean it is lost.
+    pub fn whistle_db(&self) -> f32 {
+        (0..BANDS)
+            .flat_map(|b| {
+                // It may stand right between two bands.
+                let level = move |look: &[f32; BANDS]| look[b].max(look[(b + 1).min(BANDS - 1)]);
+                (self.0.windows(STANDS)).map(move |w| w.iter().map(level).fold(f32::MAX, f32::min))
+            })
+            .fold(f32::MIN, f32::max)
+    }
+}
+
+pub fn stands_out(voice: &[f32], meant: Meant, got: &[f32], delay: usize) -> StandsOut {
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(SIZE);
     let window: Vec<f32> = (0..SIZE)
         .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / SIZE as f32).cos())
@@ -92,7 +123,7 @@ pub fn stands_out_db(voice: &[f32], meant: Meant, got: &[f32], delay: usize) -> 
     loud.sort_by(f32::total_cmp);
     let floor = db(loud.get(loud.len() * 9 / 10).copied().unwrap_or(0.0)) + FLOOR_DB;
     let mut hidden = [floor; BANDS];
-    frames
+    let looks = frames
         .iter()
         .map(|(own, added)| {
             for h in &mut hidden {
@@ -106,11 +137,10 @@ pub fn stands_out_db(voice: &[f32], meant: Meant, got: &[f32], delay: usize) -> 
                     *h = h.max(level - falls * away);
                 }
             }
-            (added.iter().zip(&hidden))
-                .map(|(a, h)| db(*a) - h)
-                .fold(f32::MIN, f32::max)
+            std::array::from_fn(|b| db(added[b]) - hidden[b])
         })
-        .collect()
+        .collect();
+    StandsOut(looks)
 }
 
 /// The spectra of one moment.
@@ -164,17 +194,6 @@ fn left_of_music(near: &[[(f32, f32); BANDS]]) -> [f32; BANDS] {
     })
 }
 
-/// All of it as one number: the mean over time of what stands out, zero where the voice hides everything.
-pub fn swell_db(voice: &[f32], got: &[f32], delay: usize) -> f32 {
-    swell_beside_db(voice, Meant::default(), got, delay)
-}
-
-/// The same with other sound that is meant to be there.
-pub fn swell_beside_db(voice: &[f32], meant: Meant, got: &[f32], delay: usize) -> f32 {
-    let out = stands_out_db(voice, meant, got, delay);
-    out.iter().map(|d| d.max(0.0)).sum::<f32>() / out.len().max(1) as f32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +205,43 @@ mod tests {
         rms,
         testing::{noise, test_room},
     };
+
+    /// Half a second of it is a whistle, at any frequency; 0.1 s with every word is none, and neither is less sound.
+    #[test]
+    fn a_tone_that_stands_is_a_whistle() {
+        let voice = words();
+        let with_tone = |hz: f32, long: f32| -> Vec<f32> {
+            (voice.iter().enumerate())
+                .map(|(n, v)| {
+                    let t = n as f32 / RATE;
+                    let on = (2.0..2.0 + long).contains(&t);
+                    v + if on {
+                        0.03 * (std::f32::consts::TAU * hz * t).sin()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        };
+        let whistles = |got: &[f32]| stands_out(&voice, Meant::default(), got, 0).whistle_db();
+        for hz in [600.0, 2_500.0, 9_800.0] {
+            let (long, short) = (whistles(&with_tone(hz, 0.5)), whistles(&with_tone(hz, 0.1)));
+            assert!(
+                long > 6.0 && short < 0.0,
+                "{long} and {short} dB at {hz} Hz"
+            );
+        }
+        let quiet: Vec<f32> = voice.iter().map(|v| v * 0.5).collect();
+        assert!(whistles(&voice) < 0.0 && whistles(&quiet) < 0.0);
+    }
+
+    fn swell_db(voice: &[f32], got: &[f32], delay: usize) -> f32 {
+        swell_beside_db(voice, Meant::default(), got, delay)
+    }
+
+    fn swell_beside_db(voice: &[f32], meant: Meant, got: &[f32], delay: usize) -> f32 {
+        stands_out(voice, meant, got, delay).swell_db()
+    }
 
     /// Words of a voice at 140 Hz with all its harmonics: 0.4 s on, 0.2 s off.
     fn words() -> Vec<f32> {
@@ -341,8 +397,8 @@ mod tests {
             direct: &silence,
         };
         assert_eq!(
-            stands_out_db(&voice, meant, &got, 0),
-            stands_out_db(&voice, Meant::default(), &got, 0)
+            stands_out(&voice, meant, &got, 0).most_db(),
+            stands_out(&voice, Meant::default(), &got, 0).most_db()
         );
     }
 

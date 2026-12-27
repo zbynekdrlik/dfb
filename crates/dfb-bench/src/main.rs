@@ -83,6 +83,10 @@ enum Command {
         /// The microphone walks to its second place while it is measured.
         #[arg(long)]
         moving: bool,
+        /// The hand moves the microphone by so many centimetres all the time: 1 for a calm one, 3 for a lively
+        /// one. With 0 it is on a stand, where nothing whistles at 6 to 10 kHz.
+        #[arg(long, default_value_t = 0.0)]
+        hand: f32,
         /// A folder of music that the PA plays as well, all clips equally loud. It is meant to be heard: only
         /// what swells beside the voice and the music counts.
         #[arg(long)]
@@ -309,6 +313,7 @@ fn cases<'a>(bank: &'a [Room], clips: &'a [Vec<f32>], moving: bool) -> Vec<Case<
             delay: 192 + (k * 389) % 1009,
             level_db: [-50.0, -44.0, -38.0][(k * 7 + k / 3) % 3],
             moving,
+            hand_cm: 0.0,
             band: Vec::new(),
         })
         .collect()
@@ -480,6 +485,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             known,
             before,
             moving,
+            hand,
             band,
             music,
             before_music,
@@ -496,6 +502,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let mut cases = cases(&bank, &clips, moving);
             cases.truncate(limit.unwrap_or(usize::MAX));
+            cases.iter_mut().for_each(|c| c.hand_cm = hand);
             let (make, delay) = processor(&name)?;
             let make = for_case(make, band.is_some(), feed, &name)?;
             let all: Vec<_> = cases
@@ -548,6 +555,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                     curve(&curves(&hangs))
                 );
             }
+            let loudest = |of: &dyn Fn(&Clean) -> f32| quantile(all.iter().map(of), 0.9);
+            println!(
+                "a tone that stands for 0.25 s, against what hides it, worst tenth: {:.1} dB today, with it at {}",
+                loudest(&|c| c.today.whistle_db),
+                curve(
+                    &(0..LOUDER_DB.len())
+                        .map(|k| loudest(&|c| c.with[k].whistle_db))
+                        .collect::<Vec<_>>()
+                )
+            );
             println!(
                 "up to {BEARABLE_DB:.1} dB beside the words: {:+.1} dB (worst tenth {:+.1}, worst {:+.1})",
                 middle(&|c| c.bearable_db),

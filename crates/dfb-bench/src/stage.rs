@@ -111,6 +111,7 @@ mod tests {
             delay: 600,
             level_db: -44.0,
             moving: false,
+            hand_cm: 0.0,
             band: Vec::new(),
         };
         lost_from_stage(&case, sound, &mut Quieter(size), 0)

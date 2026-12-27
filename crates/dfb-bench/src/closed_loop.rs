@@ -1,6 +1,11 @@
 //! The feedback loop itself.
 
-use crate::{HOP, fir::PartitionedFir, from_db, rms, room::Room};
+use crate::{
+    HOP, from_db,
+    hand::{Hand, Place, WAITS, WAYS},
+    rms,
+    room::Room,
+};
 
 /// Anything that sits in the microphone channel. Works in place on blocks of
 /// [`HOP`] samples.
@@ -69,8 +74,8 @@ pub struct Run {
 pub struct ClosedLoop<'a> {
     /// The places the microphone passes: only the first one when it stays.
     way: &'a [Vec<f32>],
-    here: PartitionedFir,
-    next: Option<PartitionedFir>,
+    here: Place,
+    next: Option<Place>,
     /// Steps before the microphone walks off.
     still: usize,
     delay: usize,
@@ -78,7 +83,8 @@ pub struct ClosedLoop<'a> {
     /// What the loudspeaker plays besides this microphone.
     band: &'a [f32],
     /// After which step the microphone jumps, and where to.
-    jump: Option<(usize, PartitionedFir)>,
+    jump: Option<(usize, Place)>,
+    hand: Option<Hand>,
 }
 
 /// Steps that a jump takes: 0.2 s, somebody who turns or stumbles.
@@ -92,15 +98,28 @@ impl<'a> ClosedLoop<'a> {
         assert!(delay >= HOP, "a loop shorter than one step");
         let way = &room.places[..if moving { room.places.len() } else { 1 }];
         Self {
-            here: PartitionedFir::new(&way[0], HOP),
-            next: way.get(1).map(|p| PartitionedFir::new(p, HOP)),
+            here: Place::new(&way[0], false),
+            next: way.get(1).map(|p| Place::new(p, false)),
             way,
             still: 0,
             delay,
             gain: from_db(gain_db),
             band: &[],
             jump: None,
+            hand: None,
         }
+    }
+
+    /// The hand moves the microphone by so many centimetres (root mean square along any line), all the time and in
+    /// another way for each `seed`. With 0 it is on a stand. Before [`Self::with_jump`].
+    pub fn in_hand(mut self, cm: f32, seed: u64) -> Self {
+        if cm > 0.0 {
+            assert!(self.jump.is_none() && self.delay >= HOP + WAITS);
+            self.here = Place::new(&self.way[0], true);
+            self.next = self.way.get(1).map(|p| Place::new(p, true));
+            self.hand = Some(Hand::new(cm, seed));
+        }
+        self
     }
 
     /// Other sound from the same loudspeaker, at the level it is given.
@@ -117,7 +136,7 @@ impl<'a> ClosedLoop<'a> {
 
     /// After `step` steps the microphone comes to `place` within 0.2 s, and stays.
     pub fn with_jump(mut self, step: usize, place: &[f32]) -> Self {
-        self.jump = Some((step, PartitionedFir::new(place, HOP)));
+        self.jump = Some((step, Place::new(place, self.hand.is_some())));
         self
     }
 
@@ -128,21 +147,21 @@ impl<'a> ClosedLoop<'a> {
         // The loudspeaker's signal starts `delay` samples into this buffer, so
         // that its delayed version is a plain slice.
         let mut speaker = vec![0.0f32; self.delay + total];
-        let (mut near, mut far) = ([0.0f32; HOP], [0.0f32; HOP]);
+        let (mut near, mut far) = ([[0.0f32; HOP]; WAYS], [[0.0f32; HOP]; WAYS]);
+        // The hand has its own part of the delay.
+        let sooner = if self.hand.is_some() { WAITS } else { 0 };
         let mut pa = [0.0f32; HOP];
         let mut passed = 0;
         let (still, places) = (self.still, (self.way.len() - 1) as f32);
         let walked = |k: usize| k.saturating_sub(still) as f32 / (steps - still) as f32 * places;
         for k in 0..steps {
             let at = k * HOP;
-            let heard = &speaker[at..at + HOP];
+            let heard = &speaker[at + sooner..at + sooner + HOP];
             self.here.push(heard, &mut near);
             if let Some(next) = &mut self.next {
                 next.push(heard, &mut far);
                 let t = walked(k);
-                for (n, f) in near.iter_mut().zip(&far) {
-                    *n += (t - passed as f32) * (f - *n);
-                }
+                fade(&mut near, &far, t - passed as f32);
                 // The place ahead becomes the present one; the sound that is
                 // still on its way in the hall stays the same.
                 let ahead = walked(k + 1);
@@ -155,12 +174,14 @@ impl<'a> ClosedLoop<'a> {
             if let Some((step, there)) = &mut self.jump {
                 there.push(heard, &mut far);
                 let t = ((k as f32 - *step as f32) / JUMP).clamp(0.0, 1.0);
-                for (n, f) in near.iter_mut().zip(&far) {
-                    *n += t * (f - *n);
-                }
+                fade(&mut near, &far, t);
+            }
+            let mut back = near[0];
+            if let Some(hand) = &mut self.hand {
+                hand.hears(&near, &mut back);
             }
             let block = &mut mic[at..at + HOP];
-            for ((m, s), n) in block.iter_mut().zip(&source[at..]).zip(&near) {
+            for ((m, s), n) in block.iter_mut().zip(&source[at..]).zip(&back) {
                 *m = (s + n).clamp(-1.0, 1.0);
             }
             let out = &mut speaker[self.delay + at..self.delay + at + HOP];
@@ -175,6 +196,13 @@ impl<'a> ClosedLoop<'a> {
         }
         speaker.drain(..self.delay);
         Run { mic, speaker }
+    }
+}
+
+/// So much of the way from one place to the other.
+fn fade(near: &mut [[f32; HOP]; WAYS], far: &[[f32; HOP]; WAYS], share: f32) {
+    for (n, f) in near.as_flattened_mut().iter_mut().zip(far.as_flattened()) {
+        *n += share * (f - *n);
     }
 }
 
@@ -308,6 +336,85 @@ mod tests {
         for (told, got) in listener.told[HOP..].iter().zip(got) {
             assert!((told - got).abs() < 1e-6, "{told} for {got}");
         }
+    }
+
+    /// The phase of a tone that comes back, in centimetres of its way, and its level, both every 10 ms.
+    fn hears_of_a_tone(cm: f32, hz: f32) -> Vec<(f32, f32)> {
+        let mut place = vec![0.0; 300];
+        place[200] = 0.5;
+        let room = Room {
+            places: vec![place; 2],
+        };
+        let turn =
+            |n: usize| (std::f32::consts::TAU * (n as f32 * hz / 48_000.0).fract()).sin_cos();
+        let tone: Vec<f32> = (0..20 * 48_000).map(|n| 0.01 * turn(n).0).collect();
+        let mic = ClosedLoop::new(&room, 480, -200.0, false)
+            .in_hand(cm, 5)
+            .with_band(&tone)
+            .run(&vec![0.0; tone.len()], &mut Nothing)
+            .mic;
+        let mut before = 0.0;
+        (mic.chunks(480).enumerate().skip(10))
+            .map(|(k, part)| {
+                let (mut s, mut c) = (0.0, 0.0);
+                for (n, m) in part.iter().enumerate() {
+                    let (sin, cos) = turn(k * 480 + n);
+                    (s, c) = (s + m * sin, c + m * cos);
+                }
+                let turns = c.atan2(s) / std::f32::consts::TAU;
+                before = turns + (before - turns).round();
+                (before * 34_300.0 / hz, s.hypot(c) / 240.0 / 0.005)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_hand_moves_the_microphone_by_as_much_as_is_said() {
+        let still = hears_of_a_tone(0.0, 2_000.0);
+        assert!(still.iter().all(|h| (h.0 - still[0].0).abs() < 0.01));
+        for cm in [1.0, 3.0] {
+            let heard = hears_of_a_tone(cm, 2_000.0);
+            let away: Vec<f32> = heard.iter().map(|h| h.0 - still[0].0).collect();
+            let size = rms(&away);
+            assert!((size / cm - 1.0).abs() < 0.35, "{size} for {cm} cm");
+            let speeds = away.windows(2).map(|w| (w[1] - w[0]).abs() / 0.01);
+            let mut speeds: Vec<f32> = speeds.collect();
+            speeds.sort_by(f32::total_cmp);
+            let middle = speeds[speeds.len() / 2];
+            assert!((1.0..3.0).contains(&(middle / cm)), "{middle} cm/s");
+        }
+    }
+
+    /// It is nearer or farther by nothing that counts: only the phase turns.
+    #[test]
+    fn a_hand_leaves_the_level_as_it_is() {
+        for hz in [500.0, 4_000.0, 10_000.0] {
+            for (_, level) in hears_of_a_tone(1.0, hz) {
+                assert!((level - 1.0).abs() < 0.05, "{level} at {hz} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_that_walks_passes_every_place_too() {
+        let (room, source) = (test_room(3), bursts(4, 3));
+        let gain = critical_gain_db(room.start(), 400) - 6.0;
+        let mic = |cm| {
+            ClosedLoop::new(&room, 400, gain, true)
+                .in_hand(cm, 1)
+                .run(&source, &mut Nothing)
+                .mic
+        };
+        let back = |cm| {
+            let mic = mic(cm);
+            let back: Vec<f32> = mic.iter().zip(&source).map(|(m, s)| m - s).collect();
+            rms(&back[3 * 48_000..])
+        };
+        let (still, moves) = (back(0.0), back(0.1));
+        assert!(
+            (crate::db(moves / still)).abs() < 1.0,
+            "{still} and {moves}"
+        );
     }
 
     #[test]
