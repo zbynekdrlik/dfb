@@ -83,6 +83,22 @@ def test_new_examples_find_room_on_the_card(home, monkeypatch):
     assert after and all(a == ["room", "examples"] for a in after), calls
 
 
+@pytest.mark.parametrize(("more", "share"), [([], 0.0), (["--fed", "0.5"], 0.5)])
+def test_the_canceller_hears_the_music_of_the_pa_in_as_many_loops_as_asked_for(
+    home, monkeypatch, more, share
+):
+    shares, batch = set(), train.Material.batch
+
+    def drawn(self, n, gain_db, sung=None, fed=0.0, feeds=None):
+        shares.add(fed)
+        return batch(self, n, gain_db, sung, fed, feeds)
+
+    monkeypatch.setattr(train.Material, "batch", drawn)
+    run = ["a", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8", "--steps", "1"]
+    train.main([*run, "--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu", *more])
+    assert shares == {share}
+
+
 def test_our_own_recordings_are_learned_from_and_never_judged_on(home, monkeypatch):
     given, make = {}, train.Material
 

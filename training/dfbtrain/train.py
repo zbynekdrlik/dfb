@@ -73,14 +73,11 @@ ALONE = {
 #: the network does, and those loops had most of the cost and taught it little. A howl without any
 #: expected return would teach it to take away held notes on sight. `apart` is a microphone that the
 #: loudspeakers do not reach, where the canceller finds a return in a held note that is none. That
-#: happens most in singing, in the first seconds after switching on, so those two sing more. Most of our
-#: microphones get the sound of the PA (`fed`), and then the return is music as well, which may come from the
-#: stage at the same time.
-FED = 0.6
+#: happens most in singing, in the first seconds after switching on, so those two sing more.
 PAIR = {
-    "both": Kind((-4.0, 10.0), net=True, canceller=True, share=0.55, fed=FED),
-    "normal": Kind((-14.0, -4.0), net=True, canceller=True, share=0.3, sung=0.8, fed=FED),
-    "apart": Kind((-60.0, -25.0), net=True, canceller=True, share=0.15, sung=0.8, fed=FED),
+    "both": Kind((-4.0, 10.0), net=True, canceller=True, share=0.55),
+    "normal": Kind((-14.0, -4.0), net=True, canceller=True, share=0.3, sung=0.8),
+    "apart": Kind((-60.0, -25.0), net=True, canceller=True, share=0.15, sung=0.8),
 }
 #: How far the canceller trusts the way to stay, from quick to slow.
 STAYS = (0.99, 0.9995)
@@ -352,11 +349,18 @@ def main(argv=None):
     ap.add_argument("--minutes", type=float, default=math.inf, help="time after which the run ends itself")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--new-halls", action="store_true", help="every loop begins in a hall it does not know")
+    # Most of our microphones get the sound of the PA, and then the return is music as well. A training with 0.6 of
+    # that took more of the stage than one without and rang sooner (27.12.2026).
+    ap.add_argument(
+        "--fed", type=float, default=0.0, help="share of the loops whose canceller hears the PA's music"
+    )
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--alone", action="store_true", help="no canceller in any loop")
     only.add_argument("--return", dest="pair", action="store_true", help="hears the expected return too")
     args = ap.parse_args(argv)
     kinds = ALONE if args.alone else PAIR if args.pair else KINDS
+    if args.pair:
+        kinds = {name: replace(kind, fed=args.fed) for name, kind in kinds.items()}
 
     def kinds_at(step):
         if step <= args.inside:
