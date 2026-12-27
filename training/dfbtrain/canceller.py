@@ -16,6 +16,10 @@ SIZE = 2 * BLOCK
 # A quarter of a second. Half of it leaves more of the hall behind, twice as much learns too slowly.
 TAPS = 12288
 OPEN = 0.01
+# With the sound of the PA nothing is learned from a microphone that hears it 50 dB below what is played. The live
+# version also knows one that is switched off; here there is none.
+# What was expected from it is not expected then, when it is 20 dB more than the microphone hears.
+DEAF, FAR_BELOW = 1e-5, 0.01
 
 
 def whitener(x):
@@ -39,9 +43,10 @@ def whiten(x, a):
 class Canceller:
     """`inner` is what comes after it. `stays` (batch): how far the way is trusted to stay. `guided`:
     learn only from what `inner` took away, so that a voice is not mistaken for its own return. `shift`
-    (batch): how far everything that goes out is moved, hertz."""
+    (batch): how far everything that goes out is moved, hertz. `fed` (batch): it is told what the PA plays, see
+    `hear_pa`, and no loudspeaker is heard sooner than `after` (batch) samples later."""
 
-    def __init__(self, inner, stays, guided=False, shift=None):
+    def __init__(self, inner, stays, guided=False, shift=None, fed=None, after=None):
         self.guided = guided
         self.shift = Shift(shift) if shift is not None else None
         batch, device = len(stays), stays.device
@@ -64,6 +69,13 @@ class Canceller:
         self.heard = torch.zeros(batch, device=device)
         self.before = torch.zeros(batch, device=device)
         self.after = torch.zeros(batch, device=device)
+        self.fed = fed if fed is not None and bool(fed.any()) else None
+        if self.fed is not None:
+            # The first sample of the way is one step old.
+            taps = torch.arange(TAPS, device=device).reshape(self.parts, BLOCK) + F.HOP
+            self.open = ~self.fed[:, None, None] | (taps >= after[:, None, None])
+            self.played = torch.zeros(batch, device=device)
+            self.deaf = torch.zeros(batch, dtype=torch.long, device=device)
         self.count = 0
 
     def learned(self):
@@ -75,6 +87,23 @@ class Canceller:
         self.way, self.doubt, self.rest = (x.to(self.way.device) for x in learned)
         for _ in range(2):
             self._use()
+
+    def hear_pa(self, pa):
+        """Before each step: all that the PA played one step ago, the own sound in it. It takes the place of the
+        own output."""
+        if self.fed is not None:
+            self.sent[:, -F.HOP :] = torch.where(self.fed[:, None], pa, self.sent[:, -F.HOP :])
+
+    def _listens(self, block):
+        """Which microphones hear so little of the PA that nothing can be learned from them."""
+        heard, sent = (block**2).sum(1), (self.sent[:, -F.HOP :] ** 2).sum(1)
+        # As long as the way is, the PA is still heard.
+        self.played = torch.maximum(sent, self.played * (1 - 1 / self.steps))
+        deaf = self.fed & (heard < DEAF * self.played)
+        # A look goes this many steps back.
+        self.deaf = torch.where(deaf, BLOCK // F.HOP + 2, self.deaf)
+        nothing = deaf & (heard < FAR_BELOW * (self.back**2).sum(1))
+        self.back = torch.where(nothing[:, None], 0.0, self.back)
 
     def _back(self):
         """What is expected to return in this step. Nothing returns sooner than one step."""
@@ -90,6 +119,20 @@ class Canceller:
         taps = torch.fft.irfft(self.way, SIZE)[..., :BLOCK].reshape(len(self.way), self.steps, F.HOP)
         self.ready, self.next = self.next, torch.fft.rfft(taps, 2 * F.HOP)
 
+    def _look(self):
+        """Learns and uses it, but nothing changes where the microphone was deaf."""
+        if self.fed is None or not bool((self.deaf > 0).any()):
+            self._learn()
+            self._use()
+            return
+        names = ("way", "doubt", "rest", "ready", "next")
+        before = [getattr(self, name) for name in names]
+        self._learn()
+        self._use()
+        for name, old in zip(names, before):
+            new = getattr(self, name)
+            setattr(self, name, torch.where((self.deaf > 0).view(-1, *[1] * (new.dim() - 1)), old, new))
+
     def _learn(self):
         a = whitener(self.clean)
         if self.guided:
@@ -103,7 +146,7 @@ class Canceller:
         power = x.real**2 + x.imag**2
         expected = torch.fft.irfft((self.way * x).sum(1), SIZE)[:, BLOCK:]
         left = torch.fft.rfft(torch.nn.functional.pad(mic - expected, (BLOCK, 0)))
-        self.rest += 0.3 * (left.real**2 + left.imag**2 - self.rest)
+        self.rest = self.rest + 0.3 * (left.real**2 + left.imag**2 - self.rest)
         noise = 2 * self.rest + 1e-9 + 0.5 * (self.doubt * power).sum(1)
         step = self.doubt / noise[:, None]
         way = self.way + step * x.conj() * left[:, None]
@@ -111,6 +154,8 @@ class Canceller:
         size = way.real**2 + way.imag**2
         self.doubt = self.keep * doubt + (1 - self.keep) * (size + 1e-5)
         time = torch.fft.irfft(way, SIZE)[..., :BLOCK]
+        if self.fed is not None:
+            time = time * self.open
         self.way = torch.fft.rfft(time, SIZE)
 
     def _got_worse(self, mic, without, with_):
@@ -132,6 +177,8 @@ class Canceller:
     def __call__(self, block):
         self.mic = torch.cat([self.mic[:, F.HOP :], block], 1)
         self.back = self._back()
+        if self.fed is not None:
+            self._listens(block)
         if not self.guided:
             self._got_worse(block, block, block - self.back)
         expected = self.back
@@ -147,8 +194,9 @@ class Canceller:
             self.back_before, self.back = self.back, expected
         self.count += 1
         if self.count % (BLOCK // F.HOP) == 0:
-            self._learn()
-            self._use()
+            self._look()
+        if self.fed is not None:
+            self.deaf = (self.deaf - 1).clamp(min=0)
         if self.shift is not None:
             out = self.shift(out)
         self.sent = torch.cat([self.sent[:, F.HOP :], out], 1)

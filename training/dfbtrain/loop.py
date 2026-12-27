@@ -23,6 +23,12 @@ class Setting:
     walk: torch.Tensor  # how much of the way to the second place the microphone goes, 0 to 1
     channel_db: torch.Tensor  # voice level for gate and compressor; NaN for none
     shift: torch.Tensor | None = None  # how far a canceller moves what goes out, hertz; None for not at all
+    feed: torch.Tensor | None = (
+        None  # how loud a canceller hears all that the PA plays; 0 for its own output instead
+    )
+    after: torch.Tensor | None = (
+        None  # with that, samples from there to the first sound of the PA in the microphone
+    )
 
 
 class Streaming:
@@ -99,11 +105,12 @@ class Channel:
 
 
 @torch.no_grad()
-def run(source, setting, net=None, stays=None, guided=False, halls=None):
+def run(source, setting, net=None, stays=None, guided=False, halls=None, music=None, loud=None):
     """The microphone, (batch, samples), with `net` or nothing in the channel, and the return a
     canceller expected in it. The canceller is there with `stays`, one value for each loop;
     `guided` lets it learn only from what the network took away. With `halls` it begins with what is
-    learned there and leaves there what it has learned."""
+    learned there and leaves there what it has learned. `music`, as long as the source, is what the PA plays
+    beside it, `loud` times in each loop."""
     batch, samples = source.shape
     hop, device = F.HOP, source.device
     steps = samples // hop
@@ -122,7 +129,9 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None):
     rows = torch.arange(batch, device=device)[:, None]
     reach = torch.arange(-hop, hop, device=device)[None] + longest - setting.delay[:, None]
     process = Streaming(net, batch, device) if net is not None else _nothing
-    canceller = Canceller(process, stays, guided, setting.shift) if stays is not None else None
+    feed = setting.feed
+    told = (feed > 0, setting.after) if feed is not None else ()
+    canceller = Canceller(process, stays, guided, setting.shift, *told) if stays is not None else None
     if halls is not None and halls.learned is not None:
         canceller.go_on(halls.learned)
     process = canceller or process
@@ -131,6 +140,7 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None):
     gains = 10 ** ((setting.gain_db[:, 0] + ramp * (setting.gain_db[:, 1] - setting.gain_db[:, 0])) / 20)
     mic = torch.zeros(batch, steps * hop, device=device)
     expected = torch.zeros_like(mic)
+    pa = torch.zeros(batch, hop, device=device)
 
     for k in range(steps):
         at = k * hop
@@ -142,11 +152,16 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None):
         back = (past[:, slot + 1 : slot + 1 + parts] * filters).sum(1)
         back = torch.fft.irfft(back, 2 * hop)[:, hop:]
         block = (source[:, at : at + hop] + back).clamp(-1, 1)
-        out = channel(process(block))
+        if canceller is not None and feed is not None:
+            canceller.hear_pa(pa)
+        out = channel(process(block)) * gains[k, :, None]
+        if music is not None:
+            out = out + music[:, at : at + hop] * loud[:, None]
         mic[:, at : at + hop] = block
         if canceller is not None:
             expected[:, at : at + hop] = canceller.back
-        speaker[:, longest + at : longest + at + hop] = torch.tanh(out * gains[k, :, None])
+        speaker[:, longest + at : longest + at + hop] = torch.tanh(out)
+        pa = out * feed[:, None] if feed is not None else out
     if halls is not None:
         halls.learned = [x.cpu() for x in canceller.learned()]
     return mic, expected

@@ -28,6 +28,12 @@ INSTRUMENTS = ("guitar", "drums")
 #: How often what stands behind the voice comes from the loudspeakers and through the hall, as the music the
 #: PA plays does, and not from close by.
 THROUGH_HALL = 0.5
+#: With the sound of the PA: how loud a canceller gets it, dB, and how long before the first sound of the PA in the
+#: microphone its way may begin, seconds.
+FEED_DB, SOONER = (-15.0, 15.0), (0.001, 0.01)
+#: Of the loops with that sound and with music in the PA, how many play somebody else's voice instead, how many a
+#: second instrument, and how many have the same sound on the stage as well; how loud that is against the PA, dB.
+OTHERS, SECOND, STRAIGHT, STRAIGHT_DB = 0.2, 0.5, 0.5, (-12.0, 6.0)
 #: How far the sound goes out moved, hertz, and the share of loops where it does. It is off unless a
 #: microphone has it switched on, so most loops are without it.
 SHIFTS, SHIFTED = (1.0, 5.0), 0.3
@@ -62,15 +68,26 @@ def steady_note(rng, samples):
 
 @dataclass
 class Batch:
-    source: torch.Tensor  # what the microphone would hear with the PA off; also what is wanted
+    source: (
+        torch.Tensor
+    )  # what is wanted: the voice, its room and the stage. What the PA plays besides belongs to
+    # it as well, unless the canceller hears that: then it is a return like any other
     voice: torch.Tensor  # the dry voice alone
     setting: loop.Setting
-    played: torch.Tensor  # what the loudspeakers play beside the voice, before it went through the hall
+    played: torch.Tensor  # what the PA plays beside the voice, as loud as it is in the microphone
+
+    def _music(self, setting):
+        """What the PA plays as it is heard in the halls of `setting`, where the canceller does not hear it."""
+        return through(self.played * (setting.feed == 0)[:, None], setting.rooms[:, 0])
 
     def moved(self, setting):
         """The same sounds in the loops of `setting`: what the loudspeakers play comes through its halls."""
-        there, here = (through(self.played, s.rooms[:, 0]) for s in (setting, self.setting))
-        return replace(self, setting=setting, source=self.source + there - here)
+        source = self.source + self._music(setting) - self._music(self.setting)
+        return replace(self, setting=setting, source=source)
+
+    def loud(self):
+        """How much louder than `played` the PA plays it in each loop where the canceller hears it, else nothing."""
+        return loudness(self.played * (self.setting.feed > 0)[:, None], self.setting.rooms[:, 0])
 
 
 def rolled(batch):
@@ -196,15 +213,36 @@ class Behind:
         return wet[:, : voice.shape[1]] * 10 ** (self.uniform(n, -22, -6)[:, None] / 20)
 
 
-def through(x, halls):
-    """Each sound as it is heard through its hall, as loud as before. A few at a time, and no silence: beside
-    a training there is little room on a card."""
-    size, out = x.shape[1] + halls.shape[1], torch.zeros_like(x)
-    for rows in x.any(1).nonzero()[:, 0].split(32):
+def _in_halls(x, halls):
+    """Each sound through its hall, and how much louder it has to be to come out as loud as before. A few at a
+    time, and no silence: beside a training there is little room on a card."""
+    size = x.shape[1] + halls.shape[1]
+    for rows in x.any(1).nonzero()[:, 0].split(32) if x.any() else ():
         wet = torch.fft.rfft(x[rows], size) * torch.fft.rfft(halls[rows], size)
         wet = torch.fft.irfft(wet, size)[:, : x.shape[1]]
-        out[rows] = wet * x[rows].std(1, keepdim=True) / wet.std(1, keepdim=True).clamp(min=1e-9)
+        yield rows, wet, x[rows].std(1) / wet.std(1).clamp(min=1e-9)
+
+
+def through(x, halls):
+    """Each sound as it is heard through its hall, as loud as before."""
+    out = torch.zeros_like(x)
+    for rows, wet, loud in _in_halls(x, halls):
+        out[rows] = wet * loud[:, None]
     return out
+
+
+def loudness(x, halls):
+    """How much louder each sound has to be played to be heard as loud as it is; 0 for silence."""
+    out = torch.zeros(len(x), device=x.device)
+    for rows, _, loud in _in_halls(x, halls):
+        out[rows] = loud
+    return out
+
+
+def first_sound(halls):
+    """Samples until the first sound of each hall, (batch, places, taps): no more than 14 dB below the loudest."""
+    size = halls.abs()
+    return (size > 0.2 * size.amax(-1, keepdim=True)).int().argmax(-1).amin(1)
 
 
 class Material:
@@ -257,19 +295,54 @@ class Material:
         end = torch.where(self.behind.uniform(n, 0, 1) < ENDS, end, float("inf"))[:, None]
         return ((end - torch.arange(SAMPLES, device=self.device)) / (0.02 * F.RATE)).clamp(0, 1)
 
-    def batch(self, n, gain_db, sung=None):
-        """`n` examples whose loop gain ends between the two values of `gain_db`."""
+    def _band(self, played, sung):
+        """What a PA plays in a service, instead of one instrument: somebody else's voice, or two instruments. Each
+        at level 1."""
+        dice = self.behind.uniform(len(played), 0, 1)
+        others, two = dice < OTHERS, dice > 1 - SECOND
+        out = played.clone()
+        for k in others.nonzero()[:, 0].tolist():
+            out[k] = torch.tensor(self._voice(sung), device=self.device)
+        if count := int(two.sum()):
+            out[two] += self.behind.draw(count)
+        return out / out.std(-1, keepdim=True).clamp(min=1e-6)
+
+    def _straight(self, played, after, alone):
+        """The same sound from the stage, with its room, heard before the PA is: at 1.5 m at the nearest, and not
+        after `after` samples, for what comes later nobody can tell from the PA. Where the microphone is `alone`,
+        without a voice, it is always there: beside silence no return is small enough."""
+        n = len(played)
+        late = (self.behind.uniform(n, 0, 1) * (after - 210).clamp(min=0) + 210).long()
+        at = torch.arange(SAMPLES, device=self.device)[None] - late[:, None]
+        x = played.gather(1, at.clamp(min=0)) * (at >= 0)
+        there = alone | (self.behind.uniform(n, 0, 1) < STRAIGHT)
+        return (x + self.behind.own_room(x)) * (there * 10 ** (self.behind.uniform(n, *STRAIGHT_DB) / 20))[
+            :, None
+        ]
+
+    def batch(self, n, gain_db, sung=None, fed=0.0):
+        """`n` examples whose loop gain ends between the two values of `gain_db`. In a share `fed` of them the
+        canceller hears all that the PA plays."""
         voice = torch.tensor(np.stack([self._voice(sung) for _ in range(n)]), device=self.device)
         loud = (voice**2).mean(1).sqrt()
         level = self.behind.uniform(n, -55, -20)
         voice = voice / loud.clamp(min=1e-6)[:, None] * 10 ** (level / 20)[:, None]
         chosen = self.rng.integers(0, len(self.rooms), n)
         halls = torch.tensor(np.stack([self.rooms[k] for k in chosen]), device=self.device)
+        delay = self.behind.uniform(n, 192, 1200).long()
+        feed = 10 ** (self.behind.uniform(n, *FEED_DB) / 20) * (self.behind.uniform(n, 0, 1) < fed)
+        sooner = self.behind.uniform(n, *SOONER) * F.RATE
+        after = (delay + first_sound(halls) - sooner).clamp(min=0)
         behind = self.behind.draw(n)
         there = (self.behind.uniform(n, 0, 1) < THROUGH_HALL)[:, None]
+        rows = there[:, 0] & (feed > 0)
+        if rows.any():
+            behind[rows] = self._band(behind[rows], sung)
         behind = behind * 10 ** ((level - self.behind.uniform(n, 5, 40)) / 20)[:, None]
         played = there * behind
         behind = torch.where(there, through(played, halls[:, 0]), behind)
+        if rows.any():
+            behind[rows] = self._straight(played[rows], after[rows], ~voice.any(1)[rows])
         voice = voice * self.until(n)
         room = (self.behind.uniform(n, 0, 1) < 0.6)[:, None]
         source = voice + room * self.behind.own_room(voice) + behind
@@ -286,10 +359,12 @@ class Material:
             played=played,
             setting=loop.Setting(
                 rooms=halls,
-                delay=self.behind.uniform(n, 192, 1200).long(),
+                delay=delay,
                 gain_db=torch.stack([end - rise, end], 1),
                 walk=walk,
                 channel_db=channel,
                 shift=self.shift(n),
+                feed=feed,
+                after=after,
             ),
         )

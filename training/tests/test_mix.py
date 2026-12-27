@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
@@ -77,6 +79,82 @@ def test_much_of_the_music_comes_through_the_hall(material, monkeypatch):
     hall = b.setting.rooms[k, 0]
     heard = b.source[k, F.RATE : F.RATE + len(hall)]
     assert torch.nn.functional.cosine_similarity(heard, hall, dim=0) > 0.999
+
+
+@pytest.fixture
+def band_only(material, monkeypatch):
+    """The voice is over after a quarter of a second, and what stands behind it is one instrument."""
+    voice = np.zeros(mix.SAMPLES, np.float32)
+    voice[:12_000] = np.random.default_rng(0).standard_normal(12_000)
+    monkeypatch.setattr(material, "_voice", lambda sung=None: voice)
+    monkeypatch.setattr(material.behind, "own_room", torch.zeros_like)
+    monkeypatch.setattr(mix, "OTHERS", 0.0)
+    monkeypatch.setattr(mix, "SECOND", 0.0)
+
+
+def test_music_that_the_canceller_hears_in_the_pa_is_a_return(material, band_only, monkeypatch):
+    """It goes to the PA a second time, late. Where nobody tells the canceller of it, it has to stay."""
+    monkeypatch.setattr(mix, "STRAIGHT", 0.0)
+    monkeypatch.setattr(mix, "THROUGH_HALL", 1.0)
+    b = material.batch(24, (-30.0, -20.0), fed=0.5)
+    b.setting.walk[:] = 0
+    fed, plays = b.setting.feed > 0, b.played.std(1) > 0
+    assert min((fed & plays).sum(), (~fed & plays).sum()) >= 5
+    late = slice(mix.SAMPLES // 2, None)
+    stays = b.source[:, late].any(1)
+    assert not stays[plays & fed].any() and stays[plays & ~fed].all()
+    mic, back = train.heard(b, train.PAIR["both"], VoiceNet(8, 2))
+    added = (mic - b.source)[:, late].std(1) / b.played[:, late].std(1)
+    assert ((added > 0.7) & (added < 1.4))[plays & fed].all(), added[plays & fed]
+    assert (added < 0.3)[plays & ~fed].all(), added[plays & ~fed]
+    # And it is expected there. Elsewhere only a held note is, by chance, which the network must not trust.
+    alike = torch.nn.functional.cosine_similarity(mic[:, late], back[:, late])
+    assert alike[plays & fed].median() > 0.7
+
+
+def test_what_comes_straight_from_the_stage_as_well_has_to_stay(material, band_only, monkeypatch):
+    monkeypatch.setattr(mix, "THROUGH_HALL", 1.0)
+    monkeypatch.setattr(mix, "STRAIGHT", 1.0)
+
+    def click(n):
+        x = torch.zeros(n, mix.SAMPLES)
+        x[:, F.RATE] = mix.SAMPLES**0.5
+        return x
+
+    monkeypatch.setattr(material.behind, "draw", click)
+    b = material.batch(32, (-30.0, -20.0), fed=1.0)
+    behind = b.source[:, F.RATE :].abs()
+    level = 20 * torch.log10(behind.amax(1) / b.played.abs().amax(1))
+    assert (level > -13).all() and (level < 7).all()
+    # Before the PA is heard, and before the way of the canceller begins if that leaves 1.5 m.
+    late = behind.argmax(1)
+    pa = b.setting.delay + mix.first_sound(b.setting.rooms)
+    assert (late >= 210).all() and (late <= b.setting.after.clamp(min=211)).all()
+    assert ((pa - b.setting.after) >= 47).all() and ((pa - b.setting.after) <= 481).all()
+
+
+def test_a_silent_microphone_always_hears_something_that_stays(material, monkeypatch):
+    """Beside silence no return is small enough: such loops cost a thousand times as much as all others."""
+    monkeypatch.setattr(mix, "STRAIGHT", 0.0)
+    monkeypatch.setattr(mix, "THROUGH_HALL", 1.0)
+    monkeypatch.setattr(material, "_voice", lambda sung=None: np.zeros(mix.SAMPLES, np.float32))
+    monkeypatch.setattr(mix, "OTHERS", 0.0)
+    b = material.batch(16, (-30.0, -20.0), fed=1.0)
+    level = 20 * torch.log10(b.source.std(1) / b.played.std(1))
+    assert (level > -14).all(), level
+
+
+def test_the_pa_also_plays_other_voices_and_more_than_one_instrument(material, monkeypatch):
+    drawn = []
+    draw = material.behind.draw
+    monkeypatch.setattr(material.behind, "draw", lambda n: drawn.append(n) or draw(n))
+    voices = []
+    voice = material._voice
+    monkeypatch.setattr(material, "_voice", lambda sung=None: voices.append(1) or voice(sung))
+    x = material._band(draw(200), None)
+    assert 25 <= len(voices) <= 60 and 70 <= sum(drawn) <= 130
+    level = x.std(1)
+    assert ((level - 1).abs() < 1e-3)[level > 0].all() and (level == 0).sum() < 10
 
 
 def test_a_chord_is_several_notes_that_stand_still(material):
@@ -225,10 +303,39 @@ def test_the_music_comes_through_the_hall_the_loop_goes_on_in(only_clicks, monke
         return b.source, torch.zeros_like(b.source)
 
     monkeypatch.setattr(train, "heard", heard)
+    # Where the canceller hears the music, it is not in the source at all.
+    kinds = [replace(kind, fed=0.0) for kind in train.PAIR.values()]
     for _ in range(3):
-        train.fill(train.Pool(24), only_clicks, None, 24, *train.PAIR.values(), halls=halls)
+        train.fill(train.Pool(24), only_clicks, None, 24, *kinds, halls=halls)
     for b in seen:
         assert (in_its_hall(b) > 0.999).all(), in_its_hall(b)
+
+
+def test_a_loop_that_goes_on_keeps_the_sound_of_its_pa(only_clicks, monkeypatch):
+    """What is learned from the one is no way from the other."""
+    seen, halls = [], train.Halls()
+
+    def heard(b, kind, net, halls):
+        seen.append(b)
+        halls.learned = [torch.zeros(48, 1) for _ in range(3)]
+        return b.source, torch.zeros_like(b.source)
+
+    monkeypatch.setattr(train, "heard", heard)
+    monkeypatch.setattr(only_clicks, "_straight", lambda played, *_: torch.zeros_like(played))
+    for _ in range(2):
+        train.fill(train.Pool(48), only_clicks, None, 48, *train.PAIR.values(), halls=halls)
+    first, second = seen
+    # Its gain begins where it had ended.
+    same = first.setting.gain_db[:, 1] == second.setting.gain_db[:, 0]
+    assert 0.5 < same.float().mean() < 0.95
+    for name in ("feed", "after"):
+        old, new = getattr(first.setting, name), getattr(second.setting, name)
+        assert new[same].equal(old[same]), name
+    for b in seen:
+        fed, plays = b.setting.feed > 0, b.played.any(1)
+        assert 0.4 < fed.float().mean() < 0.8
+        assert (b.source.any(1) == (plays & ~fed)).all()
+        assert ((b.loud() > 0) == (plays & fed)).all()
 
 
 def test_the_second_look_of_a_check_is_all_about_the_other_voice(only_clicks, material, monkeypatch):
@@ -424,6 +531,10 @@ def test_where_much_comes_back_purity_goes_first_and_elsewhere_the_voice():
     back = voice.roll(3_000, 1) * 10 ** (torch.tensor([-60.0, -30.0, -25.0, -19.0]) / 20)[:, None]
     keeps = train.calm(voice + back, voice)
     assert keeps.tolist() == pytest.approx([1, 1, 0.5, 0], abs=0.02)
+    # What the PA plays besides does not grow with every word.
+    music = torch.randn(4, 24_000, generator=torch.Generator().manual_seed(1)) * 0.3
+    besides = train.calm(voice + back + music, voice, (music**2).mean(1))
+    assert besides.tolist() == pytest.approx([1, 1, 0.5, 0], abs=0.15)
 
     window = torch.tensor(F.windows()[0], dtype=torch.float32)
 
@@ -475,7 +586,7 @@ def test_pool_keeps_quiet_voices_precise():
     pool = train.Pool(4)
     x = torch.randn(3, mix.SAMPLES) * 1e-4
     pool.add(x, x * 0.5, x * 2)
-    mic, target, back = pool.draw(2, torch.device("cpu"))
+    mic, target, back, _ = pool.draw(2, torch.device("cpu"))
     assert pool.filled == 3
     assert (back.std(1) / mic.std(1) - 2).abs().max() < 1e-3
     ratio = mic.std(1) / target.std(1)
@@ -488,7 +599,7 @@ def test_pool_keeps_a_quiet_stage_beside_a_loud_howl():
     howl, stage = torch.randn(2, 2, mix.SAMPLES)
     howl, stage = howl / howl.abs().amax(1, keepdim=True), stage * 3e-5
     pool.add(howl, stage, howl)
-    mic, target, _ = pool.draw(1, torch.device("cpu"))
+    mic, target, *_ = pool.draw(1, torch.device("cpu"))
     kept = (target / mic.abs().max())[0]
     likeness = torch.nn.functional.cosine_similarity(kept[None], stage)
     assert likeness.max() > 0.9999

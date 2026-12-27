@@ -175,6 +175,12 @@ enum Command {
         gain: f32,
         #[arg(long)]
         moving: bool,
+        /// What the PA plays beside the microphone, as loud as it is.
+        #[arg(long)]
+        music: Option<PathBuf>,
+        /// The canceller hears all that the PA plays, and no loudspeaker sooner than so many samples later.
+        #[arg(long)]
+        feed: Option<usize>,
         /// What to put into the channel, as in the score.
         #[arg(long, default_value = "none")]
         processor: String,
@@ -686,6 +692,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             delay,
             gain,
             moving,
+            music,
+            feed,
             processor: name,
             source,
             out,
@@ -693,8 +701,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             let bank = read_bank(&rooms)?;
             let room = bank.get(room).ok_or("no such room")?;
             let (x, rate) = read_wav(&source)?;
+            let music = music.map(|m| read_wav(&m)).transpose()?;
+            let music = music.map_or(Vec::new(), |(m, _)| m);
             let mut p = processor(&name)?.0();
-            let run = ClosedLoop::new(room, delay, gain, moving).run(&x, p.as_mut());
+            if let Some(after) = feed
+                && !p.with_feed(after)
+            {
+                return Err(format!("`{name}` has no canceller that could use the feed").into());
+            }
+            let run = ClosedLoop::new(room, delay, gain, moving)
+                .with_band(&music)
+                .run(&x, p.as_mut());
             write_wav(&out, &run.mic, rate)?;
         }
     }

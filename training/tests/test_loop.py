@@ -68,6 +68,67 @@ def test_gpu_loop_equals_rust_loop(bench, tmp_path, inputs, walk, cancel, shift)
         assert np.abs(got[k] - want).max() < 1e-6
 
 
+@pytest.mark.parametrize("walk", [0.0, 1.0])
+def test_gpu_loop_equals_rust_loop_when_the_pa_plays_music(bench, tmp_path, walk):
+    """The canceller of the first loop hears what the PA plays, that of the second its own output."""
+    rooms.make_bank(tmp_path / "bank.dfir", 2, seed=8)
+    bank = rooms.read_bank(tmp_path / "bank.dfir")
+    n = 96_000
+    random = np.random.default_rng(0)
+    x, music = random.standard_normal((2, 2, n)).astype(np.float32) * 0.01
+    x[:, 20_000:30_000] = 0
+    gain, delay, after = [-4.0, -9.0], [200, 1111], [250, 0]
+    fed = torch.tensor([1.0, 0.0])
+    torch.manual_seed(2)
+    net = VoiceNet(16, 2)
+    torch.nn.init.constant_(net.out.bias, 3.0)
+    (tmp_path / "net.dfnn").write_bytes(export.pack(net, {}))
+    loops = setting(bank, gain, delay, walk)
+    # There the feed is as loud as the own output is in the module, before the gain to the PA.
+    loops.feed, loops.after = fed * 10 ** (-torch.tensor(gain) / 20), torch.tensor(after)
+    given = {"music": torch.tensor(music), "loud": torch.ones(2)}
+    got = loop.run(torch.tensor(x), loops, net, torch.full((2,), 0.9995), True, **given)[0].numpy()
+    for k in range(2):
+        for name, sound in (("in", x), ("music", music)):
+            sf.write(tmp_path / f"{name}.wav", sound[k], 48_000, subtype="FLOAT")
+        command = [bench, "loop", "--rooms", tmp_path / "bank.dfir", "--room", k, "--delay", delay[k]]
+        command += ["--gain", gain[k], "--music", tmp_path / "music.wav", *(["--moving"] if walk else [])]
+        command += ["--feed", after[k]] if fed[k] else []
+        command += ["--processor", f"bare:{tmp_path / 'net.dfnn'}", tmp_path / "in.wav", tmp_path / "out.wav"]
+        subprocess.run([str(c) for c in command], check=True)
+        want, _ = sf.read(tmp_path / "out.wav", dtype="float32")
+        assert np.abs(want - x[k]).max() > 0.002, "the loop is not felt"
+        assert np.abs(got[k] - want).max() < 1e-5, k
+
+
+def test_a_microphone_that_hears_nothing_of_the_pa_teaches_nothing():
+    """The PA plays on when a microphone is turned down. From that it would learn that the hall has gone silent."""
+    random = torch.manual_seed(0)
+    n = 200 * F.HOP
+    pa = torch.randn(1, n, generator=random).expand(2, n) * 0.1
+    # After 13 ms at half the level, and 60 dB below that.
+    back = torch.nn.functional.pad(pa, (640, 0))[:, :n] * torch.tensor([0.5, 0.0005])[:, None]
+    fed, after = torch.full((2,), True), torch.full((2,), 500.0)
+    # Nobody speaks, and a good network lets nothing through.
+    canceller = Canceller(
+        lambda block, back: torch.zeros_like(block), torch.full((2,), 0.9995), True, None, fed, after
+    )
+
+    def hears(mic):
+        for block, played in zip(
+            mic.split(F.HOP, 1), torch.nn.functional.pad(pa, (F.HOP, 0)).split(F.HOP, 1)
+        ):
+            canceller.hear_pa(played)
+            canceller(block)
+        return canceller.way.clone()
+
+    first = hears(back)
+    assert first[0].abs().max() > 0.1 and first[1].abs().max() == 0
+    # Then the first one is turned down as well. What it knows stays.
+    later = hears(back * torch.tensor([0.001, 1000.0])[:, None])
+    assert later[0].allclose(first[0], atol=0.1 * first[0].abs().max()) and later[1].abs().max() > 0.1
+
+
 def test_a_prediction_that_makes_it_worse_starts_again_and_the_others_go_on():
     """No loop above comes to that point. The microphone may be carried elsewhere at once."""
     late = [torch.zeros(2, F.HOP)]
