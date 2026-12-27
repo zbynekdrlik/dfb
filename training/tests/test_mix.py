@@ -134,11 +134,15 @@ def test_what_comes_straight_from_the_stage_as_well_has_to_stay(material, band_o
     assert ((pa - b.setting.after) >= 47).all() and ((pa - b.setting.after) <= 481).all()
 
 
-def test_a_silent_microphone_always_hears_something_that_stays(material, monkeypatch):
+@pytest.mark.parametrize("faint", [0.0, 1 / 32767])
+def test_a_silent_microphone_always_hears_something_that_stays(material, monkeypatch, faint):
     """Beside silence no return is small enough: such loops cost a thousand times as much as all others."""
     monkeypatch.setattr(mix, "STRAIGHT", 0.0)
     monkeypatch.setattr(mix, "THROUGH_HALL", 1.0)
-    monkeypatch.setattr(material, "_voice", lambda sung=None: np.zeros(mix.SAMPLES, np.float32))
+    quiet = np.zeros(mix.SAMPLES, np.float32)
+    # The smallest number a recording knows is no voice.
+    quiet[1_000] = faint
+    monkeypatch.setattr(material, "_voice", lambda sung=None: quiet)
     monkeypatch.setattr(mix, "OTHERS", 0.0)
     b = material.batch(16, (-30.0, -20.0), fed=1.0)
     level = 20 * torch.log10(b.source.std(1) / b.played.std(1))
@@ -368,6 +372,44 @@ def test_a_loop_that_goes_on_keeps_the_sound_of_its_pa(only_clicks, monkeypatch)
         assert 0.4 < fed.float().mean() < 0.8
         assert ((in_its_hall(b) > 0.999) == (plays & ~fed)).all()
         assert ((b.loud() > 0) == (plays & fed)).all()
+
+
+def test_a_loop_that_goes_on_plays_a_band_only_where_the_canceller_hears_it(only_clicks, monkeypatch):
+    """Another voice that nobody tells the canceller of has to stay. That was decided by the feed drawn for the
+    example, and most loops then went on with the feed they had."""
+    seen, halls = [], train.Halls()
+
+    def heard(b, kind, net, halls):
+        seen.append(b)
+        halls.learned = [torch.zeros(48, 1) for _ in range(3)]
+        return b.source, torch.zeros_like(b.source)
+
+    monkeypatch.setattr(train, "heard", heard)
+    monkeypatch.setattr(only_clicks, "_band", lambda played, sung: played.roll(F.RATE, 1))
+    for _ in range(3):
+        train.fill(train.Pool(48), only_clicks, None, 48, *train.PAIR.values(), halls=halls)
+    for b in seen:
+        band = b.played.abs().argmax(1) == 2 * F.RATE
+        assert 0.4 < band.float().mean() < 0.8
+        assert band.equal(b.setting.feed > 0)
+
+
+def test_it_is_known_how_loud_the_music_is_in_every_microphone(material, monkeypatch):
+    """What a loop has to keep of its voice is decided by what comes back of it, without the music. In a microphone
+    that walks through the hall that was wrong by up to 4 dB."""
+    monkeypatch.setattr(mix, "THROUGH_HALL", 1.0)
+    monkeypatch.setattr(material, "_band", lambda played, sung: played)
+    noise = torch.randn(24, mix.SAMPLES, generator=torch.manual_seed(2))
+    monkeypatch.setattr(material.behind, "draw", lambda n: noise[:n])
+    # Nearly nothing goes round, and what the PA plays is quieter in a far microphone too.
+    b = material.batch(24, (-40.0, -16.0), fed=1.0)
+    b.setting.walk[:12], b.setting.walk[12:] = 0.0, 1.0
+    b.setting.channel_db[:] = float("nan")
+    b.source[:] = 0
+    monkeypatch.setattr(train, "calm", lambda mic, target, music: music)
+    mic, _ = loop.run(b.source, b.setting, music=b.played, loud=b.loud())
+    wrong = 10 * torch.log10(train.kept_by_ear(b, mic) / (mic**2).mean(1))
+    assert wrong.abs().max() < 0.7, wrong
 
 
 def test_the_second_look_of_a_check_is_all_about_the_other_voice(only_clicks, material, monkeypatch):
