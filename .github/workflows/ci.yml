@@ -13,23 +13,18 @@ permissions:
   contents: read
 
 env:
-  CARGO_TARGET_DIR: /home/dfb/actions-runner/_work/_target
   CARGO_TERM_COLOR: always
-  # The runner's service starts without the Rust tools in its path.
-  RUSTUP_HOME: /opt/rust/rustup
-  # dev1 is shared and runs hot.
-  CARGO_BUILD_JOBS: 4
-  RUST_TEST_THREADS: 4
-  RAYON_NUM_THREADS: 6
+  # The one the plug-in is built with.
+  RUST: 1.101.0
   OMP_NUM_THREADS: 1
 
-# The repository is public and the runner stands on a computer of ours, so code of a fork is not run here.
-# A fork could change this file too: what really holds is the setting that asks for our approval first.
+# On GitHub's computers, not on ours: the checks of a repository that everybody may see cost
+# nothing there, and dev1 is shared. So nothing here may need a recording of our people.
 jobs:
   version:
     # On main itself the version is the one of main.
-    if: github.ref != 'refs/heads/main' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, dev1-dfb]
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -47,29 +42,36 @@ jobs:
           test "$highest" = "$rust" && test "$rust" != "${main:-0.0.0}"
 
   rust:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, dev1-dfb]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: echo /opt/rust/cargo/bin >> "$GITHUB_PATH"
+      - name: Rust
+        run: rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt,llvm-tools && rustup default "$RUST"
+      - uses: Swatinem/rust-cache@v2
+      - name: The coverage tool and what the test host needs
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy libasound2t64 libfontconfig1 libfreetype6
+          test "$(cargo llvm-cov --version 2>/dev/null)" = "cargo-llvm-cov 0.9.3" || cargo install --locked --force cargo-llvm-cov@0.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: All tests
-        run: nice -n 10 cargo test --workspace --locked
+        run: cargo test --workspace --locked
       # Counting every line makes the inner loops up to 40 times slower: the threads of a process wait for each other at
       # the counters, and no loop with a counter becomes vector instructions. So
       #  - a loop counts in a register until it ends (a test of 552 s takes 32 s). The compiler crashes on
       #    `real_time.rs` with that, which is why only unit tests and `parity` are counted;
       #  - the tests that run the whole shipped network are left to the step above.
       # RUSTFLAGS takes the place of `.cargo/config.toml`, so the processor is named here again.
-      # The coverage tools are installed for this toolchain, not for the newest one. Not with nextest: it gives every
-      # test a process of its own, and the scores that several tests look at would be made again for each of them.
+      # Not with nextest: it gives every test a process of its own, and the scores that several tests look at would be
+      # made again for each of them.
       - name: Coverage
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3 -C llvm-args=-do-counter-promotion
         run: >
-          nice -n 10 cargo +1.99.1 llvm-cov --workspace --locked --lib --test parity
+          cargo llvm-cov --workspace --locked --lib --test parity
           --ignore-filename-regex 'main\.rs|/vendor/' --fail-under-lines 90 --
           --skip any_blocks_give_the_same_sound --skip switched_off_it_passes_the_microphone_lower
           --skip the_levels_are_counted --skip the_canceller_knows_of_an_odd_block_and_of_a_break
@@ -77,26 +79,27 @@ jobs:
           --skip it_learns_the_hall_from_what_the_pa_plays --skip a_silent_pa_is_no_missing_one
           --skip noise_and_clicks_are_no_pa --skip what_comes_sooner_than_the_setting_is_not_learned
       - name: The plug-in in a host
-        run: nice -n 10 crates/dfb-plugin/check.sh
+        run: crates/dfb-plugin/check.sh
 
   # The file that ships.
   windows:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, dev1-dfb]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: echo /opt/rust/cargo/bin >> "$GITHUB_PATH"
+      - name: Rust
+        run: rustup toolchain install "$RUST" --profile minimal --target x86_64-pc-windows-gnu && rustup default "$RUST"
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update -q && sudo apt-get install -qy gcc-mingw-w64-x86-64
       - name: The plug-in for Windows
         run: |
           set -euo pipefail
-          nice -n 10 cargo build --release --locked -p dfb-plugin --target x86_64-pc-windows-gnu
-          dll=$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/dfb_plugin.dll
+          cargo build --release --locked -p dfb-plugin --target x86_64-pc-windows-gnu
+          dll=target/x86_64-pc-windows-gnu/release/dfb_plugin.dll
           x86_64-w64-mingw32-objdump -p "$dll" | grep -w GetPluginFactory
 
   python:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, dev1-dfb]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
@@ -105,9 +108,11 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
     steps:
       - uses: actions/checkout@v5
-      - run: echo /opt/rust/cargo/bin >> "$GITHUB_PATH"
-        working-directory: .
+      - name: Rust
+        run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - uses: Swatinem/rust-cache@v2
+      - run: pipx install uv==0.9.18
       - run: uv sync --locked
       - run: uv run ruff format --check .
       - run: uv run ruff check .
-      - run: nice -n 10 uv run pytest -q
+      - run: uv run pytest -q
