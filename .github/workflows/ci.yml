@@ -57,8 +57,9 @@ jobs:
           test "$(cargo llvm-cov --version 2>/dev/null)" = "cargo-llvm-cov 0.9.3" || cargo install --locked --force cargo-llvm-cov@0.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The processor is another one from run to run, and a test compares times.
       - name: All tests
-        run: cargo test --workspace --locked
+        run: lscpu | grep "Model name" && cargo test --workspace --locked
       # Counting every line makes the inner loops up to 40 times slower: the threads of a process wait for each other at
       # the counters, and no loop with a counter becomes vector instructions. So
       #  - a loop counts in a register until it ends (a test of 552 s takes 32 s). The compiler crashes on

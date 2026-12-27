@@ -28,13 +28,17 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// A gain with a memory that dies away, as the state of a network does.
+/// A gain with a memory that dies away. It ends at zero as all memories of the crate do: what is measured is the
+/// crate, not this one. An Intel processor needs three times as long for the smallest numbers.
 struct Leaky(Vec<f32>);
 
 impl FrameGain for Leaky {
     fn gains(&mut self, power: &[f32], out: &mut [f32]) {
         for ((s, p), o) in self.0.iter_mut().zip(power).zip(out) {
             *s = 0.9 * *s + 0.1 * p;
+            if *s < 1e-25 {
+                *s = 0.0;
+            }
             *o = *s / (*s + 1e-9);
         }
     }
