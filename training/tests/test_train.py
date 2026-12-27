@@ -114,3 +114,25 @@ def test_weights_say_when_they_have_learned_from_our_own_recordings(home):
     assert own.MARK in data("ours", "--own", str(ours))
     # What was learned stays in the weights, whatever they learn from later.
     assert own.MARK in data("later", "--init", str(home / "runs" / "ours" / "last.dfnn"))
+
+
+@pytest.mark.parametrize("n", [1, 6, 7])
+def test_a_step_in_two_halves_learns_the_same_as_in_one(n):
+    """Beside a training other programs need the card as well. It must not change what is learned."""
+    torch.manual_seed(0)
+    window = torch.tensor(F.windows()[0], dtype=torch.float32)
+    mic, voice, back = torch.randn(3, n, 9_600) * torch.logspace(-3, 0, n)[None, :, None]
+    signals = (mic + back, voice, back, torch.linspace(0.2, 1, n))
+    net = train.VoiceNet(8, 2)
+
+    def cost_of(mic, target, back, keeps):
+        return train.loss_of(net, mic, target, window, 3.0, back, 0.02, keeps)
+
+    found = []
+    for pieces in (1, 2):
+        net.zero_grad()
+        cost = train.learn(cost_of, signals, pieces)
+        found.append((cost, torch.cat([p.grad.flatten() for p in net.parameters()])))
+    (whole, slopes), (halves, same) = found
+    assert halves == pytest.approx(whole, rel=1e-5) and slopes.abs().max() > 0
+    assert (same - slopes).abs().max() < 1e-4 * slopes.abs().max()

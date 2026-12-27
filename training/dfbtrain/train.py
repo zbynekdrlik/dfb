@@ -22,6 +22,7 @@ import random
 import subprocess
 import time
 from dataclasses import dataclass, fields, replace
+from functools import partial
 from itertools import accumulate, pairwise
 from pathlib import Path
 
@@ -141,6 +142,17 @@ def loss_of(net, mic, target, window, lost=2.0, back=None, beside=0.02, keeps=No
     # A few examples at a time, each time made again for the way back: a card has no room for all of them.
     parts = [slice(k, k + 8) for k in range(0, len(mic), 8)]
     return sum(checkpoint(cost, rows, use_reentrant=False) for rows in parts) / len(mic)
+
+
+def learn(cost_of, signals, pieces=2):
+    """Adds the slopes of `cost_of(*signals)` to the parameters and returns the cost. The examples go through one half
+    after the other: the slopes are the same, and other programs find room on the card."""
+    n, total = len(signals[0]), 0.0
+    for part in zip(*(x.split(math.ceil(n / pieces)) for x in signals)):
+        cost = cost_of(*part) * (len(part[0]) / n)
+        cost.backward()
+        total += cost.item()
+    return total
 
 
 class Pool:
@@ -423,17 +435,16 @@ def main(argv=None):
     for step in range(done + 1, args.steps + 1):
         if step % REFILL == 0:
             fill(pool, material, steady, args.loops, *kinds_at(step), halls=halls)
-        loss = cost_of(net, *pool.draw(args.batch, device))
         for group in optimiser.param_groups:
             group["lr"] = args.rate * share_of_rate(step / args.steps)
         optimiser.zero_grad(set_to_none=True)
-        loss.backward()
+        loss = learn(partial(cost_of, net), pool.draw(args.batch, device))
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         optimiser.step()
         with torch.no_grad():
             for s, n in zip(steady.parameters(), net.parameters()):
                 s.lerp_(n, min(0.002, 10 / (10 + step)) if step > 100 else 1.0)
-        total, count = total + loss.item(), count + 1
+        total, count = total + loss, count + 1
         if step % args.every == 0 or step == args.steps:
             row = {
                 "step": step,
