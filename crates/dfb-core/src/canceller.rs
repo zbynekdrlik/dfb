@@ -1215,6 +1215,116 @@ mod tests {
         }
     }
 
+    /// Only listens.
+    struct Listens(Vec<f32>);
+    impl FrameGain for Listens {
+        fn gains(&mut self, power: &[f32], g: &mut [f32]) {
+            self.0.copy_from_slice(power);
+            g.fill(1.0);
+        }
+        fn reset(&mut self) {}
+    }
+
+    /// Knows how loud the voice is in each bin and lets as much through. Keeps how loud the return is and how loud it
+    /// was expected in 4 to 11 kHz.
+    struct Knows {
+        voice: Vec<f32>,
+        comes: Vec<f32>,
+        expected: f32,
+    }
+    const TOP: std::ops::Range<usize> = 85..235;
+    impl FrameGain for Knows {
+        fn gains(&mut self, _: &[f32], _: &mut [f32]) {}
+        fn reset(&mut self) {}
+    }
+    impl PairGain for Knows {
+        fn gains_and_shares(&mut self, p: &[f32], b: &[f32], g: &mut [f32], s: &mut [f32]) {
+            self.expected += b[TOP].iter().sum::<f32>();
+            for ((g, p), v) in g.iter_mut().zip(p).zip(&self.voice) {
+                *g = (v / (p + 1e-20)).min(1.0).sqrt();
+            }
+            s.fill(0.0);
+        }
+    }
+
+    /// Somebody speaks in front of a loudspeaker that brings the voice back 12 ms later, as loud as it is, to a hand
+    /// that moves by `cm` back and forth. How far what is expected in the top is from what comes, dB, in the last
+    /// three of eight seconds.
+    fn expected_from_a_hand_db(cm: f32) -> f32 {
+        let turn = std::f32::consts::TAU;
+        let any = noise(240, 21);
+        // Tones up to 11 kHz, weaker towards the top as in a voice, each with syllables of its own.
+        let tones: Vec<[f32; 4]> = (any.as_chunks::<4>().0.iter().enumerate())
+            .map(|(k, a)| {
+                let hz = 300.0 + 180.0 * k as f32 + 80.0 * a[0];
+                [
+                    hz,
+                    a[1] * 4.0,
+                    4.0 + a[2],
+                    0.02 / (1.0 + (hz / 1_000.0).powi(2)),
+                ]
+            })
+            .collect();
+        let voice = |t: f32| -> f32 {
+            if t.max(0.0) % 1.5 > 1.0 {
+                return 0.0;
+            }
+            (tones.iter())
+                .map(|[hz, phase, syllables, size]| {
+                    let loud = (turn * syllables * t + phase).sin().max(0.0);
+                    size * loud * (turn * (hz * t).fract() + phase).sin()
+                })
+                .sum()
+        };
+        let mut ears = [0, 1].map(|_| Stft::new(1024, 64, Listens(vec![0.0; 513])));
+        let knows = Knows {
+            voice: vec![0.0; 513],
+            comes: Vec::new(),
+            expected: 0.0,
+        };
+        let mut c = Canceller::new(1024, 64, knows);
+        for k in 0..6_000 {
+            let at = |n: usize| (k * 64 + n) as f32 / 48_000.0;
+            let of = |sound: &dyn Fn(f32) -> f32| -> Vec<f32> {
+                (0..64).map(|n| sound(at(n))).collect()
+            };
+            // What was played one step ago, and that is the voice of one more step before.
+            let pa = of(&|t| voice(t - 128.0 / 48_000.0));
+            let own = of(&voice);
+            let back = of(&|t| {
+                let away = 1.4 * cm * (turn * 0.7 * t).sin();
+                voice(t - 64.0 / 48_000.0 - 0.012 - away / 34_300.0)
+            });
+            let mut block: Vec<f32> = own.iter().zip(&back).map(|(v, b)| v + b).collect();
+            for (ear, sound) in ears.iter_mut().zip([own, back]) {
+                ear.process_hop(&mut sound.clone());
+            }
+            let knows = c.stft.gain_mut();
+            knows.voice.copy_from_slice(&ears[0].gain().0);
+            knows.comes.push(ears[1].gain().0[TOP].iter().sum());
+            if k == 3_750 {
+                knows.expected = 0.0;
+                knows.comes.clear();
+            }
+            assert_eq!(c.process_hop_with(&mut block, Some(&pa)), Fault::None);
+        }
+        let knows = c.stft.gain();
+        10.0 * (knows.expected / knows.comes.iter().sum::<f32>()).log10()
+    }
+
+    /// The way of the wave turns by a whole circle within 3.4 cm at 10 kHz, and cannot be learned. How loud the PA
+    /// comes back can (it whistled at 6 to 10 kHz in front of the loudspeakers, 27.12.2026).
+    #[test]
+    fn the_top_is_expected_as_loud_as_it_comes_back_also_in_a_hand_that_moves() {
+        let [still, calm, lively] = [0.0, 1.0, 3.0].map(expected_from_a_hand_db);
+        println!(
+            "expected against what comes: {still:.1} dB on a stand, {calm:.1} and {lively:.1} dB in a hand"
+        );
+        assert!(still.abs() < 4.0, "on a stand {still} dB");
+        assert!(calm.abs() < 4.0, "in a calm hand {calm} dB");
+        assert!(lively.abs() < 4.0, "in a lively hand {lively} dB");
+    }
+
     #[test]
     fn a_muted_microphone_sends_nothing() {
         let mut c = Canceller::new(1024, 64, Trusting);
