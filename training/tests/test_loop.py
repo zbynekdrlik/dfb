@@ -8,7 +8,7 @@ import pytest
 import soundfile as sf
 import torch
 
-from dfbtrain import export, loop, rooms
+from dfbtrain import export, hand, loop, rooms
 from dfbtrain import features as F
 from dfbtrain.canceller import Canceller
 from dfbtrain.model import VoiceNet
@@ -215,3 +215,42 @@ def test_channel_closes_in_pauses():
     gain = y.std(1) / x.std(1)
     assert 0.85 < gain < 1.01
     assert abs(20 * torch.log10(y[0, -9600:].std() / x[0, -9600:].std()) + 12) < 0.5
+
+
+def tone_in_a_hand(hz, cm):
+    """What comes back of a tone, every 10 ms: how much farther its way is, in centimetres, and how loud it is."""
+    n = 10 * F.RATE
+    bank = np.zeros((2, 2, 12_000), np.float32)
+    bank[:, :, 200] = 0.5
+    loops = setting(bank, [-200.0, -200.0], [480, 480])
+    if cm is not None:
+        random = torch.Generator().manual_seed(3)
+        loops.hand = hand.path(torch.full((2,), cm), n // F.HOP, random)
+    turn = 2 * np.pi * hz * torch.arange(n, dtype=torch.float64) / F.RATE
+    tone = (0.001 * torch.sin(turn)).float().expand(2, n)
+    mic = loop.run(torch.zeros(2, n), loops, music=tone, loud=torch.ones(2))[0]
+    # The sound was played 680 samples before, and the hand never comes to half a wave from there.
+    parts = (mic * torch.exp(-1j * (turn - 2 * np.pi * hz * 680 / F.RATE))).unfold(1, 480, 480).mean(2)
+    # A microphone that is as good as closed hears less of the PA as well.
+    parts = (parts / 10 ** (loops.reach_db()[:, None] / 20))[:, 10:].numpy() / -0.00025j
+    return -np.angle(parts) / 2 / np.pi * 34_300 / hz, np.abs(parts)
+
+
+def test_a_hand_moves_the_microphone_as_much_as_is_said_and_leaves_the_level():
+    for cm in (None, 0.0):
+        assert np.abs(tone_in_a_hand(2_000.0, cm)[0]).max() < 0.02, "on a stand"
+    for cm in (1.0, 3.0):
+        where, _ = tone_in_a_hand(2_000.0, cm)
+        assert np.sqrt((where**2).mean()) == pytest.approx(cm, rel=0.35)
+    for hz in (500.0, 4_000.0, 10_000.0):
+        assert np.abs(tone_in_a_hand(hz, 1.0)[1] - 1).max() < 0.05, hz
+
+
+def test_a_hand_that_does_not_move_changes_nothing_in_a_loop():
+    bank = np.stack([rooms.make_room(np.random.default_rng(k)) for k in (4, 5)]).astype(np.float32)
+    x = torch.randn(2, 48_000, generator=torch.manual_seed(0)) * 0.01
+    for walk in (0.0, 1.0):
+        loops = setting(bank, [-3.0, -9.0], [200, 1111], walk)
+        still = loop.run(x, loops)[0]
+        loops.hand = torch.zeros(2, 3, 751)
+        assert (loop.run(x, loops)[0] - still).abs().max() < 5e-5

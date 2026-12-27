@@ -11,6 +11,7 @@ import torch
 
 from dfbtrain import features as F
 from dfbtrain.canceller import Canceller
+from dfbtrain.hand import CORNERS, WAITS, Hand, direction
 
 #: A loop gain below this, dB, is a microphone that the loudspeakers hardly reach, not one that is quieter in the PA.
 FAR_DB = -14.0
@@ -30,6 +31,7 @@ class Setting:
     # loudspeaker is heard yet.
     feed: torch.Tensor | None = None
     after: torch.Tensor | None = None
+    hand: torch.Tensor | None = None  # where the hand is, from `hand.path`; None for a stand
 
     def reach_db(self):
         """How much less of the PA comes to each microphone than its hall says."""
@@ -126,6 +128,10 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
     irs = torch.nn.functional.pad(setting.rooms, (0, parts * hop - taps)).reshape(batch, 2, parts, hop)
     irs = torch.fft.rfft(irs, 2 * hop).flip(2)
     here, way = irs[:, 0], (irs[:, 1] - irs[:, 0]) * setting.walk[:, None, None]
+    hand = Hand(setting.hand) if setting.hand is not None else None
+    if hand is not None:
+        assert int(setting.delay.min()) >= hop + WAITS, "no time for the hand"
+        comes = torch.nn.functional.one_hot(direction(parts, device), len(CORNERS)).flip(0).to(irs.dtype)
     walking = bool(setting.walk.any())
 
     past = torch.zeros(batch, 2 * parts, hop + 1, dtype=torch.complex64, device=device)
@@ -133,6 +139,8 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
     speaker = torch.zeros(batch, longest + samples, device=device)
     rows = torch.arange(batch, device=device)[:, None]
     reach = torch.arange(-hop, hop, device=device)[None] + longest - setting.delay[:, None]
+    if hand is not None:
+        reach = reach + WAITS
     process = Streaming(net, batch, device) if net is not None else _nothing
     feed = setting.feed
     told = (feed > 0, setting.after) if feed is not None else ()
@@ -155,8 +163,13 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
         slot = k % parts
         past[:, slot] = past[:, slot + parts] = torch.fft.rfft(heard)
         filters = here + way * (k / steps) if walking else here
-        back = (past[:, slot + 1 : slot + 1 + parts] * filters).sum(1)
-        back = torch.fft.irfft(back, 2 * hop)[:, hop:] * heard_of_it
+        back = past[:, slot + 1 : slot + 1 + parts] * filters
+        if hand is None:
+            back = torch.fft.irfft(back.sum(1), 2 * hop)[:, hop:]
+        else:
+            back = torch.einsum("bpf,pd->bdf", back, comes)
+            back = hand(torch.fft.irfft(back, 2 * hop)[..., hop:], k)
+        back = back * heard_of_it
         block = (source[:, at : at + hop] + back).clamp(-1, 1)
         if canceller is not None and feed is not None:
             canceller.hear_pa(pa)

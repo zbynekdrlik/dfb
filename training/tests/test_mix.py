@@ -96,6 +96,8 @@ def test_music_that_the_canceller_hears_in_the_pa_is_a_return(material, band_onl
     """It goes to the PA a second time, late. Where nobody tells the canceller of it, it has to stay."""
     monkeypatch.setattr(mix, "STRAIGHT", 0.0)
     monkeypatch.setattr(mix, "THROUGH_HALL", 1.0)
+    # A hand carries it to places of the hall where a single note is louder or quieter.
+    monkeypatch.setattr(mix, "IN_HAND", 0.0)
     b = material.batch(24, (-14.0, -14.0), fed=0.5)
     fed, plays = b.setting.feed > 0, b.played.std(1) > 0
     assert min((fed & plays).sum(), (~fed & plays).sum()) >= 5

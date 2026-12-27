@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from dfbtrain import features as F
-from dfbtrain import loop, rooms
+from dfbtrain import hand, loop, rooms
 
 SECONDS = 4
 SAMPLES = SECONDS * F.RATE // F.HOP * F.HOP
@@ -37,6 +37,9 @@ OTHERS, SECOND, STRAIGHT, STRAIGHT_DB = 0.2, 0.5, 0.5, (-12.0, 6.0)
 #: How far the sound goes out moved, hertz, and the share of loops where it does. It is off unless a
 #: microphone has it switched on, so most loops are without it.
 SHIFTS, SHIFTED = (1.0, 5.0), 0.3
+#: How far the hand moves that holds the microphone, centimetres, and how many hold one. A preacher's, on 27.12.2026,
+#: was between 1 and 3.
+HAND_CM, IN_HAND = (0.3, 4.0), 0.85
 #: Chords in half tones above the lowest note.
 CHORDS = ((0, 4, 7, 12), (0, 3, 7, 12), (0, 5, 7, 12), (0, 7, 12, 19), (0, 4, 7, 11))
 
@@ -265,6 +268,7 @@ class Material:
         """`own`: a folder from `dfbtrain.own`, whose rooms come as often as their number says."""
         self.rng = np.random.default_rng(seed)
         self.behind = Behind(stage, device, seed)
+        self.sways = torch.Generator(device).manual_seed(seed)
         self.device = device
         self.people = {
             kind: [np.load(p, mmap_mode="r") for p in sorted(Path(voices).glob(f"{kind}_*.npy"))]
@@ -303,6 +307,13 @@ class Material:
     def shift(self, n):
         there = self.behind.uniform(n, 0, 1) < SHIFTED
         return there * self.behind.uniform(n, *SHIFTS)
+
+    def hand(self, n):
+        """Some microphones are on a stand."""
+        low, high = np.log(HAND_CM)
+        dice = torch.rand(2, n, device=self.device, generator=self.sways)
+        cm = torch.exp(low + (high - low) * dice[0]) * (dice[1] < IN_HAND)
+        return hand.path(cm, SAMPLES // F.HOP, self.sways)
 
     def until(self, n):
         """One while the voice is there, zero after it, with a fade of 20 ms."""
@@ -370,6 +381,7 @@ class Material:
                 shift=self.shift(n),
                 feed=feed,
                 after=after,
+                hand=self.hand(n),
             ),
         )
         batch.source += batch.beside(batch.setting)
