@@ -37,6 +37,10 @@ impl Processor for VoiceFilter {
 pub struct Live {
     canceller: Canceller<Network>,
     shift_hz: f32,
+    /// The canceller hears what the PA plays, not its own output.
+    feed: bool,
+    /// What the PA played one step ago. `None` outside of a loop, where nothing comes back.
+    pa: Option<[f32; HOP]>,
 }
 
 impl Live {
@@ -48,19 +52,34 @@ impl Live {
         Ok(Self {
             canceller,
             shift_hz,
+            feed: false,
+            pa: None,
         })
     }
 }
 
 impl Processor for Live {
     fn process(&mut self, block: &mut [f32]) {
-        self.canceller.process_hop(block);
+        let pa = self.pa.take();
+        self.canceller
+            .process_hop_with(block, pa.as_ref().map(|pa| &pa[..]));
+    }
+    fn with_feed(&mut self, after: usize) -> bool {
+        self.feed = true;
+        self.canceller.heard_after(after);
+        true
+    }
+    fn hear_pa(&mut self, pa: &[f32]) {
+        if self.feed {
+            self.pa = pa.first_chunk().copied();
+        }
     }
     fn shift_hz(&self) -> f32 {
         self.shift_hz
     }
     fn reset(&mut self) {
         self.canceller.reset();
+        self.pa = None;
     }
 }
 
@@ -99,6 +118,7 @@ mod tests {
         db,
         limit::critical_gain_db,
         rms,
+        room::first_sound,
         testing::{noise, test_room},
     };
 
@@ -152,5 +172,38 @@ mod tests {
             live.reset();
             assert_eq!(far(&run(&mut live).mic, &first), 0.0);
         }
+    }
+
+    /// A PA that plays nothing else plays the own output. With music in it the two are not the same.
+    #[test]
+    fn the_feed_reaches_the_canceller_of_the_live_version() {
+        let weights = include_bytes!("../../dfb-core/tests/data/pair.dfnn");
+        let room = test_room(3);
+        let source: Vec<f32> = noise(2 * 48_000, 9).iter().map(|v| v * 0.02).collect();
+        let music: Vec<f32> = noise(source.len(), 10).iter().map(|v| v * 0.05).collect();
+        let gain = critical_gain_db(room.start(), 500) - 3.0;
+        let run = |feed: Option<usize>, band: &[f32]| {
+            let mut live = Live::new(weights, 0.0, true).unwrap();
+            if let Some(after) = feed {
+                assert!(live.with_feed(after));
+            }
+            let mut once = || {
+                live.reset();
+                ClosedLoop::new(&room, 500, gain, false)
+                    .with_band(band)
+                    .run(&source, &mut live)
+                    .mic
+            };
+            let first = once();
+            assert!(first == once(), "something is left of the first run");
+            first
+        };
+        assert!(run(None, &[]) == run(Some(0), &[]));
+        assert!(run(None, &music) != run(Some(0), &music));
+        let first = 500 + first_sound(room.start());
+        assert!(run(Some(0), &music) != run(Some(first), &music));
+        // It has nobody who could learn from it.
+        let small = include_bytes!("../../dfb-core/tests/data/small.dfnn");
+        assert!(!VoiceFilter::new(small).unwrap().with_feed(0));
     }
 }

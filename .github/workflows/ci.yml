@@ -70,10 +70,12 @@ jobs:
           RUSTFLAGS: -C target-cpu=x86-64-v3 -C llvm-args=-do-counter-promotion
         run: >
           nice -n 10 cargo +1.99.1 llvm-cov --workspace --locked --lib --test parity
-          --ignore-filename-regex 'main\.rs' --fail-under-lines 90 --
+          --ignore-filename-regex 'main\.rs|/vendor/' --fail-under-lines 90 --
           --skip any_blocks_give_the_same_sound --skip switched_off_it_passes_the_microphone_lower
           --skip the_levels_are_counted --skip the_canceller_knows_of_an_odd_block_and_of_a_break
-          --skip both_sides_of_a_track_get
+          --skip both_sides_of_a_track_get --skip the_second_input_is_the_sound_of_the_pa
+          --skip it_learns_the_hall_from_what_the_pa_plays --skip a_silent_pa_is_no_missing_one
+          --skip noise_and_clicks_are_no_pa --skip what_comes_sooner_than_the_setting_is_not_learned
       - name: The plug-in in a host
         run: nice -n 10 crates/dfb-plugin/check.sh
 

@@ -40,11 +40,18 @@ cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
 #   the hall was heard for 16 s before, which is how a microphone lives; without it, it was just switched on.
 #   `--before <folder>` takes those 16 s from there: a singer in a hall known from speech
 #   `--moving` walks while it is measured. `listen --known 2` writes the sound of a case
+# `clean ... --known 2 --band ~/data/dfb/bench/band --before-music --feed`: the PA plays music as well, 10 dB below
+#   the voice (`--music`), alone before the first word and then under it, and the canceller hears what the PA plays.
+#   `--stage 1.5` lets the same music also come straight from the stage, 1.5 m away
 uv run python -m dfbtrain.judge <weights>  # rough, on the card of dev2, only to compare steps of one training
 # the opponents without a network: `none`, `notch`, and `shift=3`, a frequency shift alone
 # `harm` must pass before any gain counts
 cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
 #   and the same with ~/data/dfb/bench/stage-valid
+# and with a PA that plays the stage too: the module then takes 3 dB of what comes straight from the stage under the
+#   voice and 4 in the pause. It must not become more; the limits above stay what is wanted
+cargo run --release -p dfb-bench -- harm --processor live:<weights> ~/data/dfb/bench/band \
+  --rooms ~/data/dfb/rooms/front-valid.dfir --voices ~/data/dfb/bench/valid-speakers   # and `--feed`, with limits of its own
 ```
 
 ## Rules
@@ -67,5 +74,7 @@ cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/ow
 - **The quality of the network comes first** (owner, 23.12.2026). The training is not made smaller or changed to fit a computer; the computer is freed for it, by agreement with the projects that use it.
 - **Nor is the network kept small for the processor** (owner, 24.12.2026): the best quality at the least delay decides. If a larger network is clearly better, the hardware for it is asked for, a graphics card included. The limits of time per step in the design are for the computer as it is now.
 - The FOH PC carries the hall: tests there run in a program of their own (stage 4, since 26.12.2026). Changes in a Live set go through fohmixer.
-- The plug-in writes block sizes, time per step and faults every 10 s to `%LOCALAPPDATA%\dfb` (`DFB_LOG_DIR` elsewhere); a dropout is judged from there. The same line says what is expected to come back from the hall and what goes out, against the microphone, and which howls were cut. A line `RINGS AGAIN AND AGAIN` follows when a real howl was cut in 3 of the last 30 looks. A `voice.dfnn` in that folder goes before the weights built in, after the plug-in is loaded again; the first line of the log names the network. It does not report its delay to the host on purpose.
+- The plug-in writes block sizes, time per step and faults every 10 s to `%LOCALAPPDATA%\dfb` (`DFB_LOG_DIR` elsewhere); a dropout is judged from there. The same line says what is expected to come back from the hall and what goes out, against the microphone, and which howls were cut. A line `RINGS AGAIN AND AGAIN` follows when a howl was cut in 3 of the last 30 looks and much came back from the hall. Beside songs that may be a held note too, so the line says how loud the PA was. A `voice.dfnn` in that folder goes before the weights built in, after the plug-in is loaded again; the first line of the log names the network. It does not report its delay to the host on purpose.
+- The second input of the plug-in, `PA`, takes all that the loudspeakers play, music included. Without it music teaches the canceller a wrong hall, and after songs it is worse than just switched on. Once it was louder than -80 dBFS for 0.1 s it stays the reference for good: a silent PA sends nothing back, and between services it is muted. `PA heard after` says how soon the microphone can hear a loudspeaker at all; what comes sooner is the stage and stays. The log says after how long the PA is really heard (`PA heard after 13.2 ms`), as far as it is known; read it after songs, and keep the setting a few ms below it. `PA silent` stands there when it was heard since the plug-in was loaded and plays nothing now; a line without `PA` means that nothing has ever come in there. The feed should be about as loud as what the microphone hears of the PA: from 35 dB louder on the hall is no longer learned. Amplifiers first, then the plug-in: while it hears a feed and an open microphone without any PA, it learns that nothing comes back, and forgets that slowly.
+- `vendor/nice-plug` is the published crate with a few lines of ours; `vendor/README.md` says which and when it can go.
 - The version is in `Cargo.toml` (`workspace.package`) and `training/pyproject.toml`; both are the same.

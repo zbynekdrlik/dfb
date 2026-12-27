@@ -32,6 +32,10 @@ pub struct Watch {
     faults: AtomicU32,
     /// Energy of the microphone, of what is expected to come back, and of what goes out.
     levels: [AtomicU64; 3],
+    /// Energy of all that the PA plays, and the time (µs) after which it is heard; 0 for not known.
+    pa: AtomicU64,
+    pa_steps: AtomicU32,
+    first_us: AtomicU32,
     howls: Vec<AtomicU32>,
 }
 
@@ -45,6 +49,9 @@ impl Default for Watch {
             sizes: zeros(SIZES),
             faults: AtomicU32::new(0),
             levels: Default::default(),
+            pa: AtomicU64::new(0),
+            pa_steps: AtomicU32::new(0),
+            first_us: AtomicU32::new(0),
             howls: zeros(HIGHEST / HERTZ + 1),
         }
     }
@@ -75,6 +82,17 @@ impl Watch {
         }
     }
 
+    /// The energy of one step of all that the PA plays, and after how many milliseconds the microphone hears it.
+    pub fn pa(&self, energy: f32, first_ms: Option<f32>) {
+        if energy.is_finite() {
+            let parts = (energy.min(MOST) / UNIT) as u64;
+            self.pa.fetch_add(parts, Relaxed);
+        }
+        self.pa_steps.fetch_add(1, Relaxed);
+        let first = first_ms.map_or(0, |ms| (ms * 1000.0) as u32);
+        self.first_us.store(first, Relaxed);
+    }
+
     pub fn howl(&self, hz: f32) {
         let class = (hz / HERTZ as f32).round() as usize;
         self.howls[class.min(HIGHEST / HERTZ)].fetch_add(1, Relaxed);
@@ -96,6 +114,7 @@ impl Watch {
             class.map_or(0.0, |k| ((k + 1) * CLASS_US) as f32 / 1000.0)
         };
         let [mic, back, out] = (self.levels.each_ref()).map(|sum| sum.swap(0, Relaxed) as f32);
+        let pa = self.pa.swap(0, Relaxed) as f32;
         let against = |part: f32| (mic > 0.0 && part > 0.0).then(|| 10.0 * (part / mic).log10());
         Report {
             steps,
@@ -110,6 +129,9 @@ impl Watch {
             faults: self.faults.swap(0, Relaxed),
             back_db: against(back),
             out_db: against(out),
+            pa: (self.pa_steps.swap(0, Relaxed) > 0).then_some(pa > 0.0),
+            pa_db: against(pa),
+            first_ms: Some(self.first_us.swap(0, Relaxed) as f32 / 1000.0).filter(|ms| *ms > 0.0),
             howls: (self.howls.iter().enumerate())
                 .map(|(class, c)| (class * HERTZ, c.swap(0, Relaxed)))
                 .filter(|(_, c)| *c > 0)
@@ -131,9 +153,14 @@ pub struct Report {
     pub sizes: Vec<(usize, u32)>,
     pub faults: u32,
     /// What is expected to come back from the hall, and what goes out, against the microphone. The nearer the
-    /// first comes to 0, the nearer the loop is to ringing.
+    /// first comes to 0, the nearer the loop is to ringing, as long as the PA plays nothing else.
     pub back_db: Option<f32>,
     pub out_db: Option<f32>,
+    /// Whether the PA plays, `None` as long as nothing of it was handed over; how loud that is against the microphone,
+    /// and after how long it is heard there.
+    pub pa: Option<bool>,
+    pub pa_db: Option<f32>,
+    pub first_ms: Option<f32>,
     /// Frequency of a howl and how often it was cut.
     pub howls: Vec<(usize, u32)>,
 }
@@ -152,6 +179,10 @@ impl fmt::Display for Report {
         let sound: Vec<String> = [
             level("back", self.back_db),
             level("out", self.out_db),
+            level("PA", self.pa_db),
+            (self.pa.filter(|_| self.pa_db.is_none()))
+                .map(|plays| if plays { "PA plays" } else { "PA silent" }.to_string()),
+            (self.first_ms).map(|ms| format!("PA heard after {ms:.1} ms")),
             (!rang.is_empty()).then(|| format!("howls{rang}")),
         ]
         .into_iter()
@@ -245,6 +276,22 @@ mod tests {
         let next = watch.read();
         assert_eq!((next.back_db, next.howls.len()), (None, 0));
         assert!(!next.to_string().contains("back"), "{next}");
+    }
+
+    /// Songs while the microphone is off: against nothing no level can be said, but silent the PA is not.
+    #[test]
+    fn a_pa_that_plays_to_a_silent_microphone_is_not_silent() {
+        let told = |mic: f32, pa: f32| {
+            let watch = Watch::default();
+            watch.levels(mic, 0.0, 0.0);
+            watch.pa(pa, None);
+            watch.read().to_string()
+        };
+        assert!(told(0.0, 1.0).contains("; PA plays;"), "{}", told(0.0, 1.0));
+        assert!(told(1.0, 1.0).contains("; PA 0.0 dB;"));
+        for mic in [0.0, 1.0] {
+            assert!(told(mic, 0.0).contains("; PA silent;"));
+        }
     }
 
     /// The quietest pause and the loudest howl count, a broken number does not.

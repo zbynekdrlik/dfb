@@ -14,6 +14,14 @@ pub trait Processor: Send {
         }
         self.process(block);
     }
+    /// From now on it is told what the PA plays, see `hear_pa`, and no loudspeaker can be heard sooner than
+    /// `after` samples later. False for one that has no use for that.
+    fn with_feed(&mut self, _after: usize) -> bool {
+        false
+    }
+    /// Before each step of a loop: all that the loudspeaker got one step ago, the own sound in it as loud as it
+    /// came out of the channel.
+    fn hear_pa(&mut self, _pa: &[f32]) {}
     /// How far the output is moved, hertz.
     fn shift_hz(&self) -> f32 {
         0.0
@@ -27,6 +35,12 @@ impl<P: Processor + ?Sized> Processor for Box<P> {
     }
     fn process_with(&mut self, block: &mut [f32], back: &[f32]) {
         (**self).process_with(block, back);
+    }
+    fn with_feed(&mut self, after: usize) -> bool {
+        (**self).with_feed(after)
+    }
+    fn hear_pa(&mut self, pa: &[f32]) {
+        (**self).hear_pa(pa);
     }
     fn shift_hz(&self) -> f32 {
         (**self).shift_hz()
@@ -115,6 +129,7 @@ impl<'a> ClosedLoop<'a> {
         // that its delayed version is a plain slice.
         let mut speaker = vec![0.0f32; self.delay + total];
         let (mut near, mut far) = ([0.0f32; HOP], [0.0f32; HOP]);
+        let mut pa = [0.0f32; HOP];
         let mut passed = 0;
         let (still, places) = (self.still, (self.way.len() - 1) as f32);
         let walked = |k: usize| k.saturating_sub(still) as f32 / (steps - still) as f32 * places;
@@ -150,9 +165,11 @@ impl<'a> ClosedLoop<'a> {
             }
             let out = &mut speaker[self.delay + at..self.delay + at + HOP];
             out.copy_from_slice(block);
+            processor.hear_pa(&pa);
             processor.process(out);
             let band = self.band.get(at..at + HOP).unwrap_or(&[0.0; HOP]);
-            for (s, b) in out.iter_mut().zip(band) {
+            for ((s, b), p) in out.iter_mut().zip(band).zip(&mut pa) {
+                *p = *s + b / self.gain;
                 *s = (*s * self.gain + b).tanh();
             }
         }
@@ -259,6 +276,38 @@ mod tests {
             .run(&silence, &mut Nothing);
         assert!(run.mic[..64].iter().all(|m| *m == 0.0));
         assert!(run.mic[128..].iter().all(|m| (m - 0.005).abs() < 1e-5));
+    }
+
+    /// Turns down by half and keeps what it is told.
+    #[derive(Default)]
+    struct Listener {
+        made: Vec<f32>,
+        told: Vec<f32>,
+    }
+    impl Processor for Listener {
+        fn process(&mut self, block: &mut [f32]) {
+            block.iter_mut().for_each(|s| *s *= 0.5);
+            self.made.extend_from_slice(block);
+        }
+        fn hear_pa(&mut self, pa: &[f32]) {
+            self.told.extend_from_slice(pa);
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn the_feed_is_all_that_the_loudspeaker_got_one_step_ago() {
+        let (source, band) = (bursts(1, 7), noise(48_000, 8));
+        let mut listener = Listener::default();
+        ClosedLoop::new(&test_room(1), 480, -6.0, false)
+            .with_band(&band)
+            .run(&source, &mut listener);
+        assert!(listener.told[..HOP].iter().all(|p| *p == 0.0));
+        let gain = from_db(-6.0);
+        let got = listener.made.iter().zip(&band).map(|(o, b)| o + b / gain);
+        for (told, got) in listener.told[HOP..].iter().zip(got) {
+            assert!((told - got).abs() < 1e-6, "{told} for {got}");
+        }
     }
 
     #[test]

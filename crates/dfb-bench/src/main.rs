@@ -6,13 +6,15 @@ use dfb_bench::{
     filter::{Live, PlainShift, VoiceFilter},
     from_db,
     notch::NotchBank,
+    played::Played,
     quality::harm,
     rms,
     room::{Room, read_bank},
     score::{
-        BEARABLE_DB, Beside, Case, Clean, LOUDER_DB, Report, band_for, clean, hall_hears, quantile,
-        report, today_rings_at,
+        BEARABLE_DB, Beside, Case, Clean, LOUDER_DB, Report, band_for, clean_beside, hall_hears,
+        quantile, report, today_rings_at,
     },
+    stage::{Lost, REACHED, REACHED_WITH_FEED, lost_from_stage},
     voices::{read_clips, read_wav, wav_files, write_wav},
 };
 use dfb_core::{Network, Stft};
@@ -81,6 +83,28 @@ enum Command {
         /// The microphone walks to its second place while it is measured.
         #[arg(long)]
         moving: bool,
+        /// A folder of music that the PA plays as well, all clips equally loud. It is meant to be heard: only
+        /// what swells beside the voice and the music counts.
+        #[arg(long)]
+        band: Option<PathBuf>,
+        /// How far the music that comes back is below the voice at the microphone, dB.
+        #[arg(
+            long,
+            requires = "band",
+            default_value_t = 10.0,
+            allow_hyphen_values = true
+        )]
+        music: f32,
+        /// Nobody speaks before: for as long as the `known` clips take there is only the music.
+        #[arg(long, requires_all = ["band", "known"], conflicts_with = "before")]
+        before_music: bool,
+        /// The music also comes straight from the stage, as loud, from so many metres away.
+        #[arg(long, requires = "band")]
+        stage: Option<f32>,
+        /// The canceller gets all that the PA plays, not only its own output, and expects nothing sooner than
+        /// 10 ms before the first sound of the PA. For `live` and `bare`.
+        #[arg(long)]
+        feed: bool,
     },
     /// Writes what the hall hears without and with a processing: at today's
     /// working gain, and some decibels above the point where it rings today.
@@ -123,9 +147,20 @@ enum Command {
     },
     /// What a processing does to recordings that need none. Fails when one of
     /// them is changed by more than the ear lets pass.
+    ///
+    /// With a hall: how much it takes of sound that comes from the stage and that the PA plays too. Fails when
+    /// that is more than the module took when this was first measured.
     Harm {
         #[arg(long)]
         processor: String,
+        /// Halls and voices as in `clean`. Each recording is then played on the stage and by the PA.
+        #[arg(long, requires = "voices")]
+        rooms: Option<PathBuf>,
+        #[arg(long, requires = "rooms")]
+        voices: Option<PathBuf>,
+        /// As in `clean`.
+        #[arg(long, requires = "rooms")]
+        feed: bool,
         folder: PathBuf,
     },
     /// Runs one loop and writes what the microphone hears.
@@ -314,10 +349,90 @@ fn through(p: &mut dyn Processor, x: &[f32], delay: usize) -> Vec<f32> {
     y[delay..delay + x.len()].to_vec()
 }
 
+/// The clips of the folder after clip `k`, again and again.
+fn clips_after(clips: &[Vec<f32>], k: usize) -> impl Iterator<Item = &Vec<f32>> {
+    clips.iter().cycle().skip(k + 1)
+}
+
 /// The next `count` clips of the folder after clip `k`, one after the other.
 fn heard_before(clips: &[Vec<f32>], k: usize, count: usize) -> Vec<f32> {
-    let next = clips.iter().cycle().skip(k + 1).take(count);
+    let next = clips_after(clips, k).take(count);
     next.flatten().copied().collect()
+}
+
+/// A maker of processors for a case. With `feed` they get what the PA plays there. Beside `music` none may shift: what
+/// is left of the music is found by its phases.
+fn for_case(
+    make: Make,
+    music: bool,
+    feed: bool,
+    name: &str,
+) -> Result<impl Fn(&Case) -> Box<dyn Processor> + Sync, String> {
+    if music && make().shift_hz() != 0.0 {
+        return Err(format!(
+            "`{name}` shifts, and beside music that cannot be measured"
+        ));
+    }
+    if feed && !make().with_feed(0) {
+        return Err(format!("`{name}` has no canceller that could use the feed"));
+    }
+    Ok(move |case: &Case| {
+        let mut p = make();
+        if feed {
+            p.with_feed(case.pa_heard_after());
+        }
+        p
+    })
+}
+
+/// Prints what each recording loses that comes from the stage and by the PA, and the middle of all.
+fn harm_beside_the_pa(
+    cases: &[Case],
+    folder: &Path,
+    make: impl Fn(&Case) -> Box<dyn Processor> + Sync,
+    delay: usize,
+    limit: &Lost,
+) -> Result<(), Box<dyn Error>> {
+    if cases.is_empty() {
+        return Err("no rooms or no voices".into());
+    }
+    let recordings = read_clips(folder)?;
+    let all: Vec<Lost> = (recordings.par_iter().enumerate())
+        .map(|(k, sound)| {
+            // The next voice, in case both folders are the same.
+            let case = &cases[(k + 1) % cases.len()];
+            lost_from_stage(case, sound, make(case).as_mut(), delay)
+        })
+        .collect();
+    let line = |l: &Lost| {
+        format!(
+            "{:.1} dB lost under the voice, {:.1} dB in the pause",
+            l.under_the_voice_db, l.in_the_pause_db
+        )
+    };
+    for (file, lost) in wav_files(folder)?.iter().zip(&all) {
+        println!(
+            "{}: {}",
+            file.file_stem().unwrap_or_default().display(),
+            line(lost)
+        );
+    }
+    let middle = Lost {
+        under_the_voice_db: quantile(all.iter().map(|l| l.under_the_voice_db), 0.5),
+        in_the_pause_db: quantile(all.iter().map(|l| l.in_the_pause_db), 0.5),
+    };
+    println!(
+        "from the stage while the PA plays it too: {}",
+        line(&middle)
+    );
+    if !middle.is_within(limit) {
+        return Err(format!(
+            "that is more than the module has lost before: {}",
+            line(limit)
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -359,17 +474,39 @@ fn main() -> Result<(), Box<dyn Error>> {
             known,
             before,
             moving,
+            band,
+            music,
+            before_music,
+            stage,
+            feed,
         } => {
             let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
             let earlier = before.map(|folder| read_clips(&folder)).transpose()?;
             let earlier = earlier.as_ref().unwrap_or(&clips);
+            let mut band = band.map(|folder| read_clips(&folder)).transpose()?;
+            for clip in band.iter_mut().flatten() {
+                let loud = rms(clip).max(1e-9);
+                clip.iter_mut().for_each(|s| *s /= loud);
+            }
             let mut cases = cases(&bank, &clips, moving);
             cases.truncate(limit.unwrap_or(usize::MAX));
             let (make, delay) = processor(&name)?;
+            let make = for_case(make, band.is_some(), feed, &name)?;
             let all: Vec<_> = cases
                 .par_iter()
                 .enumerate()
-                .map(|(k, c)| clean(c, &heard_before(earlier, k, known), make().as_mut(), delay))
+                .map(|(k, c)| {
+                    let mut before = heard_before(earlier, k, known);
+                    if before_music {
+                        before.fill(0.0);
+                    }
+                    let played = band.as_ref().map(|band| {
+                        // None of the clips that are spoken, in case both folders are the same.
+                        let sound = clips_after(band, k + known).flatten().copied();
+                        Played::new(c, before.len(), sound, -music, stage)
+                    });
+                    clean_beside(c, &before, played.as_ref(), make(c).as_mut(), delay)
+                })
                 .collect();
             let hangs = |b: &Beside| b.hangs_db.unwrap_or(f32::NAN);
             for (k, c) in all.iter().enumerate() {
@@ -381,7 +518,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     curve(&swells)
                 );
             }
-            for (k, c) in all.iter().enumerate() {
+            // With music nobody can say what hangs behind the words.
+            for (k, c) in all.iter().enumerate().filter(|_| band.is_none()) {
                 let behind: Vec<f32> = c.with.iter().map(hangs).collect();
                 println!(
                     "{k:3} hangs {:.1} today, with it at {}",
@@ -397,11 +535,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .map(|k| middle(&|c| of(&c.with[k])))
                     .collect()
             };
-            println!(
-                "behind the words 200 to 800 Hz against the words: {:.1} dB today, with it at {}",
-                middle(&|c| hangs(&c.today)),
-                curve(&curves(&hangs))
-            );
+            if band.is_none() {
+                println!(
+                    "behind the words 200 to 800 Hz against the words: {:.1} dB today, with it at {}",
+                    middle(&|c| hangs(&c.today)),
+                    curve(&curves(&hangs))
+                );
+            }
             println!(
                 "up to {BEARABLE_DB:.1} dB beside the words: {:+.1} dB (worst tenth {:+.1}, worst {:+.1})",
                 middle(&|c| c.bearable_db),
@@ -509,9 +649,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Command::Harm {
             processor: name,
+            rooms,
+            voices,
+            feed,
             folder,
         } => {
             let (make, delay) = processor(&name)?;
+            if let (Some(rooms), Some(voices)) = (rooms, voices) {
+                let (bank, clips) = (read_bank(&rooms)?, read_clips(&voices)?);
+                let make = for_case(make, true, feed, &name)?;
+                let limit = if feed { &REACHED_WITH_FEED } else { &REACHED };
+                let cases = cases(&bank, &clips, false);
+                return harm_beside_the_pa(&cases, &folder, make, delay, limit);
+            }
             let mut too_much = 0;
             for file in wav_files(&folder)? {
                 let x = recording(&file)?;
@@ -572,5 +722,37 @@ mod tests {
         assert_eq!((known, before), (2, Some(PathBuf::from("said"))));
         // Alone it would measure a hall nobody has heard.
         assert!(parsed(" --before said").is_err());
+    }
+
+    #[test]
+    fn what_belongs_to_the_music_is_refused_without_it() {
+        let parsed = |line: &str| Args::try_parse_from(format!("bench {line}").split(' '));
+        let clean = |more: &str| {
+            let line = "clean --rooms r --voices v --processor none";
+            parsed(&format!("{line}{more}"))
+        };
+        for more in [" --music 10", " --stage 1.5", " --known 2 --before-music"] {
+            assert!(clean(more).is_err(), "{more}");
+            assert!(clean(&format!("{more} --band m")).is_ok(), "{more}");
+        }
+        assert!(clean(" --band m --before-music").is_err(), "for how long?");
+        assert!(clean(" --band m --known 2 --before-music --before b").is_err());
+        assert!(parsed("harm --processor none --rooms r --voices v --feed f").is_ok());
+        assert!(parsed("harm --processor none --rooms r f").is_err());
+        assert!(parsed("harm --processor none --feed f").is_err());
+    }
+
+    #[test]
+    fn a_processing_without_a_canceller_gets_no_feed() {
+        let make = |feed| for_case(processor("none").unwrap().0, true, feed, "none");
+        assert!(make(false).is_ok());
+        assert!(make(true).is_err());
+    }
+
+    #[test]
+    fn a_shift_is_not_measured_beside_music() {
+        let make = |music| for_case(processor("shift=3").unwrap().0, music, false, "shift=3");
+        assert!(make(false).is_ok());
+        assert!(make(true).is_err());
     }
 }

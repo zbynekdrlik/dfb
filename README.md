@@ -1,6 +1,6 @@
 # dfb
 
-A neural network on a microphone channel that lets the voice through and takes away what the PA sends back, so the voice can be louder in the hall before it starts to ring. It runs live, as a VST3 plug-in between the microphone and the loudspeakers, and adds one step of 1.33 ms.
+A neural network on a microphone channel that lets the voice through and takes away what the PA sends back, so the voice can be louder in the hall before it starts to ring. It runs live, as a VST3 plug-in between the microphone and the loudspeakers, and adds one step of 1.33 ms. With what the loudspeakers play on its second input it learns the hall from the music too, not only from the voice.
 
 It is no gate: the pauses, the stage and the hall around the voice stay as they are.
 

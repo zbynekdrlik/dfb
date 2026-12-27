@@ -262,7 +262,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "dfb-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "dfb-core",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "dfb-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "realfft",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "dfb-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dfb-core",
  "nice-plug",
@@ -382,8 +382,6 @@ dependencies = [
 [[package]]
 name = "nice-plug"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f47be74bed3e8aa17bb055d4ff89af1fb016aa0d2756cd9b6c029a3743676a5"
 dependencies = [
  "anyhow",
  "anymap3",

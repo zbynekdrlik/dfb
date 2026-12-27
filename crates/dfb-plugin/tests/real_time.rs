@@ -35,7 +35,7 @@ fn a_channel_never_allocates() {
     let watch = Arc::new(Watch::default());
     let net = Network::load(weights).unwrap();
     let mut channel = Channel::new(96_000.0, net, watch.clone()).unwrap();
-    let mut sound = vec![0.0f32; 5_000];
+    let (mut sound, pa) = (vec![0.0f32; 5_000], vec![0.01; 5_000]);
     let before = CALLS.with(Cell::get);
     for k in 0..400usize {
         for (n, s) in sound.iter_mut().enumerate() {
@@ -49,7 +49,7 @@ fn a_channel_never_allocates() {
         }
         channel.set(0.5, k % 50 > 40, 12.0);
         let size = [128, 256, 0, 37, 5_000][k / 80];
-        channel.run(&mut sound[..size]);
+        channel.run(&mut sound[..size], &pa[..size]);
     }
     assert_eq!(CALLS.with(Cell::get), before);
     let r = watch.read();

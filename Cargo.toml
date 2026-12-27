@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/dfb-core", "crates/dfb-bench", "crates/dfb-plugin"]
+exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 publish = false
@@ -24,3 +25,7 @@ opt-level = 2
 debug = 1
 lto = "thin"
 codegen-units = 1
+
+# What differs from the published one, and until when: `vendor/README.md`.
+[patch.crates-io]
+nice-plug = { path = "vendor/nice-plug" }
