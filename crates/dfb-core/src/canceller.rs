@@ -29,6 +29,15 @@ const ORDER: usize = 32;
 const LOOK_STEPS: usize = 16;
 /// How much of the way is trusted to stay the same from block to block.
 const STAYS: f32 = 0.9995;
+/// And how much less at 10 kHz. It grows from 2 kHz on with the square of the distance to it: a hand that moves by a
+/// millimetre turns a short wave farther than a long one. More of it, or some of it lower down, follows a hand even
+/// better, but then a howl that had begun goes on for seconds and wanders about.
+const TURNS: f32 = 0.1;
+const TURNS_FROM: f32 = 2_000.0;
+/// Above 16 kHz it grows no more.
+const TURNS_MOST: f32 = 0.3;
+/// Frequencies of a block up to 24 kHz.
+const HEARD: usize = 64 * STEPS + 1;
 /// Uncertainty at the start.
 const OPEN: f32 = 0.01;
 /// A mistake of the prediction counts only when it is more than this part of
@@ -170,6 +179,8 @@ struct Learner {
     x: Vec<Complex32>,
     way: Vec<Complex32>,
     doubt: Vec<f32>,
+    /// How much of the certainty stays from look to look, at each frequency.
+    keeps: Vec<f32>,
     /// Smoothed power of what is left after the prediction.
     rest: Vec<f32>,
     left: Vec<Complex32>,
@@ -209,6 +220,15 @@ impl Learner {
             x: vec![Complex32::default(); PARTS * bins],
             way: vec![Complex32::default(); PARTS * bins],
             doubt: vec![OPEN; PARTS * bins],
+            keeps: (0..bins)
+                .map(|k| {
+                    // The step is as long at 96 kHz as at 48.
+                    let hz = 24_000.0 / 64.0 * (k as f32 / STEPS as f32);
+                    let above = (hz - TURNS_FROM).max(0.0) / (10_000.0 - TURNS_FROM);
+                    let turns = (TURNS * above * above).min(TURNS_MOST);
+                    (STAYS - turns).powi(2)
+                })
+                .collect(),
             rest: vec![0.0; bins],
             left: vec![Complex32::default(); bins],
             noise: vec![0.0; bins],
@@ -336,12 +356,16 @@ impl Learner {
         let part = p * bins..(p + 1) * bins;
         let (way, x) = (&mut self.way[part.clone()], &self.x[part.clone()]);
         let doubt = &mut self.doubt[part];
-        let keep = STAYS * STAYS;
+        // What arrives in this part of the way does so at all frequencies: where it is not known, it may be as loud
+        // as it is elsewhere below 24 kHz.
+        let usual = way[..HEARD].iter().map(|w| w.norm_sqr()).sum::<f32>() / HEARD as f32;
         for k in 0..bins {
+            let keep = self.keeps[k];
             let step = doubt[k] / self.noise[k];
             way[k] += step * x[k].conj() * self.left[k];
             let d = (1.0 - 0.5 * step * x[k].norm_sqr()).max(0.0) * doubt[k];
-            doubt[k] = keep * d + (1.0 - keep) * (way[k].norm_sqr() + 1e-5);
+            let open = way[k].norm_sqr() + 1e-5;
+            doubt[k] = keep * d + (1.0 - keep) * open + (STAYS * STAYS - keep) * usual;
         }
         // A part is only one block long.
         self.whole.spectrum.copy_from_slice(way);

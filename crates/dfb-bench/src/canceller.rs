@@ -117,14 +117,23 @@ impl Learner {
                 *n += 0.5 * d * x.norm_sqr();
             }
         }
-        let keep = self.s.stays * self.s.stays;
+        // A hand that moves turns the phase of a short wave farther: the higher the tone, the less stays the same.
+        let keep: Vec<f32> = (0..=BLOCK)
+            .map(|k| {
+                let above = (k as f32 * 24_000.0 / BLOCK as f32 - 2_000.0).max(0.0) / 8_000.0;
+                (self.s.stays - (0.1 * above.powi(2)).min(0.3)).powi(2)
+            })
+            .collect();
         for (p, x) in x.iter().enumerate() {
             let mut next = self.way[p].clone();
+            let usual = next.iter().map(|w| w.norm_sqr()).sum::<f32>() / next.len() as f32;
             for k in 0..=BLOCK {
+                let turns = self.s.stays.powi(2) - keep[k];
                 let step = self.doubt[p][k] / noise[k];
                 next[k] += step * x[k].conj() * left[k];
                 let d = (1.0 - 0.5 * step * x[k].norm_sqr()).max(0.0) * self.doubt[p][k];
-                self.doubt[p][k] = keep * d + (1.0 - keep) * (next[k].norm_sqr() + 1e-5);
+                let open = next[k].norm_sqr() + 1e-5;
+                self.doubt[p][k] = keep[k] * d + (1.0 - keep[k]) * open + turns * usual;
             }
             // A partition is only `BLOCK` samples long.
             let mut time = self.time(next);

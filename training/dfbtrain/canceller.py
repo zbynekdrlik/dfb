@@ -16,6 +16,8 @@ SIZE = 2 * BLOCK
 # A quarter of a second. Half of it leaves more of the hall behind, twice as much learns too slowly.
 TAPS = 12288
 OPEN = 0.01
+# How much less of the way stays the same at 10 kHz, how that grows, and how much it is at most.
+TURNS, TURNS_FROM, TURNS_MOST = 0.1, 2_000.0, 0.3
 # With the sound of the PA nothing is learned from a microphone that hears it 50 dB below what is played. The live
 # version also knows one that is switched off; here there is none.
 # What was expected from it is not expected then, when it is 20 dB more than the microphone hears.
@@ -50,7 +52,11 @@ class Canceller:
         self.guided = guided
         self.shift = Shift(shift) if shift is not None else None
         batch, device = len(stays), stays.device
-        self.inner, self.keep = inner, (stays**2)[:, None, None]
+        self.inner = inner
+        above = torch.linspace(0, F.RATE / 2, BLOCK + 1, device=device) - TURNS_FROM
+        turns = TURNS * (above.clamp(min=0) / (10_000.0 - TURNS_FROM)) ** 2
+        self.keep = ((stays[:, None] - turns.clamp(max=TURNS_MOST)) ** 2)[:, None]
+        self.turns = (stays**2)[:, None, None] - self.keep
         self.parts = TAPS // BLOCK
         self.way = torch.zeros(batch, self.parts, BLOCK + 1, dtype=torch.complex64, device=device)
         self.doubt = torch.full((batch, self.parts, BLOCK + 1), OPEN, device=device)
@@ -149,10 +155,12 @@ class Canceller:
         self.rest = self.rest + 0.3 * (left.real**2 + left.imag**2 - self.rest)
         noise = 2 * self.rest + 1e-9 + 0.5 * (self.doubt * power).sum(1)
         step = self.doubt / noise[:, None]
+        # What arrives in a part of the way does so at all frequencies: it may be as loud as it is elsewhere.
+        usual = (self.way.real**2 + self.way.imag**2).mean(2, keepdim=True)
         way = self.way + step * x.conj() * left[:, None]
         doubt = (1 - 0.5 * step * power).clamp(min=0) * self.doubt
         size = way.real**2 + way.imag**2
-        self.doubt = self.keep * doubt + (1 - self.keep) * (size + 1e-5)
+        self.doubt = self.keep * doubt + (1 - self.keep) * (size + 1e-5) + self.turns * usual
         time = torch.fft.irfft(way, SIZE)[..., :BLOCK]
         if self.fed is not None:
             time = time * self.open
