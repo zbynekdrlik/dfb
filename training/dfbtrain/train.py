@@ -246,7 +246,8 @@ def heard(batch, kind, net, halls=None):
 
 def kept_by_ear(batch, mic):
     """`calm` for the loops of a batch."""
-    return calm(mic, batch.source, (batch.played**2).mean(1) * (batch.setting.feed > 0))
+    music = (batch.played**2).mean(1) * (batch.setting.feed > 0) * 10 ** (batch.setting.reach_db() / 10)
+    return calm(mic, batch.source, music)
 
 
 def fill(pool, material, net, n, *kinds, halls=None):

@@ -12,6 +12,9 @@ import torch
 from dfbtrain import features as F
 from dfbtrain.canceller import Canceller
 
+#: A loop gain below this, dB, is a microphone that the loudspeakers hardly reach, not one that is quieter in the PA.
+FAR_DB = -14.0
+
 
 @dataclass
 class Setting:
@@ -23,12 +26,14 @@ class Setting:
     walk: torch.Tensor  # how much of the way to the second place the microphone goes, 0 to 1
     channel_db: torch.Tensor  # voice level for gate and compressor; NaN for none
     shift: torch.Tensor | None = None  # how far a canceller moves what goes out, hertz; None for not at all
-    feed: torch.Tensor | None = (
-        None  # how loud a canceller hears all that the PA plays; 0 for its own output instead
-    )
-    after: torch.Tensor | None = (
-        None  # with that, samples from there to the first sound of the PA in the microphone
-    )
+    # How loud a canceller hears all that the PA plays, 0 for its own output instead, and how many samples later no
+    # loudspeaker is heard yet.
+    feed: torch.Tensor | None = None
+    after: torch.Tensor | None = None
+
+    def reach_db(self):
+        """How much less of the PA comes to each microphone than its hall says."""
+        return (self.gain_db.amax(1) - FAR_DB).clamp(max=0)
 
 
 class Streaming:
@@ -137,7 +142,8 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
     process = canceller or process
     channel = Channel(setting.channel_db)
     ramp = torch.linspace(0, 1, steps, device=device)[:, None]
-    gains = 10 ** ((setting.gain_db[:, 0] + ramp * (setting.gain_db[:, 1] - setting.gain_db[:, 0])) / 20)
+    whole = setting.gain_db[:, 0] + ramp * (setting.gain_db[:, 1] - setting.gain_db[:, 0])
+    gains, heard_of_it = 10 ** ((whole - setting.reach_db()) / 20), 10 ** (setting.reach_db() / 20)[:, None]
     mic = torch.zeros(batch, steps * hop, device=device)
     expected = torch.zeros_like(mic)
     pa = torch.zeros(batch, hop, device=device)
@@ -150,7 +156,7 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
         past[:, slot] = past[:, slot + parts] = torch.fft.rfft(heard)
         filters = here + way * (k / steps) if walking else here
         back = (past[:, slot + 1 : slot + 1 + parts] * filters).sum(1)
-        back = torch.fft.irfft(back, 2 * hop)[:, hop:]
+        back = torch.fft.irfft(back, 2 * hop)[:, hop:] * heard_of_it
         block = (source[:, at : at + hop] + back).clamp(-1, 1)
         if canceller is not None and feed is not None:
             canceller.hear_pa(pa)

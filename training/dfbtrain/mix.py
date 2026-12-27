@@ -75,19 +75,34 @@ class Batch:
     voice: torch.Tensor  # the dry voice alone
     setting: loop.Setting
     played: torch.Tensor  # what the PA plays beside the voice, as loud as it is in the microphone
+    straight: (
+        torch.Tensor
+    )  # how loud the same sound comes from the stage as well, where the canceller hears the PA
+    near: torch.Tensor  # and from where, 0 to 1
 
-    def _music(self, setting):
-        """What the PA plays as it is heard in the halls of `setting`, where the canceller does not hear it."""
-        return through(self.played * (setting.feed == 0)[:, None], setting.rooms[:, 0])
+    def beside(self, setting):
+        """What stays of the sound that the PA plays, in the loops of `setting`. Where the canceller does not hear
+        the PA, it is all of it, as it is heard in the hall. Elsewhere it is what comes straight from the stage, from
+        1.5 m or farther, but never later than the way of the canceller begins: what comes after that nobody can
+        tell from the PA."""
+        fed = setting.feed > 0
+        first = setting.after.clamp(max=210)
+        late = (first + self.near * (setting.after - first)).long()
+        at = torch.arange(self.played.shape[1], device=self.played.device)[None] - late[:, None]
+        stage = self.played.gather(1, at.clamp(min=0)) * (at >= 0) * (fed * self.straight)[:, None]
+        return stage + through(self.played * ~fed[:, None], setting.rooms[:, 0])
 
     def moved(self, setting):
         """The same sounds in the loops of `setting`: what the loudspeakers play comes through its halls."""
-        source = self.source + self._music(setting) - self._music(self.setting)
+        source = self.source + self.beside(setting) - self.beside(self.setting)
         return replace(self, setting=setting, source=source)
 
     def loud(self):
-        """How much louder than `played` the PA plays it in each loop where the canceller hears it, else nothing."""
-        return loudness(self.played * (self.setting.feed > 0)[:, None], self.setting.rooms[:, 0])
+        """How much louder than `played` the PA plays it in each loop where the canceller hears it, else nothing.
+        Halfway of its walk the microphone hears it as loud as `played`."""
+        here, there = self.setting.rooms.unbind(1)
+        halfway = here + 0.5 * self.setting.walk[:, None] * (there - here)
+        return loudness(self.played * (self.setting.feed > 0)[:, None], halfway)
 
 
 def rolled(batch):
@@ -307,19 +322,6 @@ class Material:
             out[two] += self.behind.draw(count)
         return out / out.std(-1, keepdim=True).clamp(min=1e-6)
 
-    def _straight(self, played, after, alone):
-        """The same sound from the stage, with its room, heard before the PA is: at 1.5 m at the nearest, and not
-        after `after` samples, for what comes later nobody can tell from the PA. Where the microphone is `alone`,
-        without a voice, it is always there: beside silence no return is small enough."""
-        n = len(played)
-        late = (self.behind.uniform(n, 0, 1) * (after - 210).clamp(min=0) + 210).long()
-        at = torch.arange(SAMPLES, device=self.device)[None] - late[:, None]
-        x = played.gather(1, at.clamp(min=0)) * (at >= 0)
-        there = alone | (self.behind.uniform(n, 0, 1) < STRAIGHT)
-        return (x + self.behind.own_room(x)) * (there * 10 ** (self.behind.uniform(n, *STRAIGHT_DB) / 20))[
-            :, None
-        ]
-
     def batch(self, n, gain_db, sung=None, fed=0.0):
         """`n` examples whose loop gain ends between the two values of `gain_db`. In a share `fed` of them the
         canceller hears all that the PA plays."""
@@ -340,23 +342,25 @@ class Material:
             behind[rows] = self._band(behind[rows], sung)
         behind = behind * 10 ** ((level - self.behind.uniform(n, 5, 40)) / 20)[:, None]
         played = there * behind
-        behind = torch.where(there, through(played, halls[:, 0]), behind)
-        if rows.any():
-            behind[rows] = self._straight(played[rows], after[rows], ~voice.any(1)[rows])
+        straight = 10 ** (self.behind.uniform(n, *STRAIGHT_DB) / 20)
+        # Beside silence no return is small enough, so without a voice there is always something that stays.
+        straight = straight * (~voice.any(1) | (self.behind.uniform(n, 0, 1) < STRAIGHT))
         voice = voice * self.until(n)
         room = (self.behind.uniform(n, 0, 1) < 0.6)[:, None]
-        source = voice + room * self.behind.own_room(voice) + behind
+        source = voice + room * self.behind.own_room(voice) + ~there * behind
 
         end = self.behind.uniform(n, *gain_db)
         rise = (self.behind.uniform(n, 0, 1) < 0.5) * self.behind.uniform(n, 3, 10)
         channel = torch.where(self.behind.uniform(n, 0, 1) < 0.5, level, float("nan"))
         walk = (self.behind.uniform(n, 0, 1) < 0.3) * self.behind.uniform(n, 0.2, 1)
-        return Batch(
+        batch = Batch(
             # The stage and the room belong to the sound; taking them away in the pauses only would
             # sound like a gate. Tones too: whether one is feedback, only the expected return tells.
             source=source,
             voice=voice,
             played=played,
+            straight=straight,
+            near=self.behind.uniform(n, 0, 1),
             setting=loop.Setting(
                 rooms=halls,
                 delay=delay,
@@ -368,3 +372,5 @@ class Material:
                 after=after,
             ),
         )
+        batch.source += batch.beside(batch.setting)
+        return batch

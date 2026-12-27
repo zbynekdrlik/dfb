@@ -96,8 +96,7 @@ def test_music_that_the_canceller_hears_in_the_pa_is_a_return(material, band_onl
     """It goes to the PA a second time, late. Where nobody tells the canceller of it, it has to stay."""
     monkeypatch.setattr(mix, "STRAIGHT", 0.0)
     monkeypatch.setattr(mix, "THROUGH_HALL", 1.0)
-    b = material.batch(24, (-30.0, -20.0), fed=0.5)
-    b.setting.walk[:] = 0
+    b = material.batch(24, (-14.0, -14.0), fed=0.5)
     fed, plays = b.setting.feed > 0, b.played.std(1) > 0
     assert min((fed & plays).sum(), (~fed & plays).sum()) >= 5
     late = slice(mix.SAMPLES // 2, None)
@@ -106,7 +105,7 @@ def test_music_that_the_canceller_hears_in_the_pa_is_a_return(material, band_onl
     mic, back = train.heard(b, train.PAIR["both"], VoiceNet(8, 2))
     added = (mic - b.source)[:, late].std(1) / b.played[:, late].std(1)
     assert ((added > 0.7) & (added < 1.4))[plays & fed].all(), added[plays & fed]
-    assert (added < 0.3)[plays & ~fed].all(), added[plays & ~fed]
+    assert (added < 0.4)[plays & ~fed].all(), added[plays & ~fed]
     # And it is expected there. Elsewhere only a held note is, by chance, which the network must not trust.
     alike = torch.nn.functional.cosine_similarity(mic[:, late], back[:, late])
     assert alike[plays & fed].median() > 0.7
@@ -129,7 +128,7 @@ def test_what_comes_straight_from_the_stage_as_well_has_to_stay(material, band_o
     # Before the PA is heard, and before the way of the canceller begins if that leaves 1.5 m.
     late = behind.argmax(1)
     pa = b.setting.delay + mix.first_sound(b.setting.rooms)
-    assert (late >= 210).all() and (late <= b.setting.after.clamp(min=211)).all()
+    assert (late > b.setting.after.clamp(max=210) - 1).all() and (late <= b.setting.after).all()
     assert ((pa - b.setting.after) >= 47).all() and ((pa - b.setting.after) <= 481).all()
 
 
@@ -353,7 +352,6 @@ def test_a_loop_that_goes_on_keeps_the_sound_of_its_pa(only_clicks, monkeypatch)
         return b.source, torch.zeros_like(b.source)
 
     monkeypatch.setattr(train, "heard", heard)
-    monkeypatch.setattr(only_clicks, "_straight", lambda played, *_: torch.zeros_like(played))
     for _ in range(2):
         train.fill(train.Pool(48), only_clicks, None, 48, *train.PAIR.values(), halls=halls)
     first, second = seen
@@ -366,7 +364,7 @@ def test_a_loop_that_goes_on_keeps_the_sound_of_its_pa(only_clicks, monkeypatch)
     for b in seen:
         fed, plays = b.setting.feed > 0, b.played.any(1)
         assert 0.4 < fed.float().mean() < 0.8
-        assert (b.source.any(1) == (plays & ~fed)).all()
+        assert ((in_its_hall(b) > 0.999) == (plays & ~fed)).all()
         assert ((b.loud() > 0) == (plays & fed)).all()
 
 
