@@ -531,6 +531,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     curve(&swells)
                 );
             }
+            for (k, c) in all.iter().enumerate() {
+                let of = |b: &Beside| format!("{:.0} dB at {:.0} Hz", b.whistle.db, b.whistle.hz);
+                let with: Vec<String> = c.with.iter().map(of).collect();
+                println!(
+                    "{k:3} loudest tone {} today, with it {}",
+                    of(&c.today),
+                    with.join(", ")
+                );
+            }
             // With music nobody can say what hangs behind the words.
             for (k, c) in all.iter().enumerate().filter(|_| band.is_none()) {
                 let behind: Vec<f32> = c.with.iter().map(hangs).collect();
@@ -558,10 +567,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             let loudest = |of: &dyn Fn(&Clean) -> f32| quantile(all.iter().map(of), 0.9);
             println!(
                 "a tone that stands for 0.25 s, against what hides it, worst tenth: {:.1} dB today, with it at {}",
-                loudest(&|c| c.today.whistle_db),
+                loudest(&|c| c.today.whistle.db),
                 curve(
                     &(0..LOUDER_DB.len())
-                        .map(|k| loudest(&|c| c.with[k].whistle_db))
+                        .map(|k| loudest(&|c| c.with[k].whistle.db))
                         .collect::<Vec<_>>()
                 )
             );

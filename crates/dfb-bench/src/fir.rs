@@ -70,6 +70,17 @@ impl PartitionedFir {
 
     /// Takes one block of input and gives the filtered block of the same time.
     pub fn push(&mut self, block: &[f32], out: &mut [f32]) {
+        self.push_apart(block, |_| 0, &mut [out]);
+    }
+
+    /// The same with the parts of the impulse response, each one block long, sorted into several sums: `which` says
+    /// for each part where it belongs.
+    pub fn push_apart(
+        &mut self,
+        block: &[f32],
+        which: impl Fn(usize) -> usize,
+        outs: &mut [&mut [f32]],
+    ) {
         let n = self.block;
         self.input.copy_within(n.., 0);
         self.input[n..].copy_from_slice(block);
@@ -83,20 +94,27 @@ impl PartitionedFir {
                 &mut self.scratch_f,
             )
             .expect("buffer sizes come from the plan");
-        self.sum.fill(Complex32::default());
-        for (k, part) in self.parts.iter().enumerate() {
-            let past = &self.past[(self.newest + k) % count];
-            for ((s, a), b) in self.sum.iter_mut().zip(part).zip(past) {
-                *s += a * b;
+        for (w, out) in outs.iter_mut().enumerate() {
+            self.sum.fill(Complex32::default());
+            for (k, part) in self
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| which(*k) == w)
+            {
+                let past = &self.past[(self.newest + k) % count];
+                for ((s, a), b) in self.sum.iter_mut().zip(part).zip(past) {
+                    *s += a * b;
+                }
             }
+            // The first and last bin of a real signal carry no imaginary part.
+            self.sum[0].im = 0.0;
+            self.sum[n].im = 0.0;
+            self.inverse
+                .process_with_scratch(&mut self.sum, &mut self.time, &mut self.scratch_i)
+                .expect("buffer sizes come from the plan");
+            out.copy_from_slice(&self.time[n..]);
         }
-        // The first and last bin of a real signal carry no imaginary part.
-        self.sum[0].im = 0.0;
-        self.sum[n].im = 0.0;
-        self.inverse
-            .process_with_scratch(&mut self.sum, &mut self.time, &mut self.scratch_i)
-            .expect("buffer sizes come from the plan");
-        out.copy_from_slice(&self.time[n..]);
     }
 }
 

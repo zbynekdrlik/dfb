@@ -131,48 +131,36 @@ impl Hand {
     }
 }
 
-/// The way to one place: all of it, or for a hand each direction on its own.
-pub(crate) struct Place {
-    ways: Vec<PartitionedFir>,
+/// From which direction each piece of 1.3 ms of a way comes.
+fn direction(piece: usize) -> usize {
+    ((piece as u32).wrapping_mul(2_654_435_761) >> 30) as usize
 }
 
-/// What of the way comes from one direction: other pieces of 1.3 ms for each.
-fn from_direction(place: &[f32], way: usize) -> Vec<f32> {
-    let mut part = place.to_vec();
-    for (k, piece) in part.chunks_mut(HOP).enumerate() {
-        if (k as u32).wrapping_mul(2_654_435_761) >> 30 != way as u32 {
-            piece.fill(0.0);
-        }
-    }
-    part
+/// The way to one place, with a hand each direction on its own.
+pub(crate) struct Place {
+    way: PartitionedFir,
+    in_hand: bool,
 }
 
 impl Place {
     pub(crate) fn new(place: &[f32], in_hand: bool) -> Self {
-        let ways = if in_hand {
-            (0..WAYS)
-                .map(|w| PartitionedFir::new(&from_direction(place, w), HOP))
-                .collect()
-        } else {
-            vec![PartitionedFir::new(place, HOP)]
-        };
-        Self { ways }
+        Self {
+            way: PartitionedFir::new(place, HOP),
+            in_hand,
+        }
     }
 
     /// What comes back of the newest step, by direction. Without a hand all of it is in the first.
     pub(crate) fn push(&mut self, heard: &[f32], back: &mut [[f32; HOP]; WAYS]) {
-        for (way, back) in self.ways.iter_mut().zip(back) {
-            way.push(heard, back);
+        if self.in_hand {
+            let mut back = back.each_mut().map(|b| &mut b[..]);
+            self.way.push_apart(heard, direction, &mut back);
+        } else {
+            self.way.push(heard, &mut back[0]);
         }
     }
 
     pub(crate) fn replace(&mut self, place: &[f32]) {
-        if let [all] = &mut self.ways[..] {
-            all.replace(place);
-            return;
-        }
-        for (w, way) in self.ways.iter_mut().enumerate() {
-            way.replace(&from_direction(place, w));
-        }
+        self.way.replace(place);
     }
 }

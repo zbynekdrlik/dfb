@@ -18,7 +18,7 @@ use crate::{
     quality::quality_db,
     rms,
     room::{Room, first_sound},
-    swell::{Meant, StandsOut, stands_out},
+    swell::{Meant, StandsOut, Whistle, stands_out},
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -427,7 +427,7 @@ impl<'a> Trial<'a> {
         let beside = self.stands_out(&clean, delay);
         Beside {
             swell_db: beside.swell_db(),
-            whistle_db: beside.whistle_db(),
+            whistle: beside.whistle(),
             // Other sound hangs behind the words too, and is meant to.
             hangs_db: (self.played.is_none())
                 .then(|| hangs_db(&self.voice, &clean, delay))
@@ -507,8 +507,8 @@ pub fn hall_hears(case: &Case, before: &[f32], gain_db: f32, p: &mut dyn Process
 #[derive(Clone, Copy, Debug)]
 pub struct Beside {
     pub swell_db: f32,
-    /// The loudest tone that stands beside the voice for a quarter of a second, see [`StandsOut::whistle_db`].
-    pub whistle_db: f32,
+    /// The loudest tone that stands beside the voice for a quarter of a second, see [`StandsOut::whistle`].
+    pub whistle: Whistle,
     pub hangs_db: Option<f32>,
 }
 

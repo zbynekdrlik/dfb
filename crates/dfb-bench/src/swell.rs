@@ -47,8 +47,21 @@ fn band(hz: f32) -> Option<usize> {
     (b >= 0.0 && (b as usize) < BANDS).then_some(b as usize)
 }
 
+/// Where a band begins.
+fn hz(band: usize) -> f32 {
+    let ear = 21.4 * (1.0 + 0.00437 * 60.0f32).log10() + band as f32 / PER_WIDTH;
+    (10f32.powf(ear / 21.4) - 1.0) / 0.00437
+}
+
 fn db(power: f32) -> f32 {
     10.0 * (power + 1e-20).log10()
+}
+
+/// One tone: how far it stands above what hides it, and about where.
+#[derive(Clone, Copy, Debug)]
+pub struct Whistle {
+    pub db: f32,
+    pub hz: f32,
 }
 
 /// How far what was added to the voice stands above what hides it, dB: every 10 ms and in every band.
@@ -71,14 +84,22 @@ impl StandsOut {
 
     /// The loudest tone that stands beside the voice: above what hides it for a quarter of a second in the same
     /// band. This is the single whistle that all turn round for, at whatever frequency; in a mean it is lost.
-    pub fn whistle_db(&self) -> f32 {
-        (0..BANDS)
-            .flat_map(|b| {
-                // It may stand right between two bands.
-                let level = move |look: &[f32; BANDS]| look[b].max(look[(b + 1).min(BANDS - 1)]);
-                (self.0.windows(STANDS)).map(move |w| w.iter().map(level).fold(f32::MAX, f32::min))
-            })
-            .fold(f32::MIN, f32::max)
+    pub fn whistle(&self) -> Whistle {
+        let mut loudest = Whistle {
+            db: f32::MIN,
+            hz: 0.0,
+        };
+        for b in 0..BANDS {
+            // It may stand right between two bands.
+            let level = |look: &[f32; BANDS]| look[b].max(look[(b + 1).min(BANDS - 1)]);
+            for looks in self.0.windows(STANDS) {
+                let db = looks.iter().map(level).fold(f32::MAX, f32::min);
+                if db > loudest.db {
+                    loudest = Whistle { db, hz: hz(b + 1) };
+                }
+            }
+        }
+        loudest
     }
 }
 
@@ -223,16 +244,17 @@ mod tests {
                 })
                 .collect()
         };
-        let whistles = |got: &[f32]| stands_out(&voice, Meant::default(), got, 0).whistle_db();
+        let whistles = |got: &[f32]| stands_out(&voice, Meant::default(), got, 0).whistle();
         for hz in [600.0, 2_500.0, 9_800.0] {
             let (long, short) = (whistles(&with_tone(hz, 0.5)), whistles(&with_tone(hz, 0.1)));
             assert!(
-                long > 6.0 && short < 0.0,
-                "{long} and {short} dB at {hz} Hz"
+                long.db > 6.0 && short.db < 0.0,
+                "{long:?} and {short:?} at {hz} Hz"
             );
+            assert!((long.hz / hz - 1.0).abs() < 0.12, "{long:?} at {hz} Hz");
         }
         let quiet: Vec<f32> = voice.iter().map(|v| v * 0.5).collect();
-        assert!(whistles(&voice) < 0.0 && whistles(&quiet) < 0.0);
+        assert!(whistles(&voice).db < 0.0 && whistles(&quiet).db < 0.0);
     }
 
     fn swell_db(voice: &[f32], got: &[f32], delay: usize) -> f32 {
