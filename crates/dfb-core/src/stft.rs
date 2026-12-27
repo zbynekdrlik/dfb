@@ -218,11 +218,6 @@ impl<G: FrameGain> Stft<G> {
     pub fn gain(&self) -> &G {
         &self.gain
     }
-
-    #[cfg(test)]
-    pub(crate) fn gain_mut(&mut self) -> &mut G {
-        &mut self.gain
-    }
 }
 
 impl<G: PairGain> Stft<G> {
