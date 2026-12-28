@@ -39,11 +39,12 @@ pub struct Watch {
     pa_steps: AtomicU32,
     first_us: AtomicU32,
     /// Slow searches for the way through the hall, those that came too late, the longest one, and how far its result
-    /// is followed, in thousandths.
+    /// is followed and how far the hall that it learned is believed, in thousandths.
     searches: AtomicU32,
     searches_late: AtomicU32,
     search_longest_us: AtomicU32,
     followed: AtomicU32,
+    believed: AtomicU32,
     howls: Vec<AtomicU32>,
 }
 
@@ -64,6 +65,7 @@ impl Default for Watch {
             searches_late: AtomicU32::new(0),
             search_longest_us: AtomicU32::new(0),
             followed: AtomicU32::new(0),
+            believed: AtomicU32::new(0),
             howls: zeros(HIGHEST / HERTZ + 1),
         }
     }
@@ -114,9 +116,10 @@ impl Watch {
             .fetch_max(took.as_micros() as u32, Relaxed);
     }
 
-    /// How far the way that was found slowly is followed now, from 0 to 1.
-    pub fn followed(&self, share: f32) {
+    /// How far the way that was found slowly is followed now, and how far the hall is believed, both from 0 to 1.
+    pub fn followed(&self, share: f32, hall: f32) {
         self.followed.store((share * 1000.0) as u32, Relaxed);
+        self.believed.store((hall * 1000.0) as u32, Relaxed);
     }
 
     pub fn howl(&self, hz: f32) {
@@ -165,6 +168,7 @@ impl Watch {
                     late: self.searches_late.swap(0, Relaxed),
                     longest_ms: self.search_longest_us.swap(0, Relaxed) as f32 / 1000.0,
                     followed: self.followed.load(Relaxed) as f32 / 1000.0,
+                    believed: self.believed.load(Relaxed) as f32 / 1000.0,
                 }),
             howls: (self.howls.iter().enumerate())
                 .map(|(class, c)| (class * HERTZ, c.swap(0, Relaxed)))
@@ -209,6 +213,8 @@ pub struct Searches {
     pub longest_ms: f32,
     /// The share of the last result that the canceller follows.
     pub followed: f32,
+    /// How far what the search learned of how the hall fades is believed.
+    pub believed: f32,
 }
 
 impl fmt::Display for Report {
@@ -231,11 +237,12 @@ impl fmt::Display for Report {
             (self.first_ms).map(|ms| format!("PA heard after {ms:.1} ms")),
             (self.search.as_ref()).map(|s| {
                 format!(
-                    "{} searches up to {:.0} ms, {} too late, followed {:.0} %",
+                    "{} searches up to {:.0} ms, {} too late, followed {:.0} %, hall believed {:.0} %",
                     s.count,
                     s.longest_ms,
                     s.late,
-                    100.0 * s.followed
+                    100.0 * s.followed,
+                    100.0 * s.believed
                 )
             }),
             (!rang.is_empty()).then(|| format!("howls{rang}")),
@@ -341,9 +348,9 @@ mod tests {
         for ms in [40, 130, 61] {
             watch.searched(Duration::from_millis(ms));
         }
-        watch.followed(0.625);
+        watch.followed(0.625, 0.9);
         let text = watch.read().to_string();
-        let wanted = "; 3 searches up to 130 ms, 1 too late, followed 62 %;";
+        let wanted = "; 3 searches up to 130 ms, 1 too late, followed 62 %, hall believed 90 %;";
         assert!(text.contains(wanted), "{text}");
         assert!(!watch.read().to_string().contains("search"));
     }

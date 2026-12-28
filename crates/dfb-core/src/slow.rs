@@ -139,9 +139,10 @@ pub(crate) struct Found {
     pub(crate) used: bool,
     /// How far it may be used at each frequency.
     most: Vec<f32>,
-    /// How the hall fades, and whether that is new.
+    /// How the hall fades, whether that is new, and how far it is believed, 0 to 1.
     fades: Vec<f32>,
     new: bool,
+    pub(crate) believed: f32,
 }
 
 impl Found {
@@ -170,6 +171,7 @@ impl Found {
             most: (0..bins).map(most).collect(),
             fades: vec![0.0; DELAYS * PLACES],
             new: false,
+            believed: 0.0,
         }
     }
 
@@ -246,8 +248,8 @@ impl Found {
             return None;
         }
         let sum = |of: &[f32]| of[TRUSTED].iter().sum::<f32>();
-        let agreed = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE);
-        self.fades.iter_mut().for_each(|f| *f *= agreed);
+        self.believed = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE);
+        self.fades.iter_mut().for_each(|f| *f *= self.believed);
         Some(&self.fades)
     }
 
@@ -305,7 +307,7 @@ impl Found {
         self.used = false;
         self.goal.fill(Complex32::default());
         self.way.fill(Complex32::default());
-        (self.known, self.new) = (false, false);
+        (self.known, self.new, self.believed) = (false, false, 0.0);
         self.taken = self.pushed / self.every + 1;
         self.link.begins.store(self.taken, Release);
     }

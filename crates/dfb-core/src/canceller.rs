@@ -628,6 +628,11 @@ impl<G: PairGain> Canceller<G> {
         search
     }
 
+    /// How far to believe what the slow search learned of how the hall fades, from 0 to 1. Without any return it is 0.
+    pub fn believes_hall(&self) -> f32 {
+        (self.learner.slow.as_ref()).map_or(0.0, |slow| slow.believed)
+    }
+
     /// How far the way that was found slowly is followed, from 0 to 1: the mean over all frequencies up to 12 kHz.
     pub fn follows_search(&self) -> f32 {
         let share = |slow: &Found| {
@@ -1167,7 +1172,10 @@ mod tests {
         let with = hall.learned_beside_db(&mut c, voice, || {
             search.work();
         });
-        assert!(c.stft.gain_mut().0 > 0.0, "and how the hall fades");
+        assert!(
+            c.stft.gain_mut().0 > 0.0 && c.believes_hall() > 0.5,
+            "and how the hall fades"
+        );
         [alone, with]
     }
 
@@ -1239,7 +1247,11 @@ mod tests {
         let taken = 10.0 * (taken / all).log10();
         println!("of held notes {taken:.1} dB are taken for a return");
         assert!(taken < -30.0, "{taken} dB");
-        assert_eq!(c.stft.gain_mut().0, 0.0, "nor is a hall that fades");
+        assert_eq!(
+            (c.stft.gain_mut().0, c.believes_hall()),
+            (0.0, 0.0),
+            "nor is a hall that fades"
+        );
     }
 
     /// The microphone is off during a song and longer, and the search goes on as if that time had not been. What the PA
