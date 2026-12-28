@@ -1,3 +1,6 @@
+import json
+import struct
+
 import numpy as np
 import pytest
 import torch
@@ -70,6 +73,17 @@ def test_export_round_trip(net):
     assert about == {"score": 1.5}
     x = sound(0.3)
     np.testing.assert_allclose(gains(other, x), gains(net, x), atol=1e-7)
+
+
+def test_a_push_stands_in_the_file_and_no_training_goes_on_with_it():
+    def head(data):
+        return json.loads(data[9 : 9 + struct.unpack("<I", data[5:9])[0]])
+
+    net = VoiceNet(8, 4)
+    pushed = export.pack(net, {}, push=2.0)
+    assert head(pushed)["push"] == 2.0
+    assert "push" not in head(export.pack(net, {}))
+    assert "push" not in head(export.pack(*export.unpack(pushed)))
 
 
 def test_a_new_second_input_changes_nothing_at_first(net):

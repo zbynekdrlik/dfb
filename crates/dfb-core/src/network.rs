@@ -32,6 +32,8 @@ const BESIDE: usize = 3;
 const REMEMBERS: f32 = 0.9997;
 const NEIGHBOURS: usize = 4;
 const ALIKE: f32 = 2.0;
+/// `push` acts from here on, the level that must come back against the microphone in dB, and in full from there on.
+const RETURNS: [f32; 2] = [-15.0, -5.0];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoadError(String);
@@ -56,6 +58,9 @@ struct Head {
     /// be by how the hall fades.
     #[serde(default = "one")]
     inputs: usize,
+    /// How much harder than the network says a band is turned down where the return is a part of it, as a power.
+    #[serde(default = "as_it_says")]
+    push: f32,
     setup: Setup,
     edges: Vec<usize>,
     tensors: Vec<Entry>,
@@ -63,6 +68,10 @@ struct Head {
 
 fn one() -> usize {
     1
+}
+
+fn as_it_says() -> f32 {
+    1.0
 }
 
 #[derive(Deserialize)]
@@ -280,6 +289,7 @@ pub struct Network {
     fading: Fading,
     /// Whether somebody has said how the hall fades.
     fades: bool,
+    push: f32,
     /// Of each band: what must come back, what the prediction leaves of the microphone, and of a return that was alone
     /// how much stayed and how much there was.
     faded: Vec<f32>,
@@ -348,6 +358,9 @@ impl Network {
         {
             return Err(bad("the bands do not fit the window"));
         }
+        if !(1.0..=5.0).contains(&head.push) {
+            return Err(bad("`push` is not between 1 and 5"));
+        }
         let dense = |name: &str, out: usize, input: usize| -> Result<Dense, LoadError> {
             Ok(Dense {
                 w: Matrix::new(
@@ -386,6 +399,7 @@ impl Network {
             bands: vec![0.0; given],
             fading: Fading::new(&edges),
             fades: false,
+            push: head.push,
             faded: vec![0.0; bands],
             left: vec![0.0; bands],
             stays: vec![[0.0; 2]; bands],
@@ -523,6 +537,17 @@ impl Network {
         }
     }
 
+    /// A network that hears how loud the return must be leaves too much of it. Turned down harder everywhere it would
+    /// take a guitar away where nothing comes back at all, so only the bands count that the return is a part of.
+    fn turn_down_the_return(&mut self, heard: &Heard) {
+        let mic = means(&self.edges, heard.mic);
+        for ((gain, level), mic) in self.bands.iter_mut().zip(&self.fading.level).zip(mic) {
+            let against = level - 10.0 * (mic + NOTHING).log10();
+            let part = ((against - RETURNS[0]) / (RETURNS[1] - RETURNS[0])).clamp(0.0, 1.0);
+            *gain = gain.powf(1.0 + (self.push - 1.0) * part);
+        }
+    }
+
     /// How well the expected return fits the microphone in each band, from place `at` on: 1 when it is all there is,
     /// about 0 when they have nothing in common.
     fn compare(&mut self, heard: &Heard, at: usize) {
@@ -625,7 +650,11 @@ impl PairGain for Network {
         }
         self.think();
         // A network that hears the level itself has learned what to do with it.
-        if self.fades && self.seen.len() <= 2 * bands {
+        if self.seen.len() > 2 * bands {
+            if self.push > 1.0 {
+                self.turn_down_the_return(heard);
+            }
+        } else if self.fades {
             self.leave_out_the_return(heard);
         }
         self.spread_out(0, gains);
@@ -636,6 +665,67 @@ impl PairGain for Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The weights with four inputs, with something more in the head of their file.
+    fn with_in_head(more: &str) -> Result<Network, LoadError> {
+        let file = include_bytes!("../tests/data/all.dfnn");
+        let length = u32::from_le_bytes(file[5..9].try_into().unwrap()) as usize;
+        let (head, numbers) = file[9..].split_at(length);
+        let head = std::str::from_utf8(head).unwrap();
+        let head = format!("{{{more}{}", head.strip_prefix('{').unwrap());
+        let length = (head.len() as u32).to_le_bytes();
+        Network::load(&[&file[..5], &length, head.as_bytes(), numbers].concat())
+    }
+
+    /// Noise goes to the PA, and the hall sends it back as loud as `comes_back` says. The gains of the bands after
+    /// 2 s, of weights with that push.
+    fn pushed(push: &str, comes_back: f32) -> Vec<f32> {
+        let mut net = with_in_head(push).unwrap();
+        net.hall_fades(&vec![
+            comes_back / crate::DELAYS as f32;
+            crate::DELAYS * crate::PLACES
+        ]);
+        let n = net.setup.window / 2 + 1;
+        let (mic, sent) = (vec![1e-3; n], vec![1e-3; n]);
+        let (mut gains, mut shares) = (vec![0.0; n], vec![0.0; n]);
+        for _ in 0..1_500 {
+            let heard = Heard {
+                mic: &mic,
+                back: &mic,
+                same: &mic,
+                sent: &sent,
+            };
+            net.gains_and_shares(&heard, &mut gains, &mut shares);
+        }
+        net.bands[..net.setup.bands].to_vec()
+    }
+
+    #[test]
+    fn a_band_is_turned_down_harder_only_where_the_return_is_a_part_of_it() {
+        // All that is heard must come back; nothing of it; and a tenth of it, 10 dB below, half way between the two.
+        for (comes_back, power) in [(1.0, 2.0), (1e-3, 1.0), (0.1, 1.5)] {
+            let (as_it_says, harder) = (
+                pushed("", comes_back),
+                pushed("\"push\": 2.0, ", comes_back),
+            );
+            for (k, (a, b)) in as_it_says.iter().zip(&harder).enumerate() {
+                assert!(
+                    (a.powf(power) - b).abs() < 0.01,
+                    "band {k}, {comes_back}: {a} became {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_push_that_makes_no_sense_is_refused() {
+        for push in ["0.5", "50", "-2"] {
+            assert!(
+                with_in_head(&format!("\"push\": {push}, ")).is_err(),
+                "{push}"
+            );
+        }
+    }
 
     /// Noise that goes to the PA and comes back after 32 ms, 6 dB quieter, and one table that says so and one that
     /// knows of nothing. What is let through of the return alone and of a voice 20 dB above it, dB, once with a

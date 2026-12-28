@@ -28,8 +28,9 @@ SETUP = {
 }
 
 
-def pack(net, about):
-    """`about` says where the weights come from: code version, data, score."""
+def pack(net, about, push=1.0):
+    """`about` says where the weights come from: code version, data, score. `push` is how much harder than the network
+    says a band is turned down where the return is a part of it; `dfb-core` does that, no training knows of it."""
     tensors, numbers, at = [], [], 0
     for name, value in net.state_dict().items():
         value = value.detach().cpu().numpy().astype("<f4")
@@ -38,12 +39,15 @@ def pack(net, about):
         at += value.size
     head = {"about": about, "hidden": net.hidden, "inputs": net.inputs, "setup": SETUP}
     head["edges"] = F.band_edges().tolist()
+    if push != 1:
+        head["push"] = push
     text = json.dumps(head | {"tensors": tensors}).encode()
     return MAGIC + struct.pack("<I", len(text)) + text + b"".join(numbers)
 
 
 def unpack(data):
-    """The network of a weights file, and what the file says about itself."""
+    """The network of a weights file, and what the file says about itself. Its `push` is left out: a training that
+    goes on from these weights begins without it."""
     if data[:5] != MAGIC:
         raise ValueError("not a DFNN1 file")
     length = struct.unpack("<I", data[5:9])[0]
