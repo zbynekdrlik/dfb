@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 import torch
 
+from dfbtrain import fading, loop, mix, rooms, train
 from dfbtrain import features as F
-from dfbtrain import loop, mix, rooms, train
 from dfbtrain.canceller import OPEN
 from dfbtrain.model import VoiceNet
 
@@ -711,17 +711,16 @@ def test_the_rate_goes_up_and_then_down():
     assert share[5:] == sorted(share[5:], reverse=True)
 
 
-def test_pool_keeps_what_goes_to_the_pa_for_a_network_that_hears_it():
-    """A PA far louder than the microphone must not make the microphone quieter in the training."""
-    pool = train.Pool(1, sent=True)
-    x = torch.randn(4, 1, mix.SAMPLES) * torch.tensor([1, 0.5, 0.2, 50])[:, None, None] * 1e-3
-    pool.add(*x)
-    loudest = []
-    for _ in range(40):
-        mic, _, _, sent, _ = pool.draw(1, torch.device("cpu"))
-        assert sent.std() / mic.std() == pytest.approx(50, rel=0.05)
-        loudest.append(mic.abs().max().item())
-    assert 0.3 < max(loudest) <= 1.001 and min(loudest) > 0.009
+def test_pool_keeps_the_level_that_must_come_back_for_a_network_that_hears_it():
+    """It is as far from the microphone at every level the example is played at."""
+    pool = train.Pool(1, faded=True)
+    x = torch.randn(3, 1, mix.SAMPLES) * torch.tensor([1, 0.5, 0.2])[:, None, None] * 1e-3
+    faded = -70 + 10 * torch.randn(1, fading.blocks(mix.SAMPLES), F.BANDS)
+    pool.add(*x, faded=faded)
+    for _ in range(10):
+        mic, _, _, level, _ = pool.draw(1, torch.device("cpu"))
+        louder = 20 * torch.log10(mic.std() / x[0].std())
+        assert (level - faded - louder).abs().max() < 0.1
 
 
 def test_a_network_learns_from_the_fit_whether_the_return_is_there():
@@ -735,16 +734,17 @@ def test_a_network_learns_from_the_fit_whether_the_return_is_there():
     apart = {}
     for inputs in (2, 4):
         torch.manual_seed(0)
-        net, sent = VoiceNet(16, inputs), one if inputs == 4 else None
+        net, faded = VoiceNet(16, inputs), torch.full((8, 47, F.BANDS), -40.0) if inputs == 4 else None
         optimiser = torch.optim.AdamW(net.parameters(), 1e-2)
         for _ in range(60):
-            loss = train.loss_of(net, one, voice, window, back=back, sent=sent)
+            loss = train.loss_of(net, one, voice, window, back=back, faded=faded)
             optimiser.zero_grad()
             loss.backward()
             optimiser.step()
         with torch.no_grad():
-            given = [F.spectra(x, window) for x in (one, back, one)][: 3 if inputs == 4 else 2]
-            shares = net(*F.looks(window, *given))[1][:, 100:]
+            mic, wrong = F.spectra(one, window), F.spectra(back, window)
+            level = None if faded is None else train.each_step(faded, mic)
+            shares = net(*F.looks(window, mic, wrong, level))[1][:, 100:]
         apart[inputs] = (shares[there].mean() - shares[~there].mean()).item()
     # Whoever hears only the loudness cannot know, and treats both alike.
     assert abs(apart[2]) < 0.1 and apart[4] > 0.6

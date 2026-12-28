@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from dfbtrain import fading
 from dfbtrain import features as F
 from dfbtrain.model import VoiceNet
 
@@ -72,13 +73,26 @@ def fixture(folder):
     (folder / "gains.f32").write_bytes(gains[::10].numpy().astype("<f4").tobytes())
 
     # The same with a second input, the sound itself, later and quieter, and with all four: what goes to the PA is
-    # the sound itself, louder.
+    # the sound itself, louder, in a hall that fades.
     back = torch.nn.functional.pad(x, (500, 0))[:, :n] * 0.3
     (folder / "back.f32").write_bytes(back[0].numpy().astype("<f4").tobytes())
-    for name, inputs, given in (("pair", 2, (x, back)), ("all", 4, (x, back, 4 * x))):
+    later = -torch.linspace(0, 40, len(fading.GROUPS))[:, None]
+    table = 10 ** (
+        (
+            later
+            - 20
+            + 6 * torch.randn(len(fading.GROUPS), fading.PLACES, generator=torch.Generator().manual_seed(1))
+        )
+        / 10
+    )
+    hall = fading.Fading(table[None])
+    faded = torch.stack([hall(step) for step in (4 * x).split(F.HOP, 1)], 1)
+    (folder / "fading.f32").write_bytes(table.numpy().astype("<f4").tobytes())
+    for name, inputs, more in (("pair", 2, ()), ("all", 4, (faded,))):
+        heard = F.looks(window, F.spectra(x, window), F.spectra(back, window), *more)
         more = VoiceNet(16, inputs)
         with torch.no_grad():
-            both = more(*F.looks(window, *(F.spectra(s, window) for s in given)))
+            both = more(*heard)
         (folder / f"{name}.dfnn").write_bytes(pack(more, {"note": "random weights for the parity test"}))
         for what, values in zip(("gains", "shares"), both):
             data = values[0, ::10].numpy().astype("<f4").tobytes()

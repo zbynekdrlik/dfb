@@ -1,7 +1,7 @@
 //! The network: a gain for each band from the present and the past only.
 //! `training/dfbtrain/{features,model}.py` is the same thing for training.
 
-use crate::{FrameGain, Heard, PairGain};
+use crate::{FrameGain, Heard, PairGain, fading::Fading};
 use serde::Deserialize;
 use std::fmt;
 
@@ -28,7 +28,8 @@ pub(crate) fn bad(what: impl Into<String>) -> LoadError {
 struct Head {
     about: serde_json::Value,
     hidden: usize,
-    /// 1: the microphone. 2: also the return a canceller expects. 4: also how well that fits, and what goes to the PA.
+    /// 1: the microphone. 2: also the return a canceller expects. 4: also how well that fits, and how loud it must
+    /// be by how the hall fades.
     #[serde(default = "one")]
     inputs: usize,
     setup: Setup,
@@ -186,6 +187,7 @@ pub struct Network {
     both: Vec<f32>,
     /// Gains, and with two inputs the shares behind them.
     bands: Vec<f32>,
+    fading: Fading,
 }
 
 impl Network {
@@ -280,6 +282,7 @@ impl Network {
             x: vec![0.0; n],
             both: vec![0.0; 2 * n],
             bands: vec![0.0; given],
+            fading: Fading::new(&edges),
             edges,
             setup,
         })
@@ -293,6 +296,12 @@ impl Network {
     /// Whether it also hears the return a canceller expects.
     pub fn hears_return(&self) -> bool {
         self.seen.len() > self.setup.bands
+    }
+
+    /// How the hall fades: the part of the power sent to the PA that comes back, one row of [`crate::PLACES`]
+    /// frequencies for each of [`crate::DELAYS`] delays. Until somebody says so nothing is expected by it.
+    pub fn hall_fades(&mut self, table: &[f32]) {
+        self.fading.learn(table);
     }
 
     /// Window and step the network was trained with, at 48 kHz.
@@ -351,6 +360,16 @@ impl Network {
         let [least, most] = self.setup.range_db;
         for (mean, k) in means(&self.edges, power).zip(at..) {
             let level = (10.0 * (mean + 1e-20).log10() - self.level).clamp(least, most);
+            self.seen[k] = (level - self.mean[k]) * self.scale[k];
+        }
+    }
+
+    /// The same for the level that must come back by how the hall fades.
+    fn expect(&mut self, sent: &[f32], at: usize) {
+        let [least, most] = self.setup.range_db;
+        let faded = self.fading.hear(means(&self.edges, sent));
+        for (level, k) in faded.iter().zip(at..) {
+            let level = (level - self.level).clamp(least, most);
             self.seen[k] = (level - self.mean[k]) * self.scale[k];
         }
     }
@@ -442,7 +461,7 @@ impl PairGain for Network {
         self.look(heard.back, bands);
         if self.hears_all() {
             self.compare(heard, 2 * bands);
-            self.look(heard.sent, 3 * bands);
+            self.expect(heard.sent, 3 * bands);
         }
         self.think();
         self.spread_out(0, gains);

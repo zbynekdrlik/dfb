@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from dfbtrain import export, loop, mix
+from dfbtrain import export, fading, loop, mix
 from dfbtrain import features as F
 from dfbtrain.swell import swell_db
 
@@ -54,7 +54,7 @@ def _voices(people, cases, rng):
     return np.stack(out)
 
 
-def _heard(voice, mic, back=None, sent=None, net=None):
+def _heard(voice, mic, back=None, faded=None, net=None):
     """What whistles beside each voice in what goes out, and how loud the voice still is there (dB), one row
     after the other."""
     window = torch.tensor(F.windows()[0], dtype=torch.float32, device=voice.device)
@@ -64,8 +64,10 @@ def _heard(voice, mic, back=None, sent=None, net=None):
         got = F.spectra(mic[rows], window)
         if net is not None:
             wrong = F.spectra(back[rows], window)
-            played = F.spectra(sent[rows], window) if net.inputs > 2 else None
-            gains, shares = net(*F.looks(window, got, wrong, played))
+            level = None
+            if net.inputs > 2:
+                level = faded[rows].repeat_interleave(fading.BLOCK, 1)[:, : got.shape[1]]
+            gains, shares = net(*F.looks(window, got, wrong, level))
             got = gains * (got - shares * wrong)
         own, got = F.spectra(voice[rows], window).abs(), got.abs()
         swells.append(swell_db(own, got))
@@ -104,14 +106,19 @@ def clean(net, material, cases=24, before=2, seed=1):
     voice = torch.tensor(rounds[-1], device=device)
     today, loud = _heard(voice, loop.run(voice, setting([0.0], level))[0])
     # Set for the microphone, the compressor would have less to do behind a network that turns down.
-    nothing = torch.zeros_like(voice)
-    kept = torch.tensor(_heard(voice, voice, nothing, nothing, net)[1], device=device)
+    silent = torch.full((n, fading.blocks(voice.shape[1]), F.BANDS), fading.NOTHING_DB, device=device)
+    kept = torch.tensor(_heard(voice, voice, torch.zeros_like(voice), silent, net)[1], device=device)
     learned, everywhere = SimpleNamespace(learned=None), setting(GAINS, level + kept)
     stays = torch.full((len(GAINS) * n,), 0.9995, device=device)
+    # As the module knows it after half a minute: some dB beside the truth.
+    tables = None
+    if net.inputs > 2:
+        random = torch.Generator(device).manual_seed(seed)
+        tables = fading.beside(fading.table(halls[:, 0], delay), random).repeat(len(GAINS), 1, 1)
     for x in rounds:
         source = torch.tensor(x, device=device).repeat(len(GAINS), 1)
-        mic, back, sent = loop.run(source, everywhere, net, stays, guided=True, halls=learned)
-    swells, levels = (x.reshape(len(GAINS), n) for x in _heard(source, mic, back, sent, net))
+        mic, back, faded = loop.run(source, everywhere, net, stays, guided=True, halls=learned, tables=tables)
+    swells, levels = (x.reshape(len(GAINS), n) for x in _heard(source, mic, back, faded, net))
     # What the network took of the voice is not louder in the hall, whatever the fader says.
     values = clean_db(swells, today)
     values += [np.interp(v, GAINS, x) for v, x in zip(values, levels.T)] - loud

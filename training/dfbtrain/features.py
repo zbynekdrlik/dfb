@@ -117,15 +117,15 @@ def power_of(spectrum, window):
     return (spectrum.real**2 + spectrum.imag**2) * (2 / window.sum()) ** 2
 
 
-def looks(window, mic, back, sent=None):
-    """What a network with more than one input takes, from the spectra of the microphone, the expected return and,
-    for one that hears it, what goes to the PA: the power of each, and before the last how much of the first two is
-    the same sound, as a power too."""
+def looks(window, mic, back, faded=None):
+    """What a network with more than one input takes, from the spectra of the microphone and the expected return: the
+    power of each. For one that hears `faded`, the level that must come back by `fading` (dB, by band), also how much of
+    the first two is the same sound, as a power too, and that level."""
     out = [power_of(mic, window), power_of(back, window)]
-    if sent is None:
+    if faded is None:
         return out
     same = (mic.real * back.real + mic.imag * back.imag) * (2 / window.sum()) ** 2
-    return [*out, same, power_of(sent, window)]
+    return [*out, same, faded]
 
 
 def fit(bands, same, power, back):
@@ -135,6 +135,6 @@ def fit(bands, same, power, back):
     return (same @ bands.down) / (sizes[0] * sizes[1])
 
 
-def network_input(bands, power, level):
+def network_input(levels, level):
     """Band levels against the running level, limited to a sane range."""
-    return (bands.levels(power) - level[..., None]).clamp(*RANGE_DB)
+    return (levels - level[..., None]).clamp(*RANGE_DB)

@@ -2,7 +2,7 @@
 
 With two inputs it also hears what a canceller expects to return from the PA, and gives for each
 band the share of that prediction to take away before the gain. With four it hears besides how well
-that prediction fits the microphone, and what goes to the PA.
+that prediction fits the microphone, and how loud the return must be by how the hall fades.
 """
 
 import torch
@@ -34,15 +34,15 @@ class VoiceNet(nn.Module):
         out = torch.sigmoid(self.out(torch.cat([one, two], -1)))
         return [self.bands.gains(o) for o in out.split(F.BANDS, -1)], a, b
 
-    def look(self, level, power, back=None, same=None, sent=None):
+    def look(self, level, power, back=None, same=None, faded=None):
         """The input itself, from what `features.looks` gives."""
-        seen = [F.network_input(self.bands, power, level)]
+        seen = [F.network_input(self.bands.levels(power), level)]
         nothing = torch.full_like(seen[0], F.RANGE_DB[0])
         if self.inputs > 1:
-            seen.append(nothing if back is None else F.network_input(self.bands, back, level))
+            seen.append(nothing if back is None else F.network_input(self.bands.levels(back), level))
         if self.inputs > 2:
             seen.append(torch.zeros_like(nothing) if back is None else F.fit(self.bands, same, power, back))
-            seen.append(nothing if back is None else F.network_input(self.bands, sent, level))
+            seen.append(nothing if back is None else F.network_input(faded, level))
         return torch.cat(seen, -1)
 
     def forward(self, power, *more):

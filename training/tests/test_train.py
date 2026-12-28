@@ -31,7 +31,7 @@ def test_a_training_that_goes_on_fills_its_pool_with_what_it_has_learned(home, m
 
     def heard(batch, kind, net, halls=None):
         seen.append({name: value.clone() for name, value in net.state_dict().items()})
-        return batch.source, *torch.zeros(2, *batch.source.shape)
+        return batch.source, torch.zeros_like(batch.source), None
 
     monkeypatch.setattr(train, "heard", heard)
     run = ["a", "--hidden", "8", "--return", "--inside", "0", "--loops", "4", "--pool", "8"]

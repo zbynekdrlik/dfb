@@ -1,7 +1,7 @@
 //! The network in Rust does what the one in Python was trained to do.
 //! The files in `data` come from `python -m dfbtrain.export <folder>`.
 
-use dfb_core::{Fault, FrameGain, Heard, Network, PairGain, Stft};
+use dfb_core::{DELAYS, Fault, FrameGain, Heard, Network, PLACES, PairGain, Stft};
 
 const WEIGHTS: &[u8] = include_bytes!("data/small.dfnn");
 
@@ -82,11 +82,14 @@ fn rust_equals_python_with_the_expected_return() {
 }
 
 #[test]
-fn rust_equals_python_with_the_fit_and_the_pa() {
+fn rust_equals_python_with_the_fit_and_a_hall_that_fades() {
     let gains = numbers(include_bytes!("data/all-gains.f32"));
     let shares = numbers(include_bytes!("data/all-shares.f32"));
-    let net = Network::load(include_bytes!("data/all.dfnn")).unwrap();
+    let table = numbers(include_bytes!("data/fading.f32"));
+    assert_eq!(table.len(), DELAYS * PLACES);
+    let mut net = Network::load(include_bytes!("data/all.dfnn")).unwrap();
     assert!(net.hears_return() && net.hears_all());
+    net.hall_fades(&table);
     // Twice as many weights, each rounded to a byte.
     same_as_python(net, &gains, &shares, 2e-3);
 }

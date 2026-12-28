@@ -94,7 +94,9 @@ def test_a_new_second_input_changes_nothing_at_first(net):
 def test_a_network_that_begins_to_hear_all_does_the_same_at_first_and_can_learn_more(net, before):
     old = net if before == 1 else net.with_return()
     whole = old.with_return(4)
-    looks = F.looks(WINDOW, *(F.spectra(sound(0.5, seed), WINDOW) for seed in (0, 1, 2)))
+    mic, back = (F.spectra(sound(0.5, seed), WINDOW) for seed in (0, 1))
+    faded = -60 + 10 * torch.randn(*mic.shape[:2], F.BANDS)
+    looks = F.looks(WINDOW, mic, back, faded)
     with torch.no_grad():
         want = [old(looks[0])] if before == 1 else old(*looks[:2])
         for got, w in zip(whole(*looks), want):
@@ -120,7 +122,7 @@ def test_the_fit_says_how_much_of_the_microphone_is_the_return():
     x, y = torch.randn(2, 1, n, generator=torch.Generator().manual_seed(0)) * 0.05
 
     def fit(mic, back):
-        power, wrong, same, _ = F.looks(WINDOW, *(F.spectra(s, WINDOW) for s in (mic, back, back)))
+        power, wrong, same, _ = F.looks(WINDOW, *(F.spectra(s, WINDOW) for s in (mic, back)), 0)
         return F.fit(bands, same, power, wrong)[0, 20:100]
 
     # Here and there a single frequency is as good as silent for a moment.

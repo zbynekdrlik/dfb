@@ -11,6 +11,7 @@ import torch
 
 from dfbtrain import features as F
 from dfbtrain.canceller import Canceller
+from dfbtrain.fading import BLOCK, NOTHING_DB, Fading, blocks
 from dfbtrain.hand import CORNERS, WAITS, Hand, direction
 
 #: A loop gain below this, dB, is a microphone that the loudspeakers hardly reach, not one that is quieter in the PA.
@@ -47,13 +48,15 @@ class Streaming:
         self.analysis = torch.tensor(a, dtype=torch.float32, device=device)
         self.synthesis = torch.tensor(s, dtype=torch.float32, device=device)
         self.input = torch.zeros(batch, F.N_FFT, device=device)
-        self.expected, self.sent = torch.zeros(2, batch, F.N_FFT, device=device)
+        self.expected = torch.zeros(batch, F.N_FFT, device=device)
+        # The level that must come back in the next step, by band, dB.
+        self.faded = torch.full((batch, F.BANDS), NOTHING_DB, device=device)
         self.tail = torch.zeros(batch, F.HOP, device=device)
         self.state = net.start(batch, device)
 
-    def __call__(self, block, back=None, sent=None):
-        """`back` is what a canceller expects to return in this step, and `sent` the newest that it knows of what
-        went to the PA. A network with one input gets the microphone without the return."""
+    def __call__(self, block, back=None):
+        """`back` is what a canceller expects to return in this step. A network with one input gets the microphone
+        without it."""
         if back is not None and self.net.inputs == 1:
             block, back = block - back, None
         self.input = torch.cat([self.input[:, F.HOP :], block], 1)
@@ -63,11 +66,10 @@ class Streaming:
             gains = gains if self.net.inputs == 1 else gains[0]
         else:
             self.expected = torch.cat([self.expected[:, F.HOP :], back], 1)
-            wrong, played = torch.fft.rfft(self.expected * self.analysis), None
-            if self.net.inputs > 2:
-                self.sent = torch.cat([self.sent[:, F.HOP :], sent], 1)
-                played = torch.fft.rfft(self.sent * self.analysis)
-            power, *more = F.looks(self.analysis, spectrum, wrong, played)
+            wrong = torch.fft.rfft(self.expected * self.analysis)
+            power, *more = F.looks(
+                self.analysis, spectrum, wrong, self.faded if self.net.inputs > 2 else None
+            )
             (gains, shares), self.state = self.net.step(power, self.state, *more)
             spectrum = spectrum - shares * wrong
         last = torch.fft.irfft(spectrum * gains, F.N_FFT)[:, -2 * F.HOP :] * self.synthesis
@@ -76,7 +78,7 @@ class Streaming:
         return out
 
 
-def _nothing(block, back=None, _sent=None):
+def _nothing(block, back=None):
     return block if back is None else block - back
 
 
@@ -114,12 +116,12 @@ class Channel:
 
 
 @torch.no_grad()
-def run(source, setting, net=None, stays=None, guided=False, halls=None, music=None, loud=None):
-    """The microphone, (batch, samples), with `net` or nothing in the channel, the return a canceller
-    expected in it, and what it heard of the PA in each step. The canceller is there with `stays`, one value for each loop;
-    `guided` lets it learn only from what the network took away. With `halls` it begins with what is
-    learned there and leaves there what it has learned. `music`, as long as the source, is what the PA plays
-    beside it, `loud` times in each loop."""
+def run(source, setting, net=None, stays=None, guided=False, halls=None, music=None, loud=None, tables=None):
+    """The microphone, (batch, samples), with `net` or nothing in the channel, the return a canceller expected in it,
+    and with `tables`, one of `fading` for each hall, the level that had to come back in every `fading.BLOCK` steps, by
+    band (dB). The canceller is there with `stays`, one value for each loop; `guided` lets it learn only from what the
+    network took away. With `halls` it begins with what is learned there and leaves there what it has learned. `music`,
+    as long as the source, is what the PA plays beside it, `loud` times in each loop."""
     batch, samples = source.shape
     hop, device = F.HOP, source.device
     steps = samples // hop
@@ -143,7 +145,7 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
     reach = torch.arange(-hop, hop, device=device)[None] + longest - setting.delay[:, None]
     if hand is not None:
         reach = reach + WAITS
-    process = Streaming(net, batch, device) if net is not None else _nothing
+    process = inner = Streaming(net, batch, device) if net is not None else _nothing
     feed = setting.feed
     told = (feed > 0, setting.after) if feed is not None else ()
     canceller = Canceller(process, stays, guided, setting.shift, *told) if stays is not None else None
@@ -155,8 +157,14 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
     whole = setting.gain_db[:, 0] + ramp * (setting.gain_db[:, 1] - setting.gain_db[:, 0])
     gains, heard_of_it = 10 ** ((whole - setting.reach_db()) / 20), 10 ** (setting.reach_db() / 20)[:, None]
     mic = torch.zeros(batch, steps * hop, device=device)
-    expected, sent = torch.zeros_like(mic), torch.zeros_like(mic)
+    expected = torch.zeros_like(mic)
     pa = torch.zeros(batch, hop, device=device)
+    fading = levels = None
+    if tables is not None:
+        fading = Fading(tables * heard_of_it[..., None] ** 2)
+        levels = torch.zeros(batch, blocks(mic.shape[1]), F.BANDS, device=device)
+        played = torch.zeros_like(pa)
+        own = torch.full((batch, 1), True, device=device) if feed is None else feed[:, None] <= 0
 
     for k in range(steps):
         at = k * hop
@@ -175,9 +183,14 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
         block = (source[:, at : at + hop] + back).clamp(-1, 1)
         if canceller is not None and feed is not None:
             canceller.hear_pa(pa)
-        if canceller is not None:
-            sent[:, at : at + hop] = canceller.sent[:, -hop:]
-        out = channel(process(block)) * gains[k, :, None]
+        if fading is not None:
+            faded = fading(played)
+            if k % BLOCK == 0:
+                levels[:, k // BLOCK] = faded
+            if net is not None:
+                inner.faded = faded
+        through = process(block)
+        out = channel(through) * gains[k, :, None]
         if music is not None:
             out = out + music[:, at : at + hop] * loud[:, None]
         mic[:, at : at + hop] = block
@@ -185,6 +198,9 @@ def run(source, setting, net=None, stays=None, guided=False, halls=None, music=N
             expected[:, at : at + hop] = canceller.back
         speaker[:, longest + at : longest + at + hop] = torch.tanh(out)
         pa = out * feed[:, None] if feed is not None else out
+        if fading is not None:
+            # Whoever does not hear the PA knows only its own output, and how loud that is there.
+            played = torch.where(own, through * gains[k, :, None], out)
     if halls is not None:
         halls.learned = [x.cpu() for x in canceller.learned()]
-    return mic, expected, sent
+    return mic, expected, levels
