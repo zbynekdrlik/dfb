@@ -81,6 +81,7 @@ def test_the_microphone_is_in_a_hand(tmp_path, monkeypatch):
         hands.append(setting.hand)
         return run(source, setting, *args, **kwargs)
 
+    monkeypatch.setattr(judge.loop, "Streaming", lambda net, *_: lambda block, back: block)
     monkeypatch.setattr(judge.loop, "run", seen)
     judge.clean(Through(), material, cases=2, before=0)
     today, everywhere = hands
