@@ -206,8 +206,35 @@ struct Gru {
     h: Vec<f32>,
 }
 
+/// The library works out one exponential after the other, this one is written so that the compiler does eight at once.
+/// It is as exact, within the range that matters: beyond +-87 a gate is open or closed anyway.
+#[inline(always)]
+fn exp(x: f32) -> f32 {
+    const LN_2: [f32; 2] = [0.693_359_4, -2.121_944_4e-4];
+    let x = x.clamp(-87.0, 87.0);
+    let twos = (x * std::f32::consts::LOG2_E).round_ties_even();
+    let rest = twos.mul_add(-LN_2[1], twos.mul_add(-LN_2[0], x));
+    let series = [
+        1.0 / 720.0,
+        1.0 / 120.0,
+        1.0 / 24.0,
+        1.0 / 6.0,
+        0.5,
+        1.0,
+        1.0,
+    ];
+    let small = series.iter().fold(0.0, |sum: f32, c| sum.mul_add(rest, *c));
+    small * f32::from_bits(((twos as i32 + 127) << 23).cast_unsigned())
+}
+
+#[inline(always)]
 fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + exp(-x))
+}
+
+#[inline(always)]
+fn tanh(x: f32) -> f32 {
+    1.0 - 2.0 / (1.0 + exp(2.0 * x))
 }
 
 impl Gru {
@@ -217,11 +244,17 @@ impl Gru {
         self.input.add(x, &mut self.from_input);
         self.from_state.copy_from_slice(&self.state_b);
         self.state.add(&self.h, &mut self.from_state);
-        for k in 0..n {
-            let reset = sigmoid(self.from_input[k] + self.from_state[k]);
-            let keep = sigmoid(self.from_input[n + k] + self.from_state[n + k]);
-            let new = (self.from_input[2 * n + k] + reset * self.from_state[2 * n + k]).tanh();
-            self.h[k] = (1.0 - keep) * new + keep * self.h[k];
+        let (gates, new) = self.from_input.split_at_mut(2 * n);
+        let (for_gates, for_new) = self.from_state.split_at(2 * n);
+        for (gate, state) in gates.iter_mut().zip(for_gates) {
+            *gate = sigmoid(*gate + state);
+        }
+        let (reset, keep) = gates.split_at(n);
+        for ((new, state), reset) in new.iter_mut().zip(for_new).zip(reset) {
+            *new = tanh(*new + reset * state);
+        }
+        for ((h, new), keep) in self.h.iter_mut().zip(new).zip(keep) {
+            *h = (1.0 - keep) * *new + keep * *h;
         }
     }
 }
@@ -811,5 +844,15 @@ mod tests {
                 y[0]
             );
         }
+    }
+
+    #[test]
+    fn the_gates_are_as_exact_as_the_library() {
+        for k in -200_000..=200_000 {
+            let x = k as f32 * 1e-3;
+            assert!((sigmoid(x) - 1.0 / (1.0 + (-x).exp())).abs() < 3e-7, "{x}");
+            assert!((tanh(x) - x.tanh()).abs() < 3e-7, "{x}");
+        }
+        assert!(sigmoid(f32::NAN).is_nan() && tanh(f32::NAN).is_nan());
     }
 }
