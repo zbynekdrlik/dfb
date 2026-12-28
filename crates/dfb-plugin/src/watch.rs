@@ -11,8 +11,9 @@ use std::{
 const CLASS_US: usize = 5;
 /// Up to 4 ms, three times what a step lasts. The last class holds everything longer.
 const CLASSES: usize = 800;
-/// What one step lasts, at 48 and at 96 kHz. A step that takes longer is a dropout.
-const LIMIT: Duration = Duration::from_nanos(64 * 1_000_000_000 / 48_000);
+/// Half of what one step lasts, at 48 and at 96 kHz. A host with blocks of one step has to work out everything else in the
+/// other half, so with longer steps it comes too late.
+const LIMIT: Duration = Duration::from_nanos(64 * 1_000_000_000 / 48_000 / 2);
 /// How often the slow search has a new result to find. One that takes longer comes too late.
 const SEARCH_LIMIT: Duration = Duration::from_millis(128);
 /// Sizes of blocks that are told apart. The last place holds everything larger.
