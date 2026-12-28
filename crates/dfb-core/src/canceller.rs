@@ -1255,7 +1255,7 @@ mod tests {
     }
 
     /// The microphone is off during a song and longer, and the search goes on as if that time had not been. What the PA
-    /// still plays into it when it is on again is no mistake.
+    /// still plays into it when it is on again is no mistake. The same when nobody tells the canceller what the PA plays.
     #[test]
     fn a_slow_search_forgets_nothing_while_the_microphone_is_off() {
         const ON: usize = 8 * 48_000;
@@ -1264,31 +1264,104 @@ mod tests {
         words.resize(OFF, 0.0);
         words.extend(whisper(3 * 48_000));
         let (room, music) = (room(), music(words.len()));
+        for feed in [true, false] {
+            let known = |from: usize, muted: std::ops::Range<usize>, words: &[f32]| {
+                let hall = Hall {
+                    rooms: &[&room],
+                    from,
+                    muted,
+                    music: if feed { &music } else { &[] },
+                    feed,
+                    mistake: 0.3,
+                    ..Hall::default()
+                };
+                let mut c = Canceller::new(1024, 64, Unused);
+                let mut search = c.search();
+                let known = hall.learned_beside_db(&mut c, words, || {
+                    search.work();
+                });
+                (known, c.follows_search())
+            };
+            let before = known(ON - 48_000, 0..0, &words[..ON]);
+            let after = known(OFF + 24_000, ON..OFF, &words);
+            println!("feed {feed}: known {before:?} before the song, {after:?} after it");
+            assert!(after.0 > before.0 - 2.0, "{feed}: {before:?} and {after:?}");
+        }
+    }
+
+    /// Another microphone, or the PA's own sound in place of what went out: the way is another one, and so is the way
+    /// it fades. Nothing of the old one is expected until something new was found.
+    #[test]
+    fn how_the_old_hall_faded_is_not_expected_of_a_new_one() {
+        /// The loudest part of the newest table.
+        struct Newest(f32);
+        impl FrameGain for Newest {
+            fn gains(&mut self, _: &[f32], _: &mut [f32]) {}
+            fn reset(&mut self) {}
+        }
+        impl PairGain for Newest {
+            fn gains_and_shares(&mut self, _: &Heard, _: &mut [f32], _: &mut [f32]) {}
+            fn hall_fades(&mut self, table: &[f32]) {
+                self.0 = table.iter().copied().fold(0.0, f32::max);
+            }
+        }
+        let words = whisper(6 * 48_000);
+        let (room, music) = (room(), music(words.len()));
         let hall = Hall {
             rooms: &[&room],
-            muted: ON..OFF,
             music: &music,
             feed: true,
             mistake: 0.3,
             ..Hall::default()
         };
-        let known = |from: usize, muted: std::ops::Range<usize>, words: &[f32]| {
-            let hall = Hall {
-                from,
-                muted,
-                ..hall
-            };
-            let mut c = Canceller::new(1024, 64, Unused);
+        let new: [(&str, fn(&mut Canceller<Newest>)); 2] = [
+            ("another microphone", |c| c.reset()),
+            ("no sound of the PA any more", |c| {
+                c.process_hop(&mut [0.0; 64]);
+            }),
+        ];
+        for (what, start_again) in new {
+            let mut c = Canceller::new(1024, 64, Newest(0.0));
             let mut search = c.search();
-            let known = hall.learned_beside_db(&mut c, words, || {
+            hall.learned_beside_db(&mut c, &words, || {
                 search.work();
             });
-            (known, c.follows_search())
+            assert!(c.stft.gain_mut().0 > 0.0, "nothing was learned");
+            start_again(&mut c);
+            assert_eq!(c.stft.gain_mut().0, 0.0, "{what}");
+        }
+    }
+
+    /// Nobody knows how a number that is none could get into the sums by which the slow way is judged. It would stay
+    /// there, and everything that is made of them would be none either.
+    #[test]
+    fn a_broken_number_beside_the_slow_way_does_not_stay() {
+        let words = whisper(6 * 48_000);
+        let (room, music) = (room(), music(words.len()));
+        let hall = Hall {
+            rooms: &[&room],
+            from: words.len() - 48_000,
+            music: &music,
+            feed: true,
+            mistake: 0.3,
+            ..Hall::default()
         };
-        let before = known(ON - 48_000, 0..0, &words[..ON]);
-        let after = known(OFF + 24_000, ON..OFF, &words);
-        println!("known {before:?} before the song, {after:?} after it");
-        assert!(after.0 > before.0 - 2.0, "{before:?} and {after:?}");
+        let mut c = Canceller::new(1024, 64, Told(0.0));
+        let mut search = c.search();
+        let mut learned = |c: &mut Canceller<Told>| {
+            hall.learned_beside_db(c, &words, || {
+                search.work();
+            })
+        };
+        let before = learned(&mut c);
+        c.learner.slow.as_mut().unwrap().break_a_number();
+        let after = learned(&mut c);
+        let (follows, believes) = (c.follows_search(), c.believes_hall());
+        println!(
+            "{before:.1} dB before, {after:.1} dB after, followed {follows}, believed {believes}"
+        );
+        assert!(after > before - 2.0, "{before} and {after} dB");
+        assert!(follows > 0.1 && believes > 0.5, "{follows} and {believes}");
     }
 
     /// A search that nobody calls changes nothing at all.

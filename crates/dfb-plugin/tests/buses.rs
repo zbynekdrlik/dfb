@@ -11,7 +11,7 @@ use nice_plug::wrapper::vst3::{
                 AudioBusBuffers, AudioBusBuffers__type0,
                 BusDirections_::{kInput, kOutput},
                 IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentTrait, ProcessData,
-                ProcessModes_::kOffline,
+                ProcessModes_::{kOffline, kRealtime},
                 ProcessSetup, SpeakerArr,
                 SymbolicSampleSizes_::kSample32,
             },
@@ -19,7 +19,12 @@ use nice_plug::wrapper::vst3::{
         },
     },
 };
-use std::{path::Path, ptr, sync::Once};
+use std::{
+    path::Path,
+    ptr,
+    sync::Once,
+    time::{Duration, Instant},
+};
 
 const BLOCK: usize = 256;
 const BLOCKS: usize = 200;
@@ -84,11 +89,10 @@ impl Host {
         })
     }
 
-    /// What goes out for a microphone on `sides` channels, worked on in place, as Live does it when it writes a file.
-    /// Then the slow search for the way through the hall runs after each block, and the same sound comes out each time.
-    fn play(&self, sides: usize, inputs: Inputs) -> Vec<Vec<f32>> {
+    /// Ready for live sound or for a file.
+    fn activate(&self, mode: i32) {
         let mut setup = ProcessSetup {
-            processMode: kOffline as i32,
+            processMode: mode,
             symbolicSampleSize: kSample32 as i32,
             maxSamplesPerBlock: BLOCK as i32,
             sampleRate: 48_000.0,
@@ -97,8 +101,15 @@ impl Host {
         unsafe {
             assert_eq!(self.processor.setupProcessing(&mut setup), kResultOk);
             assert_eq!(self.component.setActive(1), kResultOk);
-            self.processor.setProcessing(1);
         }
+    }
+
+    /// What goes out for a microphone on `sides` channels, worked on in place, as Live does it when it writes a file.
+    /// Then the slow search for the way through the hall runs after each block, and the same sound comes out each time.
+    fn play(&self, sides: usize, inputs: Inputs) -> Vec<Vec<f32>> {
+        self.activate(kOffline as i32);
+        // SAFETY: the calls come in the order the interface asks for.
+        unsafe { self.processor.setProcessing(1) };
         let voice = (0..BLOCKS * BLOCK).map(|n| {
             let t = n as f32 / 48_000.0;
             0.1 * (1_130.0 * t).sin() * (19.0 * t).sin()
@@ -154,6 +165,35 @@ impl Host {
 /// Both sides of a track through a new plug-in.
 fn track(inputs: Inputs) -> Vec<Vec<f32>> {
     Host::new().play(2, inputs)
+}
+
+/// How many threads of this process search for the way through the hall.
+fn searches() -> usize {
+    let threads = std::fs::read_dir("/proc/self/task").unwrap();
+    let name = |thread: std::fs::DirEntry| std::fs::read_to_string(thread.path().join("comm"));
+    // A thread of another test may have ended since the folder was read.
+    let names = threads.filter_map(|thread| name(thread.unwrap()).ok());
+    names.filter(|name| name.trim() == "dfb search").count()
+}
+
+/// Beside live sound the hall is searched for in a thread of its own, beside a file in none. What the host says counts
+/// at once, not from the next time on.
+#[test]
+fn a_thread_searches_beside_live_sound_only() {
+    let host = Host::new();
+    let seen = [(kRealtime, 1), (kOffline, 0), (kRealtime, 1)].map(|(mode, wanted)| {
+        host.activate(mode as i32);
+        // It gets its name only when it runs.
+        let began = Instant::now();
+        while searches() != wanted && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seen = searches();
+        // SAFETY: it is active.
+        assert_eq!(unsafe { host.component.setActive(0) }, kResultOk);
+        seen
+    });
+    assert_eq!((seen, searches()), ([1, 0, 1], 0));
 }
 
 /// Without this the other tests could not fail.

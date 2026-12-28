@@ -6,7 +6,7 @@ use std::{
     cell::Cell,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -129,41 +129,71 @@ fn no_allocation_while_processing() {
     assert_eq!(CALLS.with(Cell::get), before);
 }
 
-/// The slow search allocates as it likes, in a thread of its own. Here nothing is counted of that, and here nothing
-/// waits for it.
+/// Takes nearly all of the microphone for a return.
+struct Strict;
+
+impl FrameGain for Strict {
+    fn gains(&mut self, _: &[f32], out: &mut [f32]) {
+        out.fill(0.1);
+    }
+    fn reset(&mut self) {}
+}
+
+impl PairGain for Strict {
+    fn gains_and_shares(&mut self, heard: &Heard, g: &mut [f32], s: &mut [f32]) {
+        self.gains(heard.mic, g);
+        s.fill(0.0);
+    }
+}
+
+/// The slow search allocates as it likes, in a thread of its own. Here nothing is counted of that. Nobody speaks, the PA
+/// plays and is heard 19 ms later, so one of the two cancellers really follows what is found.
 #[test]
 fn no_allocation_beside_a_slow_search() {
-    let (mut c, mut all) = (canceller(), whole());
+    const LATER: usize = 14;
+    let (mut c, mut all) = (Canceller::new(1024, 64, Strict), whole());
     let end = Arc::new(AtomicBool::new(false));
-    let threads = [c.search(), all.search()].map(|mut search| {
-        let end = end.clone();
+    let found = Arc::new([const { AtomicUsize::new(0) }; 2]);
+    let mut searches = [c.search(), all.search()].into_iter().enumerate();
+    let threads = [(); 2].map(|()| {
+        let (which, mut search) = searches.next().unwrap();
+        let (end, found) = (end.clone(), found.clone());
         std::thread::spawn(move || {
-            let mut found = 0;
             while !end.load(Relaxed) {
-                found += usize::from(search.work());
+                found[which].fetch_add(usize::from(search.work()), Relaxed);
                 std::thread::yield_now();
             }
-            found
         })
     });
     let mut dice = 1u32;
+    let mut played = [[0.0f32; 64]; LATER];
     let before = CALLS.with(Cell::get);
-    let mut block = [0.0f32; 64];
-    // Until something was found several times, and once from the beginning.
     for k in 0..3_000 {
         let pa = [(); 64].map(|()| {
             dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            dice as f32 / u32::MAX as f32 - 0.5
+            0.2 * (dice as f32 / u32::MAX as f32 - 0.5)
         });
+        let heard = std::mem::replace(&mut played[k % LATER], pa);
         for c in [&mut c as &mut dyn Step, &mut all] {
-            block.fill(if k == 1_500 { f32::NAN } else { 0.01 });
+            let mut block = heard.map(|p| 0.5 * p);
+            if k == 1_500 {
+                block[7] = f32::NAN;
+            }
             c.step(&mut block, &pa);
+        }
+        // The sound does not run away from the search, which has a piece of 96 steps to work on.
+        while found.iter().any(|found| found.load(Relaxed) + 1 < k / 96) {
+            let gone = threads.iter().any(|thread| thread.is_finished());
+            assert!(!gone, "a search has ended");
+            std::thread::yield_now();
         }
     }
     let calls = CALLS.with(Cell::get) - before;
     end.store(true, Relaxed);
-    let found = threads.map(|thread| thread.join().unwrap());
-    assert!(found.iter().all(|found| *found > 0), "{found:?}");
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(c.follows_search() > 0.5, "{}", c.follows_search());
     assert_eq!(calls, 0);
 }
 

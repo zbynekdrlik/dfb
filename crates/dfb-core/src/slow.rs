@@ -286,6 +286,11 @@ impl Found {
         self.used = self.share.iter().any(|s| *s > 0.0);
     }
 
+    #[cfg(test)]
+    pub(crate) fn break_a_number(&mut self) {
+        self.agreed[*TRUSTED.start()] = f32::NAN;
+    }
+
     pub(crate) fn glide(&mut self) {
         for (w, g) in self.way.iter_mut().zip(&self.goal) {
             *w += (g - *w) * GLIDE;

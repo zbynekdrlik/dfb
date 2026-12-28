@@ -561,9 +561,11 @@ mod tests {
                     same: known,
                     sent: &sent,
                 };
+                // The network of the tests was never trained; all that counts is what the rule makes of a better answer.
+                let stays = net.stays.clone();
                 net.gains_and_shares(&heard, &mut gains, &mut shares);
-                // The network of the tests was never trained; all that counts is what the rule leaves of its answer.
-                net.bands[..net.setup.bands].fill(1.0);
+                net.stays = stays;
+                net.bands.fill(1.0);
                 net.leave_out_the_return(&heard);
                 mean = net.bands[..net.setup.bands].iter().sum::<f32>() / net.setup.bands as f32;
             }
@@ -575,6 +577,33 @@ mod tests {
         );
         assert!(through(0.25, false, 1.0) < -25.0, "the return alone");
         assert!(through(0.25, false, 100.0) > -0.2, "a voice far above it");
+        // Beside a voice 5 dB above it a part has to go, and nothing when the prediction has taken it already.
+        assert!(through(0.25, false, 4.0) < -2.0, "a voice little above it");
+        assert!(through(0.25, true, 4.0) > -0.2, "the return is foretold");
+    }
+
+    /// After a break in the sound nothing of before it is still on its way.
+    #[test]
+    fn no_return_is_expected_of_what_was_sent_before_a_break() {
+        let mut net = Network::load(include_bytes!("../tests/data/pair.dfnn")).unwrap();
+        let n = net.setup.window / 2 + 1;
+        net.hall_fades(&vec![0.1; crate::DELAYS * crate::PLACES]);
+        let (mut gains, mut shares, nothing) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let mut loudest = |net: &mut Network, sent: &[f32]| {
+            for _ in 0..100 {
+                let heard = Heard {
+                    mic: &nothing,
+                    back: &nothing,
+                    same: &nothing,
+                    sent,
+                };
+                net.gains_and_shares(&heard, &mut gains, &mut shares);
+            }
+            net.fading.level.iter().copied().fold(f32::MIN, f32::max)
+        };
+        assert!(loudest(&mut net, &vec![1e-2; n]) > -40.0, "nothing came");
+        net.reset();
+        assert!(loudest(&mut net, &nothing) < -150.0);
     }
 
     /// Rounding a weight moves it by half a step of its column at most, for

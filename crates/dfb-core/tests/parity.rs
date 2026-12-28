@@ -168,4 +168,13 @@ fn damaged_file_is_refused() {
     broken[end - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
     let error = Network::load(&broken).err().unwrap();
     assert_eq!(error.to_string(), "weights: a weight is not a number");
+    // The slow search has steps of 64, or a whole number of them at a higher rate. Another one would end the host.
+    let at = (WEIGHTS.windows(9))
+        .position(|w| w == b"\"hop\": 64")
+        .unwrap();
+    for step in [b"32", b"00", b"96"] {
+        let mut other = WEIGHTS.to_vec();
+        other[at + 7..at + 9].copy_from_slice(step);
+        assert!(Network::load(&other).is_err(), "steps of {step:?}");
+    }
 }
