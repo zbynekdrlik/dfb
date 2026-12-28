@@ -51,12 +51,14 @@ const OPEN: f32 = 0.01;
 /// the microphone's power. Else a pause, when the network takes nothing away,
 /// makes every prediction look wrong.
 const AUDIBLE: f32 = 0.01;
-/// A microphone is switched off when it is quieter than -100 dBFS, whatever is
-/// expected to come back: soon nothing is any more, and before the first songs
-/// nothing is yet. A live one gets as quiet as -95 dBFS. The training and the
-/// benchmark know no microphone that is switched off.
+/// A microphone is switched off when it is quieter than -100 dBFS and 20 dB
+/// below what must come back from the PA. A live one gets as quiet as -95 dBFS.
+/// The training and the benchmark know no microphone that is switched off. The
+/// slow search is not told of anything below -100 dBFS, whatever is expected:
+/// soon nothing is any more, and silence would push out what it remembers.
 const OFF: f32 = 1e-10;
-/// With the sound of the PA it is off as well when it hisses 50 dB below what
+/// With the sound of the PA it is off below -100 dBFS whatever is expected, for
+/// before the first songs nothing is, and also when it hisses 50 dB below what
 /// the PA plays: in a hall the two are about as loud.
 const DEAF: f32 = 1e-5;
 const FAR_BELOW: f32 = 0.01;
@@ -547,6 +549,8 @@ pub struct Canceller<G> {
     fresh: usize,
     /// Steps until the microphone's silence is out of sight.
     off: usize,
+    /// The same for the slow search, which is told of nothing below -100 dBFS.
+    silent: usize,
     /// The prediction of the step before.
     back_before: Vec<f32>,
     /// Cuts out a howl that the network takes for a held note.
@@ -601,6 +605,7 @@ impl<G: PairGain> Canceller<G> {
             without: vec![0.0; hop],
             fresh: 0,
             off: 0,
+            silent: 0,
             back_before: vec![0.0; hop],
             howls: None,
             blend: [1.0; 2],
@@ -726,7 +731,7 @@ impl<G: PairGain> Canceller<G> {
         ] {
             h.fill(0.0);
         }
-        (self.fresh, self.off) = (0, 0);
+        (self.fresh, self.off, self.silent) = (0, 0, 0);
         (self.played, self.heard, self.taken, self.wrong) = (0.0, 0.0, 0.0, 0.0);
         (self.begun, self.late) = (false, false);
     }
@@ -833,10 +838,15 @@ impl<G: PairGain> Canceller<G> {
         let below_back = heard < FAR_BELOW * dot(&self.back, &self.back);
         let silent = heard < OFF * block.len() as f32;
         // The own output is silent when the microphone is, the PA is not.
-        let off = silent || self.from_pa && heard < DEAF * self.played;
+        let deaf = self.from_pa && (silent || heard < DEAF * self.played);
+        let off = silent && below_back || deaf;
         if off {
             // A look goes this many steps back.
             self.off = STEPS + 2;
+        }
+        if silent {
+            // This step and the next one, which is handed over then.
+            self.silent = 2;
         }
         if off && below_back {
             // Nothing can be taken away from nothing: it would go to the PA.
@@ -855,7 +865,8 @@ impl<G: PairGain> Canceller<G> {
             // The step before too, where the network's answer is.
             let [mic, sent] = [&self.mic, &self.sent].map(|h| &h[..h.len() - kept.len()]);
             let heard = [&mic[mic.len() - kept.len()..], kept];
-            slow.hear((self.off == 0).then_some(heard), sent, kept.len());
+            let live = self.off == 0 && self.silent == 0;
+            slow.hear(live.then_some(heard), sent, kept.len());
             if let Some(table) = slow.fades() {
                 self.stft.gain_mut().hall_fades(table);
             }
@@ -889,6 +900,7 @@ impl<G: PairGain> Canceller<G> {
             }
         }
         self.off = self.off.saturating_sub(1);
+        self.silent = self.silent.saturating_sub(1);
         self.learner.work();
     }
 
