@@ -110,11 +110,12 @@ def clean(net, material, cases=24, before=2, seed=1):
     kept = torch.tensor(_heard(voice, voice, torch.zeros_like(voice), silent, net)[1], device=device)
     learned, everywhere = SimpleNamespace(learned=None), setting(GAINS, level + kept)
     stays = torch.full((len(GAINS) * n,), 0.9995, device=device)
-    # As the module knows it after half a minute: some dB beside the truth.
+    # As the module knows it after half a minute: only the hall, and some dB beside the truth.
     tables = None
     if net.inputs > 2:
         random = torch.Generator(device).manual_seed(seed)
-        tables = fading.beside(fading.table(halls[:, 0], delay), random).repeat(len(GAINS), 1, 1)
+        tables = fading.without_straight(fading.table(halls[:, 0], delay))
+        tables = fading.beside(tables, random).repeat(len(GAINS), 1, 1)
     for x in rounds:
         source = torch.tensor(x, device=device).repeat(len(GAINS), 1)
         mic, back, faded = loop.run(source, everywhere, net, stays, guided=True, halls=learned, tables=tables)

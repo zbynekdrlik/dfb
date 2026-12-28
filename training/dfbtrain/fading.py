@@ -48,6 +48,11 @@ def table(ways, delay):
     return out
 
 
+def without_straight(tables):
+    """The tables without what comes straight from the loudspeaker: only the hall, which is alone from 43 ms on."""
+    return tables.minimum(2 * tables[:, 8:12].mean(1, keepdim=True))
+
+
 def beside(tables, random=None):
     """The tables as somebody knows them who has listened for a while: some dB beside the truth."""
     n, groups, places = tables.shape
@@ -60,11 +65,14 @@ def beside(tables, random=None):
 
 def learned(tables, random=None):
     """The tables as they are known in a service: most of them some dB `beside` the truth, one of ten far too quiet
-    because the listening has just begun, one of ten not at all, and one of twenty is that of another hall."""
+    because the listening has just begun, one of ten not at all, and one of twenty is that of another hall. What comes
+    straight from the loudspeaker is missing in half of them: the voice still sounds then, and hardly ever is it heard
+    alone, as the hall is that fades after a word."""
     n = len(tables)
     dice = {"generator": random, "device": tables.device}
-    kind, quiet = torch.rand(2, n, 1, 1, **dice)
-    known = beside(torch.where(kind > 0.95, tables.roll(1, 0), tables), random)
+    kind, quiet, straight = torch.rand(3, n, 1, 1, **dice)
+    known = torch.where(straight < 0.5, without_straight(tables), tables)
+    known = beside(torch.where(kind > 0.95, known.roll(1, 0), known), random)
     known = torch.where(kind < 0.1, known * 10 ** (-0.5 - 1.5 * quiet), known)
     return torch.where((kind >= 0.1) & (kind < 0.2), 0.0, known)
 

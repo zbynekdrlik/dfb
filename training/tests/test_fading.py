@@ -53,11 +53,16 @@ def test_without_a_table_nothing_is_expected():
 
 
 def test_what_somebody_knows_is_near_the_truth_most_of_the_time():
-    truth = (
-        torch.rand(400, len(fading.GROUPS), fading.PLACES, generator=torch.Generator().manual_seed(0)) + 0.1
+    truth = 0.1 + torch.rand(
+        400, len(fading.GROUPS), fading.PLACES, generator=torch.Generator().manual_seed(0)
     )
+    # What comes straight from the loudspeaker.
+    truth[:, 2] *= 100
     known = fading.learned(truth, torch.Generator().manual_seed(1))
     nothing = (known == 0).all(2).all(1)
-    apart = (10 * torch.log10(known / truth))[~nothing].mean((1, 2))
     assert 0.05 < nothing.float().mean() < 0.15
-    assert 0.8 < (apart.abs() < 6).float().mean() < 0.95 and apart.min() < -10
+    apart = 10 * torch.log10(known / truth)[~nothing]
+    straight = apart[:, 2].mean(1) - apart[:, 8:].mean((1, 2))
+    assert 0.4 < (straight < -12).float().mean() < 0.6
+    hall = apart[:, 8:].mean((1, 2))
+    assert 0.75 < (hall.abs() < 6).float().mean() < 0.95 and hall.min() < -10
