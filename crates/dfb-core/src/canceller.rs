@@ -51,12 +51,12 @@ const OPEN: f32 = 0.01;
 /// the microphone's power. Else a pause, when the network takes nothing away,
 /// makes every prediction look wrong.
 const AUDIBLE: f32 = 0.01;
-/// A microphone is switched off when it is quieter than -100 dBFS and 20 dB
-/// below what must come back from the PA. A live one gets as quiet as -95 dBFS.
-/// The training and the benchmark know no microphone that is switched off.
+/// A microphone is switched off when it is quieter than -100 dBFS, whatever is
+/// expected to come back: soon nothing is any more, and before the first songs
+/// nothing is yet. A live one gets as quiet as -95 dBFS. The training and the
+/// benchmark know no microphone that is switched off.
 const OFF: f32 = 1e-10;
-/// With the sound of the PA it is off below -100 dBFS whatever is expected, for
-/// before the first songs nothing is, and also when it hisses 50 dB below what
+/// With the sound of the PA it is off as well when it hisses 50 dB below what
 /// the PA plays: in a hall the two are about as loud.
 const DEAF: f32 = 1e-5;
 const FAR_BELOW: f32 = 0.01;
@@ -833,8 +833,7 @@ impl<G: PairGain> Canceller<G> {
         let below_back = heard < FAR_BELOW * dot(&self.back, &self.back);
         let silent = heard < OFF * block.len() as f32;
         // The own output is silent when the microphone is, the PA is not.
-        let deaf = self.from_pa && (silent || heard < DEAF * self.played);
-        let off = silent && below_back || deaf;
+        let off = silent || self.from_pa && heard < DEAF * self.played;
         if off {
             // A look goes this many steps back.
             self.off = STEPS + 2;
@@ -921,6 +920,9 @@ impl<G: PairGain> Canceller<G> {
         self.forget();
         if let Some(slow) = &mut self.learner.slow {
             slow.forget();
+            if let Some(nothing) = slow.fades() {
+                self.stft.gain_mut().hall_fades(nothing);
+            }
         }
     }
 
@@ -1314,21 +1316,20 @@ mod tests {
             mistake: 0.3,
             ..Hall::default()
         };
-        let new: [(&str, fn(&mut Canceller<Newest>)); 2] = [
-            ("another microphone", |c| c.reset()),
-            ("no sound of the PA any more", |c| {
-                c.process_hop(&mut [0.0; 64]);
-            }),
-        ];
-        for (what, start_again) in new {
+        for another_microphone in [true, false] {
             let mut c = Canceller::new(1024, 64, Newest(0.0));
             let mut search = c.search();
             hall.learned_beside_db(&mut c, &words, || {
                 search.work();
             });
             assert!(c.stft.gain_mut().0 > 0.0, "nothing was learned");
-            start_again(&mut c);
-            assert_eq!(c.stft.gain_mut().0, 0.0, "{what}");
+            if another_microphone {
+                c.reset();
+            } else {
+                // No sound of the PA any more.
+                c.process_hop(&mut [0.0; 64]);
+            }
+            assert_eq!(c.stft.gain_mut().0, 0.0, "{another_microphone}");
         }
     }
 

@@ -257,6 +257,7 @@ impl Network {
         let (wide, given) = (head.inputs * bands, head.inputs.min(2) * bands);
         if n == 0
             || !matches!(head.inputs, 1 | 2 | 4)
+            || setup.hop != 64
             || edges.len() != bands + 1
             || edges.first() != Some(&0)
             || edges.last() != Some(&bins)
@@ -492,6 +493,7 @@ impl FrameGain for Network {
         self.first.h.fill(0.0);
         self.second.h.fill(0.0);
         self.stays.fill([0.0; 2]);
+        self.fading.reset();
     }
 }
 

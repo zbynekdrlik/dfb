@@ -29,10 +29,14 @@ impl Beside {
         let thread = std::thread::Builder::new()
             .name("dfb search".into())
             .spawn(move || {
-                while ended.recv_timeout(LOOKS) == Err(RecvTimeoutError::Timeout) {
+                let mut wait = LOOKS;
+                while ended.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
                     let start = Instant::now();
+                    wait = LOOKS;
                     if search.work() {
                         watch.searched(start.elapsed());
+                        // When it is behind, the next piece is there already.
+                        wait = Duration::ZERO;
                     }
                 }
             })?;

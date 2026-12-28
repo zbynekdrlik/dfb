@@ -284,6 +284,10 @@ impl Found {
             self.share[k] = self.most[k] * may * better.clamp(0.0, 1.0);
         }
         self.used = self.share.iter().any(|s| *s > 0.0);
+        if self.share.iter().any(|s| !s.is_finite()) {
+            // It would stay in the sums, and maybe the way itself is broken.
+            self.forget();
+        }
     }
 
     #[cfg(test)]
@@ -297,7 +301,8 @@ impl Found {
         }
     }
 
-    /// Another hall. What the search makes of sound from before is not taken any more.
+    /// Another hall. What the search makes of sound from before is not taken any more, and a table that expects nothing
+    /// is there to be handed on.
     pub(crate) fn forget(&mut self) {
         for all in [
             &mut self.rest,
@@ -312,7 +317,8 @@ impl Found {
         self.used = false;
         self.goal.fill(Complex32::default());
         self.way.fill(Complex32::default());
-        (self.known, self.new, self.believed) = (false, false, 0.0);
+        self.fades.fill(0.0);
+        (self.known, self.new, self.believed) = (false, true, 0.0);
         self.taken = self.pushed / self.every + 1;
         self.link.begins.store(self.taken, Release);
     }

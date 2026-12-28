@@ -63,6 +63,14 @@ impl Fading {
         }
     }
 
+    /// After a break nothing of what was sent before it is on its way any more. The table stays.
+    pub(crate) fn reset(&mut self) {
+        self.past.fill(0.0);
+        self.sum.fill(0.0);
+        self.level.fill(NOTHING_DB);
+        self.steps = 0;
+    }
+
     /// `table` has one row of `PLACES` for each group of delays.
     pub(crate) fn learn(&mut self, table: &[f32]) {
         assert_eq!(table.len(), DELAYS * PLACES);
