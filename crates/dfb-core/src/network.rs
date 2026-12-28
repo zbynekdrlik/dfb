@@ -3,7 +3,13 @@
 
 use crate::{FrameGain, Heard, PairGain, fading::Fading};
 use serde::Deserialize;
-use std::fmt;
+use std::{
+    arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm256_add_epi32, _mm256_cvtepi8_epi16, _mm256_madd_epi16,
+        _mm256_set1_epi32, _mm256_setzero_si256, _mm256_storeu_si256,
+    },
+    fmt,
+};
 
 const MAGIC: &[u8; 5] = b"DFNN1";
 /// Power in a band below which nothing is compared, -120 dB.
@@ -82,16 +88,26 @@ struct Setup {
     range_db: [f32; 2],
 }
 
-/// A matrix stored by input: the product is a sum of whole columns, which the
-/// compiler turns into vector instructions. A large network spends its time on
-/// fetching weights that do not fit the fast memory of the processor, so each
-/// is one byte, a share of the largest one in its column. The sound differs
-/// by less than -80 dB from that of the whole weights.
+/// Outputs that are worked out together: their sums stay in four registers of eight.
+const ROWS: usize = 32;
+/// The weights of two inputs for these outputs, one byte each, the two of each output side by side.
+type Pair = [__m128i; ROWS / 8];
+
+const _: () = assert!(
+    cfg!(target_feature = "avx2"),
+    "a step is too slow without AVX2; `.cargo/config.toml` asks for it"
+);
+
+/// A large network spends its time on fetching weights that do not fit the fast memory of the processor. So each is one
+/// byte, a share of the largest one in its column, and they lie in the order in which they are needed. The sound
+/// differs by less than -80 dB from that of the whole weights.
 struct Matrix {
-    out: usize,
-    by_input: Vec<i8>,
+    /// 32 outputs after 32 outputs, and for these all inputs, two at a time. What is missing at the end is zero.
+    pairs: Vec<Pair>,
     /// What one step of a column is worth.
     unit: Vec<f32>,
+    /// The inputs of one product as whole numbers.
+    whole: Vec<[i16; 2]>,
 }
 
 impl Matrix {
@@ -102,47 +118,70 @@ impl Matrix {
                 *u = u.max(w.abs() / f32::from(i8::MAX));
             }
         }
-        let mut by_input = vec![0; rows.len()];
+        let twos = input.div_ceil(2);
+        let mut pairs = vec![[[0i8; 16]; ROWS / 8]; out.div_ceil(ROWS) * twos];
         for (o, row) in rows.chunks_exact(input).enumerate() {
             for (i, (w, u)) in row.iter().zip(&unit).enumerate() {
                 // A column of zeros gives no number here, and that becomes 0.
-                by_input[i * out + o] = (w / u).round() as i8;
+                let pair = &mut pairs[o / ROWS * twos + i / 2];
+                pair[o % ROWS / 8][o % 8 * 2 + i % 2] = (w / u).round() as i8;
             }
         }
+        // SAFETY: 16 bytes are read from 16 bytes.
+        let load = |bytes: [i8; 16]| unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) };
         Self {
-            out,
-            by_input,
+            pairs: pairs.into_iter().map(|pair| pair.map(load)).collect(),
             unit,
+            whole: vec![[0; 2]; twos],
         }
     }
 
-    /// `y += self * x`, eight columns at a time: the running sum stays in the
-    /// registers, and only the weights come from the memory.
-    fn add(&self, x: &[f32], y: &mut [f32]) {
-        const AT_ONCE: usize = 8;
-        let n = self.out;
-        let y = &mut y[..n];
-        let mut blocks = self.by_input.chunks_exact(AT_ONCE * n);
-        let (xs, last_x) = x.as_chunks::<AT_ONCE>();
-        let (units, last_unit) = self.unit.as_chunks::<AT_ONCE>();
-        for ((block, x), unit) in (&mut blocks).zip(xs).zip(units) {
-            let column: [&[i8]; AT_ONCE] = std::array::from_fn(|i| &block[i * n..][..n]);
-            let x: [f32; AT_ONCE] = std::array::from_fn(|i| x[i] * unit[i]);
-            for (o, y) in y.iter_mut().enumerate() {
-                let mut sum = *y;
-                for i in 0..AT_ONCE {
-                    sum = f32::from(column[i][o]).mul_add(x[i], sum);
-                }
-                *y = sum;
-            }
+    /// `y += self * x`, in whole numbers: two products and their sum are one instruction then.
+    fn add(&mut self, x: &[f32], y: &mut [f32]) {
+        let inputs = x.iter().zip(&self.unit).map(|(x, u)| x * u);
+        let (most, all) = inputs
+            .clone()
+            .fold((0.0f32, 0.0), |(most, all), v| (most.max(v.abs()), all + v));
+        if !all.is_finite() {
+            // A whole number could not say so.
+            y.fill(f32::NAN);
+            return;
         }
-        let last = blocks.remainder().chunks_exact(n);
-        for ((column, x), unit) in last.zip(last_x).zip(last_unit) {
-            for (y, w) in y.iter_mut().zip(column) {
-                *y = f32::from(*w).mul_add(x * unit, *y);
+        // As fine as it can be without a sum that is too large: 84 dB below the loudest of 1024 inputs.
+        let fine = i32::MAX / (i32::from(i8::MAX) * x.len() as i32);
+        let step = most / fine.min(i16::MAX.into()) as f32;
+        for (w, v) in self.whole.as_flattened_mut().iter_mut().zip(inputs) {
+            // Silence gives no number here, and that becomes 0.
+            *w = (v / step).round_ties_even() as i16;
+        }
+        let blocks = self.pairs.chunks_exact(self.whole.len());
+        for (y, pairs) in y.chunks_mut(ROWS).zip(blocks) {
+            // SAFETY: nothing is built without AVX2, see above.
+            let sums = unsafe { products(pairs, &self.whole) };
+            for (y, sum) in y.iter_mut().zip(sums) {
+                *y += sum as f32 * step;
             }
         }
     }
+}
+
+/// The products of one block of outputs with all inputs.
+#[target_feature(enable = "avx2")]
+fn products(pairs: &[Pair], inputs: &[[i16; 2]]) -> [i32; ROWS] {
+    let mut sums = [_mm256_setzero_si256(); ROWS / 8];
+    for (weights, [first, second]) in pairs.iter().zip(inputs) {
+        let two = _mm256_set1_epi32(i32::from(*second) << 16 | i32::from(first.cast_unsigned()));
+        for (sum, weights) in sums.iter_mut().zip(weights) {
+            let products = _mm256_madd_epi16(_mm256_cvtepi8_epi16(*weights), two);
+            *sum = _mm256_add_epi32(*sum, products);
+        }
+    }
+    let mut out = [0; ROWS];
+    for (out, sum) in out.as_chunks_mut::<8>().0.iter_mut().zip(sums) {
+        // SAFETY: 32 bytes are written to 32 bytes.
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), sum) };
+    }
+    out
 }
 
 struct Dense {
@@ -151,7 +190,7 @@ struct Dense {
 }
 
 impl Dense {
-    fn run(&self, x: &[f32], y: &mut [f32]) {
+    fn run(&mut self, x: &[f32], y: &mut [f32]) {
         y.copy_from_slice(&self.b);
         self.w.add(x, y);
     }
@@ -741,5 +780,36 @@ mod tests {
             least(&mut |y| one_by_one(y)),
         );
         assert!(new < 0.7 * old, "{:.2} of the time", new / old);
+    }
+
+    /// Whole numbers know no infinity. What has gone wrong before must not look like a sound.
+    #[test]
+    fn what_is_no_number_stays_none() {
+        for broken in [f32::NAN, f32::INFINITY] {
+            let mut y = [1.0; 40];
+            Matrix::new(&[0.5; 40 * 3], 40, 3).add(&[0.1, broken, 0.2], &mut y);
+            assert!(y.iter().all(|y| !y.is_finite()), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn silence_adds_nothing() {
+        let mut y = [1.0; 40];
+        Matrix::new(&[0.5; 40 * 3], 40, 3).add(&[0.0; 3], &mut y);
+        assert_eq!(y, [1.0; 40]);
+    }
+
+    /// The largest weights and the loudest inputs, all of one sign: the sum still fits.
+    #[test]
+    fn the_largest_sum_fits() {
+        for input in [2, 512, 1024, 4096] {
+            let mut y = [0.0; 1];
+            Matrix::new(&vec![-1.0; input], 1, input).add(&vec![1.0; input], &mut y);
+            assert!(
+                (y[0] / input as f32 + 1.0).abs() < 1e-4,
+                "{input}: {}",
+                y[0]
+            );
+        }
     }
 }
