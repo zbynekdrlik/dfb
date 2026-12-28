@@ -59,6 +59,10 @@ const WIDE: usize = 6;
 const AGREES: [f32; 2] = [0.1, 0.5];
 /// The same for the table of how the hall fades, which nothing else holds back.
 const HALL_THERE: [f32; 2] = [0.25, 0.45];
+/// Once that was so for 4 s there is a hall, and it stays there: of the trust in it, half is left after two minutes in
+/// which nothing confirms it. How much each search adds, and how much of it remains until the next.
+const CONFIRMS: f32 = 0.032;
+const REMAINS: f32 = 0.9993;
 /// Between these frequencies of a look, 0.4 to 1.1 kHz, the network says whether there is a hall to fade at all.
 const TRUSTED: std::ops::RangeInclusive<usize> = 4..=12;
 /// Below this (Hz) the slow way is not used, from 200 Hz above it on fully.
@@ -143,6 +147,8 @@ pub(crate) struct Found {
     fades: Vec<f32>,
     new: bool,
     pub(crate) believed: f32,
+    /// What of that remains when nothing confirms it any more.
+    confirmed: f32,
 }
 
 impl Found {
@@ -172,6 +178,7 @@ impl Found {
             fades: vec![0.0; DELAYS * PLACES],
             new: false,
             believed: 0.0,
+            confirmed: 0.0,
         }
     }
 
@@ -243,12 +250,17 @@ impl Found {
 
     /// How the hall fades by the newest search, once after each. A held note without any return looks like a hall as
     /// well, so it counts only as far as the network takes what the slow way expects for a return.
+    ///
+    /// Only while the microphone stands still, though. When somebody walks with it no wave fits any more, and the hall
+    /// answers as loud as before. Then what was confirmed stays, and a table that is too loud mends itself.
     pub(crate) fn fades(&mut self) -> Option<&[f32]> {
         if !std::mem::take(&mut self.new) {
             return None;
         }
         let sum = |of: &[f32]| of[TRUSTED].iter().sum::<f32>();
-        self.believed = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE);
+        let now = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE);
+        self.confirmed = (REMAINS * self.confirmed + CONFIRMS * now).min(1.0);
+        self.believed = now.max(self.confirmed);
         self.fades.iter_mut().for_each(|f| *f *= self.believed);
         Some(&self.fades)
     }
@@ -318,7 +330,8 @@ impl Found {
         self.goal.fill(Complex32::default());
         self.way.fill(Complex32::default());
         self.fades.fill(0.0);
-        (self.known, self.new, self.believed) = (false, true, 0.0);
+        (self.known, self.new) = (false, true);
+        (self.believed, self.confirmed) = (0.0, 0.0);
         self.taken = self.pushed / self.every + 1;
         self.link.begins.store(self.taken, Release);
     }
