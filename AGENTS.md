@@ -35,7 +35,8 @@ uv run python -m dfbtrain.watch <name>  # training with a watch over the card; w
 cargo run --release -p dfb-bench -- score --rooms ~/data/dfb/rooms/valid.dfir \
   --voices ~/data/dfb/bench/valid --processor net:<weights>
 # all that ships, for a network with two inputs or four: `live:<weights>`; `quick:<weights>` without the slow search
-#   for the way through the hall, `bare:<weights>` without the cuts as well, as the training sees it;
+#   for the way through the hall, `bare:<weights>` without the cuts as well, as the training sees it. Both know
+#   nothing of how the hall fades, for only that search learns it: judge a network with four inputs by `live`;
 #   `live=3:<weights>` with everything moved up by 3 Hz
 # `clean` in place of `score` makes only the number that counts, in a quarter of the time. With `--known 2`
 #   the hall was heard for 16 s before, which is how a microphone lives; without it, it was just switched on.
@@ -78,7 +79,7 @@ cargo run --release -p dfb-bench -- harm --processor live:<weights> ~/data/dfb/b
 - With no return at all such a search foretells a held note from its own beginning and would take a part of it away. `harm` on our own recordings showed it, a test with words did not. What the search expects therefore counts only where the network takes a good part of it for a return as well (`AGREES`).
 - The shift of the output is a setting of each microphone in hertz, 0 is off. How much of it singing bears is for the owner's ears, not for a number.
 - **No training on dev1**, not even a short one (owner, 23.12.2026). Twice within a day its graphics card fell off the bus during our training and the whole machine had to be restarted, with everybody's work on it. Tests and the benchmark on the processor may run there.
-- The card of dev2 is ours by default, day and night (owner, 27.12.2026). The bakery takes it every day at 22:11 to work its day off, for two or three hours: every training ends by 22:05 (`--minutes`). It is free again when `systemctl is-active prod-inference` says `inactive`; look before every start, also of a short test. That service is never touched from here. About 1 GB of the card stays free for others.
+- The card of dev2 is ours by default, day and night (owner, 27.12.2026). Another project of the owner takes it every day at 22:11, for two or three hours: every training ends by 22:05 (`--minutes`). The start script on dev2 looks whether it is free again; use it for every start, also of a short test, and never touch the other project's service from here. About 1 GB of the card stays free for others.
 - What the network must leave alone belongs into the target of the training: stage sound, room, held notes. Only the expected return tells feedback from a held note.
 - **The quality of the network comes first** (owner, 23.12.2026). The training is not made smaller or changed to fit a computer; the computer is freed for it, by agreement with the projects that use it.
 - **Nor is the network kept small for the processor** (owner, 24.12.2026): the best quality at the least delay decides. If a larger network is clearly better, the hardware for it is asked for, a graphics card included. The limits of time per step in the design are for the computer as it is now.
