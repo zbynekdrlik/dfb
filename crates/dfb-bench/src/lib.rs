@@ -6,7 +6,7 @@ pub mod chain;
 pub mod closed_loop;
 pub mod filter;
 pub mod fir;
-mod hand;
+pub mod hand;
 pub mod hang;
 pub mod left;
 pub mod limit;

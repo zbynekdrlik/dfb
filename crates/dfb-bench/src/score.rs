@@ -12,6 +12,7 @@ use crate::{
     chain::Chain,
     closed_loop::{ClosedLoop, Nothing, Processor, Run},
     from_db,
+    hand::Moves,
     hang::hangs_db,
     left::voice_level_db,
     played::Played,
@@ -37,8 +38,8 @@ pub struct Case<'a> {
     /// Level of the voice at the microphone, dBFS.
     pub level_db: f32,
     pub moving: bool,
-    /// How far the hand moves the microphone all the time, see [`ClosedLoop::in_hand`]; 0 for a stand.
-    pub hand_cm: f32,
+    /// How the hand and the body move the microphone all the time.
+    pub moves: Moves,
     /// What else the loudspeaker plays, at its level; empty for nothing.
     pub band: Vec<f32>,
 }
@@ -50,7 +51,7 @@ impl Case<'_> {
     /// Its loop, with everything but what is played.
     pub(crate) fn closed_loop(&self, gain_db: f32) -> ClosedLoop<'_> {
         ClosedLoop::new(self.room, self.delay, gain_db, self.moving)
-            .in_hand(self.hand_cm, self.delay as u64)
+            .in_hand(self.moves, self.delay as u64)
     }
 
     /// How soon a canceller has to expect the PA, at any place that the microphone comes to.
@@ -722,7 +723,7 @@ mod tests {
             delay: 300 + 100 * k as usize,
             level_db: -44.0,
             moving: false,
-            hand_cm: 0.0,
+            moves: Moves::default(),
             band: Vec::new(),
         })
     }
@@ -779,7 +780,7 @@ mod tests {
                 delay: 400,
                 level_db: -44.0,
                 moving: false,
-                hand_cm: 0.0,
+                moves: Moves::default(),
                 band: Vec::new(),
             };
             let quieter = crate::room::Room {
@@ -812,7 +813,7 @@ mod tests {
                 delay: 400,
                 level_db: -44.0,
                 moving: false,
-                hand_cm: 0.0,
+                moves: Moves::default(),
                 band: Vec::new(),
             };
             let as_it_is = clean(&case, &[], &mut Nothing, 0);
@@ -852,7 +853,7 @@ mod tests {
                 delay: 400,
                 level_db: -44.0,
                 moving,
-                hand_cm: 0.0,
+                moves: Moves::default(),
                 band: Vec::new(),
             };
             let normal = today_rings_at(&case) - MARGIN_DB;
@@ -986,7 +987,7 @@ mod tests {
                 delay: 400,
                 level_db: -44.0,
                 moving: false,
-                hand_cm: 0.0,
+                moves: Moves::default(),
                 band: Vec::new(),
             };
             let (loud, soft) = (case(&room), case(&quieter));
@@ -1018,7 +1019,7 @@ mod tests {
                 delay: 500,
                 level_db: -44.0,
                 moving,
-                hand_cm: 0.0,
+                moves: Moves::default(),
                 band: Vec::new(),
             };
             case.pa_heard_after()
@@ -1053,7 +1054,7 @@ mod tests {
             delay: 500,
             level_db: -44.0,
             moving: false,
-            hand_cm: 0.0,
+            moves: Moves::default(),
             band: Vec::new(),
         };
         let today = today_rings_at(&case(&voice[..]));
@@ -1095,7 +1096,7 @@ mod tests {
             delay: 500,
             level_db: -44.0,
             moving: true,
-            hand_cm: 0.0,
+            moves: Moves::default(),
             band: Vec::new(),
         };
         let first = crate::limit::critical_gain_db(room.start(), 500);
@@ -1124,7 +1125,7 @@ mod tests {
             delay: 500,
             level_db: -44.0,
             moving: false,
-            hand_cm: 0.0,
+            moves: Moves::default(),
             band: Vec::new(),
         };
         let today = today_rings_at(&case);

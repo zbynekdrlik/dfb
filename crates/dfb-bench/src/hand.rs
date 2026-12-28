@@ -7,6 +7,9 @@
 //! How much: in the recording of a preacher in front of a loudspeaker the PA came nearer or went farther by 0.1 to
 //! 0.5 cm in 0.1 s and by 0.2 to 2.8 cm in 0.5 s, where it could be followed at all. A hand of 1 cm here moves by 0.2
 //! and 0.7 cm in the middle, one of 3 cm by 0.5 and 2 cm: the calm end and the lively one.
+//!
+//! Where it could be followed at all: that is a preacher who stands. While he walks and speaks, the way of the high
+//! tones is another one after half a second (28.12.2026). A body of 10 to 30 cm on top of the hand does the same here.
 
 use crate::{HOP, RATE, fir::PartitionedFir};
 use std::{array, f32::consts::PI, sync::LazyLock};
@@ -22,7 +25,9 @@ const CORNERS: [[f32; 3]; WAYS] = [
 /// Samples for each centimetre that sound flies.
 const CENTIMETRE: f32 = RATE / 34_300.0;
 /// Every return waits so long for the hand, and the loop as much less.
-pub(crate) const WAITS: usize = 32;
+pub(crate) const WAITS: usize = 128;
+/// It never moves farther than this, 80 cm.
+const FAR: f32 = (WAITS - 14) as f32;
 /// Taps of the filter between two samples, and how fine it divides one.
 const TAPS: usize = 24;
 const FINE: usize = 1024;
@@ -39,6 +44,15 @@ static BETWEEN: LazyLock<Vec<[f32; TAPS]>> = LazyLock::new(|| {
         .map(|f| array::from_fn(|k| tap(k as f32 - (TAPS / 2 - 1) as f32 - f as f32 / FINE as f32)))
         .collect()
 });
+
+/// How far the microphone moves along any line all the time, centimetres (root mean square); 0 is a stand.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Moves {
+    /// In the hand: 1 for a calm one, 3 for a lively one.
+    pub hand_cm: f32,
+    /// With the body, there and back in 5 s: 30 for a preacher who walks around his place.
+    pub walk_cm: f32,
+}
 
 /// Half cosines from one place to the next, 1 as the root mean square.
 struct Sway {
@@ -84,23 +98,31 @@ impl Sway {
 
 /// One microphone in one hand.
 pub(crate) struct Hand {
-    /// How far it moves along any line, samples that sound flies (root mean square).
-    size: f32,
-    /// For each axis slowly with the body, and a little faster with the words.
-    sways: [[Sway; 2]; 3],
+    /// How far the hand and the body move along any line, samples that sound flies (root mean square).
+    size: [f32; 2],
+    /// For each axis the hand, slowly and a little faster with the words, and the body.
+    sways: [[Sway; 3]; 3],
     past: [[f32; TAPS + 2 * WAITS]; WAYS],
 }
 
 impl Hand {
-    pub(crate) fn new(cm: f32, seed: u64) -> Self {
+    pub(crate) fn new(moves: Moves, seed: u64) -> Self {
+        let Moves { hand_cm, walk_cm } = moves;
         assert!(
-            (0.0..=4.0).contains(&cm),
-            "a hand that moves by {cm} cm is somebody who walks"
+            (0.0..=4.0).contains(&hand_cm),
+            "a hand that moves by {hand_cm} cm is somebody who walks"
         );
-        let sway = |axis: u64, hz, k| Sway::new(hz, seed * 6 + axis * 2 + k + 1);
+        assert!(
+            (0.0..=50.0).contains(&walk_cm),
+            "nobody walks {walk_cm} cm there and back in 5 s"
+        );
+        let sway = |axis: usize, hz, k| Sway::new(hz, seed * 6 + axis as u64 * 2 + k + 1);
         Self {
-            size: cm * CENTIMETRE,
-            sways: array::from_fn(|axis| [sway(axis as u64, 0.3, 0), sway(axis as u64, 1.5, 1)]),
+            size: [hand_cm, walk_cm].map(|cm| cm * CENTIMETRE),
+            sways: array::from_fn(|axis| {
+                let body = Sway::new(0.2, seed.wrapping_add(0xB0D7) * 6 + axis as u64 + 1);
+                [sway(axis, 0.3, 0), sway(axis, 1.5, 1), body]
+            }),
             past: [[0.0; TAPS + 2 * WAITS]; WAYS],
         }
     }
@@ -109,17 +131,18 @@ impl Hand {
     pub(crate) fn hears(&mut self, back: &[[f32; HOP]; WAYS], out: &mut [f32; HOP]) {
         for (n, o) in out.iter_mut().enumerate() {
             let at: [f32; 3] = array::from_fn(|axis| {
-                let [body, words] = &mut self.sways[axis];
-                0.8 * body.step() + 0.6 * words.step()
+                let [slow, words, body] = &mut self.sways[axis];
+                let hand = 0.8 * slow.step() + 0.6 * words.step();
+                self.size[0] * hand + self.size[1] * body.step()
             });
             *o = 0.0;
             for ((past, back), corner) in self.past.iter_mut().zip(back).zip(CORNERS) {
                 past.copy_within(1.., 0);
                 past[past.len() - 1] = back[n];
                 let along: f32 = at.iter().zip(corner).map(|(a, c)| a * c).sum();
-                let away = along / 3f32.sqrt() * self.size;
+                let away = along / 3f32.sqrt();
                 // The sample before the wanted moment, and how far behind it that is.
-                let moment = (past.len() - 1 - WAITS) as f32 + away.clamp(-18.0, 18.0);
+                let moment = (past.len() - 1 - WAITS) as f32 + away.clamp(-FAR, FAR);
                 let whole = moment.floor();
                 let taps = &BETWEEN[((moment - whole) * FINE as f32).round() as usize];
                 let first = whole as usize + 1 - TAPS / 2;

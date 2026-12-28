@@ -83,7 +83,10 @@ pub fn lost_from_stage(case: &Case, sound: &[f32], p: &mut dyn Processor, delay:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{noise, test_room};
+    use crate::{
+        hand::Moves,
+        testing::{noise, test_room},
+    };
 
     /// Turns everything down.
     struct Quieter(f32);
@@ -111,7 +114,7 @@ mod tests {
             delay: 600,
             level_db: -44.0,
             moving: false,
-            hand_cm: 0.0,
+            moves: Moves::default(),
             band: Vec::new(),
         };
         lost_from_stage(&case, sound, &mut Quieter(size), 0)

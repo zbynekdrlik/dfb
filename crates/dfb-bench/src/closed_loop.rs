@@ -2,7 +2,7 @@
 
 use crate::{
     HOP, from_db,
-    hand::{Hand, Place, WAITS, WAYS},
+    hand::{Hand, Moves, Place, WAITS, WAYS},
     rms,
     room::Room,
 };
@@ -111,14 +111,13 @@ impl<'a> ClosedLoop<'a> {
         }
     }
 
-    /// The hand moves the microphone by so many centimetres (root mean square along any line), all the time and in
-    /// another way for each `seed`. With 0 it is on a stand. Before [`Self::with_jump`].
-    pub fn in_hand(mut self, cm: f32, seed: u64) -> Self {
-        if cm > 0.0 {
+    /// The microphone moves all the time, in another way for each `seed`. Before [`Self::with_jump`].
+    pub fn in_hand(mut self, moves: Moves, seed: u64) -> Self {
+        if moves != Moves::default() {
             assert!(self.jump.is_none() && self.delay >= HOP + WAITS);
             self.here = Place::new(&self.way[0], true);
             self.next = self.way.get(1).map(|p| Place::new(p, true));
-            self.hand = Some(Hand::new(cm, seed));
+            self.hand = Some(Hand::new(moves, seed));
         }
         self
     }
@@ -340,7 +339,7 @@ mod tests {
     }
 
     /// The phase of a tone that comes back, in centimetres of its way, and its level, both every 10 ms.
-    fn hears_of_a_tone(cm: f32, hz: f32) -> Vec<(f32, f32)> {
+    fn hears_of_a_tone(moves: Moves, hz: f32) -> Vec<(f32, f32)> {
         let mut place = vec![0.0; 300];
         place[200] = 0.5;
         let room = Room {
@@ -350,7 +349,7 @@ mod tests {
             |n: usize| (std::f32::consts::TAU * (n as f32 * hz / 48_000.0).fract()).sin_cos();
         let tone: Vec<f32> = (0..20 * 48_000).map(|n| 0.01 * turn(n).0).collect();
         let mic = ClosedLoop::new(&room, 480, -200.0, false)
-            .in_hand(cm, 5)
+            .in_hand(moves, 5)
             .with_band(&tone)
             .run(&vec![0.0; tone.len()], &mut Nothing)
             .mic;
@@ -369,12 +368,37 @@ mod tests {
             .collect()
     }
 
+    fn hand(cm: f32) -> Moves {
+        Moves {
+            hand_cm: cm,
+            walk_cm: 0.0,
+        }
+    }
+
+    /// It comes farther away than any hand, slower than anybody runs, and is as loud there.
+    #[test]
+    fn a_body_moves_the_microphone_by_as_much_as_is_said() {
+        for cm in [10.0, 30.0] {
+            let walk = Moves {
+                hand_cm: 0.0,
+                walk_cm: cm,
+            };
+            let heard = hears_of_a_tone(walk, 1_000.0);
+            let middle = heard.iter().map(|h| h.0).sum::<f32>() / heard.len() as f32;
+            let away: Vec<f32> = heard.iter().map(|h| h.0 - middle).collect();
+            assert!((0.5..1.5).contains(&(rms(&away) / cm)), "{away:?}");
+            let fastest = (away.windows(2).map(|w| (w[1] - w[0]).abs() / 0.01)).fold(0.0, f32::max);
+            assert!((0.5..5.0).contains(&(fastest / cm)), "{fastest} cm/s");
+            assert!(heard.iter().all(|h| (h.1 - 1.0).abs() < 0.05));
+        }
+    }
+
     #[test]
     fn a_hand_moves_the_microphone_by_as_much_as_is_said() {
-        let still = hears_of_a_tone(0.0, 2_000.0);
+        let still = hears_of_a_tone(Moves::default(), 2_000.0);
         assert!(still.iter().all(|h| (h.0 - still[0].0).abs() < 0.01));
         for cm in [1.0, 3.0] {
-            let heard = hears_of_a_tone(cm, 2_000.0);
+            let heard = hears_of_a_tone(hand(cm), 2_000.0);
             let away: Vec<f32> = heard.iter().map(|h| h.0 - still[0].0).collect();
             let size = rms(&away);
             assert!((size / cm - 1.0).abs() < 0.35, "{size} for {cm} cm");
@@ -390,7 +414,7 @@ mod tests {
     #[test]
     fn a_hand_leaves_the_level_as_it_is() {
         for hz in [500.0, 4_000.0, 10_000.0] {
-            for (_, level) in hears_of_a_tone(1.0, hz) {
+            for (_, level) in hears_of_a_tone(hand(1.0), hz) {
                 assert!((level - 1.0).abs() < 0.05, "{level} at {hz} Hz");
             }
         }
@@ -402,7 +426,7 @@ mod tests {
         let gain = critical_gain_db(room.start(), 400) - 6.0;
         let mic = |cm| {
             ClosedLoop::new(&room, 400, gain, true)
-                .in_hand(cm, 1)
+                .in_hand(hand(cm), 1)
                 .run(&source, &mut Nothing)
                 .mic
         };

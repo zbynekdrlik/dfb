@@ -71,7 +71,7 @@ def test_who_does_nothing_gains_nothing(tmp_path, monkeypatch):
     assert all((abs(x) < 1.5).all() for x in got.values()), got
 
 
-def test_the_microphone_is_in_a_hand(tmp_path, monkeypatch):
+def test_the_microphone_is_with_somebody_who_walks(tmp_path, monkeypatch):
     """Only there the high tones whistle as they do in the hall, and today's channel is held as well."""
     monkeypatch.setattr(mix, "SAMPLES", 48_000)
     material, hands = noises(tmp_path), []
@@ -86,5 +86,5 @@ def test_the_microphone_is_in_a_hand(tmp_path, monkeypatch):
     judge.clean(Through(), material, cases=2, before=0)
     today, everywhere = hands
     size = today.square().mean((1, 2)).sqrt() / hand.CENTIMETRE
-    assert len(size) == 4 and size.min() > 1.5 and size.max() < 5
+    assert len(size) == 4 and size.min() > 10 and size.max() < 60
     assert everywhere.equal(today.repeat(len(judge.GAINS), 1, 1))

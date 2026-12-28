@@ -25,8 +25,8 @@ from dfbtrain.swell import swell_db
 WORKING = -6.0
 GAINS = (-3.0, 0.0, 3.0, 6.0, 9.0, 12.0)
 LEVELS_DB = (-50.0, -44.0, -38.0)
-#: How far the hand moves that holds every microphone, as `--hand 3` of the benchmark: like the one in our hall.
-HAND_CM = 3.0
+#: How far the hand and the body move every microphone, as `--hand 3 --walk 30` of the benchmark: a preacher who walks.
+HAND_CM, WALK_CM = 3.0, 30.0
 #: Rows whose spectra are held at once.
 ROWS = 16
 
@@ -92,7 +92,8 @@ def clean(net, material, cases=24, before=2, seed=1):
     delay = torch.tensor(rng.integers(192, 1200, n), device=device)
     level = torch.tensor([20 * math.log10(x.std()) for x in rounds[-1]], dtype=torch.float32, device=device)
     dice = torch.Generator(device).manual_seed(seed + 1_000_003)
-    sways = hand.path(torch.full((n,), HAND_CM, device=device), rounds[-1].shape[1] // F.HOP, dice)
+    cm, walk = (torch.full((n,), far, device=device) for far in (HAND_CM, WALK_CM))
+    sways = hand.path(cm, rounds[-1].shape[1] // F.HOP, dice, walk)
 
     def setting(gains, level):
         """Every case at every gain, with gate and compressor set for voices of this `level`."""

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from dfbtrain import fading, loop, mix, rooms, train
+from dfbtrain import fading, hand, loop, mix, rooms, train
 from dfbtrain import features as F
 from dfbtrain.canceller import OPEN
 from dfbtrain.model import VoiceNet
@@ -848,10 +848,19 @@ def test_a_run_ends_by_itself_when_asked_by_the_file(tmp_path, small, capsys):
     assert (tmp_path / "runs" / "run" / "checkpoint.pt").exists()
 
 
+def test_most_who_hold_a_microphone_walk_with_it(material):
+    away = torch.cat([material.hand(64) for _ in range(8)]) / hand.CENTIMETRE
+    size = away.square().mean((1, 2)).sqrt()
+    # Nobody walks by less than 5 cm, and by chance somebody stays longer on one side.
+    walking, still = (size > 5).float().mean(), (size == 0).float().mean()
+    assert 0.4 < walking < 0.65 and 0.08 < still < 0.25
+    assert size.max() < 120
+
+
 def test_nothing_hangs_on_how_far_the_hand_moves(material):
     """Two generators with one seed throw the same dice, and the first batch is the one of every check."""
     fresh = [
         torch.Generator().manual_seed(g.initial_seed()) for g in (material.sways, material.behind.random)
     ]
-    hand, others = (torch.rand(64, generator=g) for g in fresh)
-    assert abs(np.corrcoef(hand, others)[0, 1]) < 0.4
+    held, others = (torch.rand(64, generator=g) for g in fresh)
+    assert abs(np.corrcoef(held, others)[0, 1]) < 0.4

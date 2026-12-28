@@ -220,7 +220,7 @@ def test_channel_closes_in_pauses():
     assert abs(20 * torch.log10(y[0, -9600:].std() / x[0, -9600:].std()) + 12) < 0.5
 
 
-def tone_in_a_hand(hz, cm):
+def tone_in_a_hand(hz, cm, walk=None):
     """What comes back of a tone, every 10 ms: how much farther its way is, in centimetres, and how loud it is."""
     n = 10 * F.RATE
     bank = np.zeros((2, 2, 12_000), np.float32)
@@ -228,11 +228,12 @@ def tone_in_a_hand(hz, cm):
     loops = setting(bank, [-200.0, -200.0], [480, 480])
     if cm is not None:
         random = torch.Generator().manual_seed(3)
-        loops.hand = hand.path(torch.full((2,), cm), n // F.HOP, random)
+        far = None if walk is None else torch.full((2,), walk)
+        loops.hand = hand.path(torch.full((2,), cm), n // F.HOP, random, far)
     turn = 2 * np.pi * hz * torch.arange(n, dtype=torch.float64) / F.RATE
     tone = (0.001 * torch.sin(turn)).float().expand(2, n)
     mic = loop.run(torch.zeros(2, n), loops, music=tone, loud=torch.ones(2))[0]
-    # The sound was played 680 samples before, and the hand never comes to half a wave from there.
+    # The sound was played 680 samples before, and nothing here comes to half a wave from there.
     parts = (mic * torch.exp(-1j * (turn - 2 * np.pi * hz * 680 / F.RATE))).unfold(1, 480, 480).mean(2)
     # A microphone that is as good as closed hears less of the PA as well.
     parts = (parts / 10 ** (loops.reach_db()[:, None] / 20))[:, 10:].numpy() / -0.00025j
@@ -247,6 +248,15 @@ def test_a_hand_moves_the_microphone_as_much_as_is_said_and_leaves_the_level():
         assert np.sqrt((where**2).mean()) == pytest.approx(cm, rel=0.35)
     for hz in (500.0, 4_000.0, 10_000.0):
         assert np.abs(tone_in_a_hand(hz, 1.0)[1] - 1).max() < 0.05, hz
+
+
+def test_a_body_moves_the_microphone_farther_than_any_hand_and_slower():
+    for cm in (10.0, 30.0):
+        # Half a wave is 1.7 m long here.
+        where, loud = tone_in_a_hand(100.0, 0.0, cm)
+        assert where.std(1) == pytest.approx(cm, rel=0.6)
+        assert np.abs(np.diff(where)).max() / 0.01 < 5 * cm, "cm in a second"
+        assert np.abs(loud - 1).max() < 0.05
 
 
 def test_a_hand_that_does_not_move_changes_nothing_in_a_loop():

@@ -40,6 +40,9 @@ SHIFTS, SHIFTED = (1.0, 5.0), 0.3
 #: How far the hand moves that holds the microphone, centimetres, and how many hold one. A preacher's, on 27.12.2026,
 #: was between 1 and 3.
 HAND_CM, IN_HAND = (0.3, 4.0), 0.85
+#: How far the body moves it as well, and how many of those in a hand walk. On 28.12.2026 no way of a high tone lasted
+#: for half a second while the preacher walked, as with a body of 10 to 30 cm.
+WALK_CM, WALKS = (5.0, 50.0), 0.65
 #: Chords in half tones above the lowest note.
 CHORDS = ((0, 4, 7, 12), (0, 3, 7, 12), (0, 5, 7, 12), (0, 7, 12, 19), (0, 4, 7, 11))
 
@@ -330,11 +333,16 @@ class Material:
         return there * self.behind.uniform(n, *SHIFTS)
 
     def hand(self, n):
-        """Some microphones are on a stand."""
-        low, high = np.log(HAND_CM)
-        dice = torch.rand(2, n, device=self.device, generator=self.sways)
-        cm = torch.exp(low + (high - low) * dice[0]) * (dice[1] < IN_HAND)
-        return hand.path(cm, SAMPLES // F.HOP, self.sways)
+        """Some microphones are on a stand, and most of the others are with somebody who walks."""
+        dice = torch.rand(4, n, device=self.device, generator=self.sways)
+
+        def far(between, dice):
+            low, high = np.log(between)
+            return torch.exp(low + (high - low) * dice)
+
+        held = dice[1] < IN_HAND
+        walk = far(WALK_CM, dice[2]) * (held & (dice[3] < WALKS))
+        return hand.path(far(HAND_CM, dice[0]) * held, SAMPLES // F.HOP, self.sways, walk)
 
     def until(self, n):
         """One while the voice is there, zero after it, with a fade of 20 ms."""

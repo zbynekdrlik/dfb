@@ -5,6 +5,7 @@ use dfb_bench::{
     closed_loop::{ClosedLoop, Nothing, Processor},
     filter::{Live, PlainShift, VoiceFilter},
     from_db,
+    hand::Moves,
     notch::NotchBank,
     played::Played,
     quality::harm,
@@ -87,6 +88,10 @@ enum Command {
         /// one. With 0 it is on a stand, where nothing whistles at 6 to 10 kHz.
         #[arg(long, default_value_t = 0.0)]
         hand: f32,
+        /// The body moves it as well, by so many centimetres there and back in 5 s: 30 for a preacher who walks
+        /// around his place while he speaks. The case that counts, for there no canceller knows the high tones.
+        #[arg(long, default_value_t = 0.0)]
+        walk: f32,
         /// A folder of music that the PA plays as well, all clips equally loud. It is meant to be heard: only
         /// what swells beside the voice and the music counts.
         #[arg(long)]
@@ -332,7 +337,7 @@ fn cases<'a>(bank: &'a [Room], clips: &'a [Vec<f32>], moving: bool) -> Vec<Case<
             delay: 192 + (k * 389) % 1009,
             level_db: [-50.0, -44.0, -38.0][(k * 7 + k / 3) % 3],
             moving,
-            hand_cm: 0.0,
+            moves: Moves::default(),
             band: Vec::new(),
         })
         .collect()
@@ -516,6 +521,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             before,
             moving,
             hand,
+            walk,
             band,
             music,
             before_music,
@@ -532,7 +538,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let mut cases = cases(&bank, &clips, moving);
             cases.truncate(limit.unwrap_or(usize::MAX));
-            cases.iter_mut().for_each(|c| c.hand_cm = hand);
+            let moves = Moves {
+                hand_cm: hand,
+                walk_cm: walk,
+            };
+            cases.iter_mut().for_each(|c| c.moves = moves);
             let (make, delay) = processor(&name)?;
             let make = for_case(make, band.is_some(), feed, &name)?;
             let all: Vec<_> = cases

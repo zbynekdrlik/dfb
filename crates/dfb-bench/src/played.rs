@@ -88,6 +88,7 @@ mod tests {
     use super::*;
     use crate::{
         db,
+        hand::Moves,
         testing::{noise, test_room},
     };
 
@@ -100,7 +101,7 @@ mod tests {
             delay: 700,
             level_db: -44.0,
             moving: false,
-            hand_cm: 0.0,
+            moves: Moves::default(),
             band: Vec::new(),
         };
         let begins = 1_000;
