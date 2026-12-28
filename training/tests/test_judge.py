@@ -7,7 +7,7 @@ from test_mix import make_stage
 from test_swell import sizes, words
 
 from dfbtrain import features as F
-from dfbtrain import judge, mix, rooms, swell
+from dfbtrain import hand, judge, mix, rooms, swell
 
 
 def test_whistling_swells_and_a_softer_voice_does_not():
@@ -69,3 +69,21 @@ def test_who_does_nothing_gains_nothing(tmp_path, monkeypatch):
     got = judge.clean(Through(), material, cases=2, before=0)
     assert set(got) == {"spoken", "sung"} and all(len(x) == 2 for x in got.values())
     assert all((abs(x) < 1.5).all() for x in got.values()), got
+
+
+def test_the_microphone_is_in_a_hand(tmp_path, monkeypatch):
+    """Only there the high tones whistle as they do in the hall, and today's channel is held as well."""
+    monkeypatch.setattr(mix, "SAMPLES", 48_000)
+    material, hands = noises(tmp_path), []
+    run = judge.loop.run
+
+    def seen(source, setting, *args, **kwargs):
+        hands.append(setting.hand)
+        return run(source, setting, *args, **kwargs)
+
+    monkeypatch.setattr(judge.loop, "run", seen)
+    judge.clean(Through(), material, cases=2, before=0)
+    today, everywhere = hands
+    size = today.square().mean((1, 2)).sqrt() / hand.CENTIMETRE
+    assert len(size) == 4 and size.min() > 1.5 and size.max() < 5
+    assert everywhere.equal(today.repeat(len(judge.GAINS), 1, 1))

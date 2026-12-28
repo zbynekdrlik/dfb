@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -171,3 +173,15 @@ def test_a_training_goes_on_with_a_network_that_begins_to_hear_all(home):
     assert net.mean[fit].abs().max() < 1 and net.scale[fit].min() > 1
     with pytest.raises(SystemExit):
         train.main(["alone", *run[:2], "--fit"])
+
+
+def test_the_same_network_is_worth_the_same_at_every_check(home, capsys):
+    """Nothing but the network may make a check better or worse, else luck chooses the best one."""
+    run = ["c", "--hidden", "8", "--return", "--fit", "--inside", "0", "--loops", "4", "--pool", "8"]
+    run += ["--batch", "2", "--judged", "1", "--rooms", "", "--device", "cpu"]
+    train.main([*run, "--every", "1", "--steps", "2", "--rate", "0"])
+    lines = (line for line in capsys.readouterr().out.splitlines() if line.startswith("{"))
+    first, second = (
+        {k: v for k, v in json.loads(line).items() if k not in ("step", "loss", "hours")} for line in lines
+    )
+    assert first == second and len(first) > 3

@@ -846,3 +846,12 @@ def test_a_run_ends_by_itself_when_asked_by_the_file(tmp_path, small, capsys):
     assert end.value.code == train.ASKED
     assert "stopped after step 1" in capsys.readouterr().out
     assert (tmp_path / "runs" / "run" / "checkpoint.pt").exists()
+
+
+def test_nothing_hangs_on_how_far_the_hand_moves(material):
+    """Two generators with one seed throw the same dice, and the first batch is the one of every check."""
+    fresh = [
+        torch.Generator().manual_seed(g.initial_seed()) for g in (material.sways, material.behind.random)
+    ]
+    hand, others = (torch.rand(64, generator=g) for g in fresh)
+    assert abs(np.corrcoef(hand, others)[0, 1]) < 0.4
