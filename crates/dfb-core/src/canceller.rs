@@ -1346,22 +1346,23 @@ mod tests {
             mistake: 0.3,
             ..Hall::default()
         };
-        let mut c = Canceller::new(1024, 64, Told(0.0));
-        let mut search = c.search();
-        let mut learned = |c: &mut Canceller<Told>| {
-            hall.learned_beside_db(c, &words, || {
-                search.work();
-            })
+        // What a second time brings after something happened to the slow way.
+        let after = |happens: fn(&mut Found)| {
+            let mut c = Canceller::new(1024, 64, Told(0.0));
+            let mut search = c.search();
+            let mut learned = |c: &mut Canceller<Told>| {
+                hall.learned_beside_db(c, &words, || {
+                    search.work();
+                })
+            };
+            learned(&mut c);
+            happens(c.learner.slow.as_mut().unwrap());
+            (learned(&mut c), c.follows_search(), c.believes_hall())
         };
-        let before = learned(&mut c);
-        c.learner.slow.as_mut().unwrap().break_a_number();
-        let after = learned(&mut c);
-        let (follows, believes) = (c.follows_search(), c.believes_hall());
-        println!(
-            "{before:.1} dB before, {after:.1} dB after, followed {follows}, believed {believes}"
-        );
-        assert!(after > before - 2.0, "{before} and {after} dB");
-        assert!(follows > 0.1 && believes > 0.5, "{follows} and {believes}");
+        let (forgotten, broken) = (after(Found::forget), after(Found::break_a_number));
+        println!("known, followed, believed: {forgotten:?} when forgotten, {broken:?} when broken");
+        assert!(broken.0 > forgotten.0 - 1.0, "{forgotten:?}, {broken:?}");
+        assert!(broken.1 > 0.5 && broken.2 > 0.5, "{broken:?}");
     }
 
     /// A search that nobody calls changes nothing at all.
