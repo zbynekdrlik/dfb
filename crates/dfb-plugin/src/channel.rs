@@ -1,8 +1,8 @@
 //! One microphone from the host's blocks to what goes out, without knowing a plug-in framework.
 
-use crate::{steps::Steps, watch::Watch};
-use dfb_core::{Canceller, Fault, Network};
-use std::{sync::Arc, time::Instant};
+use crate::{beside::Beside, steps::Steps, watch::Watch};
+use dfb_core::{Canceller, Fault, Network, Search};
+use std::{io, sync::Arc, time::Instant};
 
 /// The rate the network was trained at. At twice that rate its window and its step have twice the samples.
 const RATE: u32 = 48_000;
@@ -51,6 +51,16 @@ impl Channel {
         })
     }
 
+    /// Starts the slow search for the way through the hall, in a thread of its own.
+    pub fn beside(&mut self) -> io::Result<Beside> {
+        Beside::start(self.search(), self.watch.clone())
+    }
+
+    /// The slow search, for whoever calls it by himself.
+    pub fn search(&mut self) -> Search {
+        self.canceller.search()
+    }
+
     /// Samples from the way in to the way out.
     pub fn delay(&self) -> usize {
         self.steps.step() + self.steps.delay()
@@ -94,6 +104,7 @@ impl Channel {
                 watch.fault();
             }
             watch.levels(mic, energy(canceller.back()), energy(step));
+            watch.followed(canceller.follows_search());
             if there {
                 watch.pa(played, canceller.first_heard().map(|n| n as f32 / ms));
             }
@@ -289,6 +300,32 @@ mod tests {
             let alone = in_the_hall(rate, size, false, 10.0);
             assert_eq!((alone.pa_db, alone.first_ms), (None, None), "{alone}");
         }
+    }
+
+    /// The slow search runs beside the sound as long as somebody holds it, and the log says so.
+    #[test]
+    fn a_thread_searches_for_the_way_through_the_hall() {
+        let (mut channel, watch) = channel(48_000.0);
+        let beside = channel.beside().unwrap();
+        let began = Instant::now();
+        let mut blocks = sound(48_000.0, 600.0).into_iter();
+        loop {
+            // As fast as it is heard.
+            let mut block: Vec<f32> = blocks.by_ref().take(480).collect();
+            channel.run(&mut block, &[0.01; 480]);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let r = watch.read();
+            if r.search.as_ref().is_some_and(|s| s.count > 0) {
+                break;
+            }
+            assert!(began.elapsed().as_secs() < 20, "{r}");
+        }
+        drop(beside);
+        watch.read();
+        for block in sound(48_000.0, 1.0).chunks_mut(480) {
+            alone(&mut channel, block);
+        }
+        assert_eq!(watch.read().search, None);
     }
 
     /// Between services the PA is muted. What was learned of the hall stays.

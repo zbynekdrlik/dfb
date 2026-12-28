@@ -11,6 +11,7 @@ use nice_plug::wrapper::vst3::{
                 AudioBusBuffers, AudioBusBuffers__type0,
                 BusDirections_::{kInput, kOutput},
                 IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentTrait, ProcessData,
+                ProcessModes_::kOffline,
                 ProcessSetup, SpeakerArr,
                 SymbolicSampleSizes_::kSample32,
             },
@@ -83,10 +84,11 @@ impl Host {
         })
     }
 
-    /// What goes out for a microphone on `sides` channels, worked on in place, as Live does it.
+    /// What goes out for a microphone on `sides` channels, worked on in place, as Live does it when it writes a file.
+    /// Then the slow search for the way through the hall runs after each block, and the same sound comes out each time.
     fn play(&self, sides: usize, inputs: Inputs) -> Vec<Vec<f32>> {
         let mut setup = ProcessSetup {
-            processMode: 0,
+            processMode: kOffline as i32,
             symbolicSampleSize: kSample32 as i32,
             maxSamplesPerBlock: BLOCK as i32,
             sampleRate: 48_000.0,
@@ -123,7 +125,7 @@ impl Host {
             };
             let (mut ins, mut out) = ([bus(&mut microphone), bus(&mut pa)], bus(&mut microphone));
             let mut data = ProcessData {
-                processMode: 0,
+                processMode: kOffline as i32,
                 symbolicSampleSize: kSample32 as i32,
                 numSamples: BLOCK as i32,
                 numInputs: inputs.buses,

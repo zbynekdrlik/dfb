@@ -4,6 +4,10 @@ use dfb_core::{Canceller, Fault, FrameGain, Heard, HowlFilter, Network, PairGain
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -66,6 +70,16 @@ fn whole() -> Canceller<Network> {
     c
 }
 
+trait Step {
+    fn step(&mut self, block: &mut [f32], pa: &[f32]);
+}
+
+impl<P: PairGain> Step for Canceller<P> {
+    fn step(&mut self, block: &mut [f32], pa: &[f32]) {
+        self.process_hop_with(block, Some(pa));
+    }
+}
+
 /// A loop: what goes out comes back 500 samples later, half as loud.
 struct Echo(Vec<f32>);
 
@@ -113,6 +127,44 @@ fn no_allocation_while_processing() {
         c.process_hop_with(&mut block, (k < 300).then_some(&pa));
     }
     assert_eq!(CALLS.with(Cell::get), before);
+}
+
+/// The slow search allocates as it likes, in a thread of its own. Here nothing is counted of that, and here nothing
+/// waits for it.
+#[test]
+fn no_allocation_beside_a_slow_search() {
+    let (mut c, mut all) = (canceller(), whole());
+    let end = Arc::new(AtomicBool::new(false));
+    let threads = [c.search(), all.search()].map(|mut search| {
+        let end = end.clone();
+        std::thread::spawn(move || {
+            let mut found = 0;
+            while !end.load(Relaxed) {
+                found += usize::from(search.work());
+                std::thread::yield_now();
+            }
+            found
+        })
+    });
+    let mut dice = 1u32;
+    let before = CALLS.with(Cell::get);
+    let mut block = [0.0f32; 64];
+    // Until something was found several times, and once from the beginning.
+    for k in 0..3_000 {
+        let pa = [(); 64].map(|()| {
+            dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            dice as f32 / u32::MAX as f32 - 0.5
+        });
+        for c in [&mut c as &mut dyn Step, &mut all] {
+            block.fill(if k == 1_500 { f32::NAN } else { 0.01 });
+            c.step(&mut block, &pa);
+        }
+    }
+    let calls = CALLS.with(Cell::get) - before;
+    end.store(true, Relaxed);
+    let found = threads.map(|thread| thread.join().unwrap());
+    assert!(found.iter().all(|found| *found > 0), "{found:?}");
+    assert_eq!(calls, 0);
 }
 
 #[test]

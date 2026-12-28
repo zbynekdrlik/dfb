@@ -13,6 +13,8 @@ const CLASS_US: usize = 5;
 const CLASSES: usize = 800;
 /// What one step lasts, at 48 and at 96 kHz. A step that takes longer is a dropout.
 const LIMIT: Duration = Duration::from_nanos(64 * 1_000_000_000 / 48_000);
+/// How often the slow search has a new result to find. One that takes longer comes too late.
+const SEARCH_LIMIT: Duration = Duration::from_millis(128);
 /// Sizes of blocks that are told apart. The last place holds everything larger.
 const SIZES: usize = 4097;
 
@@ -36,6 +38,12 @@ pub struct Watch {
     pa: AtomicU64,
     pa_steps: AtomicU32,
     first_us: AtomicU32,
+    /// Slow searches for the way through the hall, those that came too late, the longest one, and how far its result
+    /// is followed, in thousandths.
+    searches: AtomicU32,
+    searches_late: AtomicU32,
+    search_longest_us: AtomicU32,
+    followed: AtomicU32,
     howls: Vec<AtomicU32>,
 }
 
@@ -52,6 +60,10 @@ impl Default for Watch {
             pa: AtomicU64::new(0),
             pa_steps: AtomicU32::new(0),
             first_us: AtomicU32::new(0),
+            searches: AtomicU32::new(0),
+            searches_late: AtomicU32::new(0),
+            search_longest_us: AtomicU32::new(0),
+            followed: AtomicU32::new(0),
             howls: zeros(HIGHEST / HERTZ + 1),
         }
     }
@@ -93,6 +105,20 @@ impl Watch {
         self.first_us.store(first, Relaxed);
     }
 
+    /// One slow search for the way through the hall.
+    pub fn searched(&self, took: Duration) {
+        self.searches.fetch_add(1, Relaxed);
+        self.searches_late
+            .fetch_add(u32::from(took > SEARCH_LIMIT), Relaxed);
+        self.search_longest_us
+            .fetch_max(took.as_micros() as u32, Relaxed);
+    }
+
+    /// How far the way that was found slowly is followed now, from 0 to 1.
+    pub fn followed(&self, share: f32) {
+        self.followed.store((share * 1000.0) as u32, Relaxed);
+    }
+
     pub fn howl(&self, hz: f32) {
         let class = (hz / HERTZ as f32).round() as usize;
         self.howls[class.min(HIGHEST / HERTZ)].fetch_add(1, Relaxed);
@@ -132,6 +158,14 @@ impl Watch {
             pa: (self.pa_steps.swap(0, Relaxed) > 0).then_some(pa > 0.0),
             pa_db: against(pa),
             first_ms: Some(self.first_us.swap(0, Relaxed) as f32 / 1000.0).filter(|ms| *ms > 0.0),
+            search: Some(self.searches.swap(0, Relaxed))
+                .filter(|n| *n > 0)
+                .map(|count| Searches {
+                    count,
+                    late: self.searches_late.swap(0, Relaxed),
+                    longest_ms: self.search_longest_us.swap(0, Relaxed) as f32 / 1000.0,
+                    followed: self.followed.load(Relaxed) as f32 / 1000.0,
+                }),
             howls: (self.howls.iter().enumerate())
                 .map(|(class, c)| (class * HERTZ, c.swap(0, Relaxed)))
                 .filter(|(_, c)| *c > 0)
@@ -161,8 +195,20 @@ pub struct Report {
     pub pa: Option<bool>,
     pub pa_db: Option<f32>,
     pub first_ms: Option<f32>,
+    pub search: Option<Searches>,
     /// Frequency of a howl and how often it was cut.
     pub howls: Vec<(usize, u32)>,
+}
+
+/// The slow searches for the way through the hall.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Searches {
+    pub count: u32,
+    /// So many took longer than the next one waits for.
+    pub late: u32,
+    pub longest_ms: f32,
+    /// The share of the last result that the canceller follows.
+    pub followed: f32,
 }
 
 impl fmt::Display for Report {
@@ -183,6 +229,15 @@ impl fmt::Display for Report {
             (self.pa.filter(|_| self.pa_db.is_none()))
                 .map(|plays| if plays { "PA plays" } else { "PA silent" }.to_string()),
             (self.first_ms).map(|ms| format!("PA heard after {ms:.1} ms")),
+            (self.search.as_ref()).map(|s| {
+                format!(
+                    "{} searches up to {:.0} ms, {} too late, followed {:.0} %",
+                    s.count,
+                    s.longest_ms,
+                    s.late,
+                    100.0 * s.followed
+                )
+            }),
             (!rang.is_empty()).then(|| format!("howls{rang}")),
         ]
         .into_iter()
@@ -276,6 +331,21 @@ mod tests {
         let next = watch.read();
         assert_eq!((next.back_db, next.howls.len()), (None, 0));
         assert!(!next.to_string().contains("back"), "{next}");
+    }
+
+    /// Whether the computer keeps up with the slow search, and whether that is of any use.
+    #[test]
+    fn it_says_how_the_slow_search_does() {
+        let watch = Watch::default();
+        assert_eq!(watch.read().search, None);
+        for ms in [40, 130, 61] {
+            watch.searched(Duration::from_millis(ms));
+        }
+        watch.followed(0.625);
+        let text = watch.read().to_string();
+        let wanted = "; 3 searches up to 130 ms, 1 too late, followed 62 %;";
+        assert!(text.contains(wanted), "{text}");
+        assert!(!watch.read().to_string().contains("search"));
     }
 
     /// Songs while the microphone is off: against nothing no level can be said, but silent the PA is not.

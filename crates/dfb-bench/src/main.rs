@@ -17,7 +17,7 @@ use dfb_bench::{
     stage::{Lost, REACHED, REACHED_WITH_FEED, lost_from_stage},
     voices::{read_clips, read_wav, wav_files, write_wav},
 };
-use dfb_core::{Network, Stft};
+use dfb_core::{LoadError, Network, Stft};
 use rayon::prelude::*;
 use std::{
     error::Error,
@@ -43,7 +43,7 @@ enum Command {
         voices: PathBuf,
         /// `none`, `notch` or `net:<weights>`; `cancel+` in front adds the
         /// canceller. `live:<weights>` is what will ship, `live=3:<weights>`
-        /// moves its output by 3 Hz.
+        /// moves its output by 3 Hz, `quick:<weights>` is without the slow search for the way through the hall.
         #[arg(long)]
         processor: String,
         /// The microphone walks to its second place during each run.
@@ -106,7 +106,7 @@ enum Command {
         #[arg(long, requires = "band")]
         stage: Option<f32>,
         /// The canceller gets all that the PA plays, not only its own output, and expects nothing sooner than
-        /// 10 ms before the first sound of the PA. For `live` and `bare`.
+        /// 10 ms before the first sound of the PA. For `live`, `quick` and `bare`.
         #[arg(long)]
         feed: bool,
     },
@@ -135,7 +135,7 @@ enum Command {
     },
     /// Time of one step of 1.33 ms, for the 48 kHz and the 96 kHz version.
     Cpu {
-        /// `net:<weights>` and `live:<weights>` are also timed at 96 kHz.
+        /// `net:<weights>` and `live:<weights>` are also timed at 96 kHz, the slow search of `live` by itself.
         #[arg(long)]
         processor: String,
         /// Seconds of sound for each version.
@@ -195,16 +195,36 @@ enum Command {
 
 type Make = Box<dyn Fn() -> Box<dyn Processor> + Sync>;
 
-/// The shift of `live` or `live=<hertz>` and whether howls are cut out; not with `bare` in place of
-/// `live`. `None` for anything else.
-fn live_kind(kind: &str) -> Option<(f32, bool)> {
+/// What belongs to the module around the network.
+#[derive(Clone, Copy)]
+struct Parts {
+    shift_hz: f32,
+    /// Howls are cut out.
+    cut: bool,
+    /// The slow search for the way through the hall runs beside it.
+    search: bool,
+}
+
+/// `live` is all of it, `quick` is without the slow search, and `bare` without the cuts as well, as the training sees
+/// it. `=<hertz>` behind the name moves the output. `None` for anything else.
+fn live_kind(kind: &str) -> Option<Parts> {
     let (name, shift) = kind.split_once('=').unwrap_or((kind, "0"));
-    let cut = match name {
-        "live" => true,
-        "bare" => false,
+    let (cut, search) = match name {
+        "live" => (true, true),
+        "quick" => (true, false),
+        "bare" => (false, false),
         _ => return None,
     };
-    Some((shift.parse().ok()?, cut))
+    Some(Parts {
+        shift_hz: shift.parse().ok()?,
+        cut,
+        search,
+    })
+}
+
+fn live(weights: &[u8], parts: Parts) -> Result<Live, LoadError> {
+    let live = Live::new(weights, parts.shift_hz, parts.cut)?;
+    Ok(if parts.search { live.searching() } else { live })
 }
 
 /// A maker of processors and the delay they add, in samples.
@@ -244,12 +264,11 @@ fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
             Ok((Box::new(make), HOP))
         }
         // The canceller and a network that hears the return, as they will ship.
-        Some((kind, path)) if live_kind(kind).is_some() => {
-            let (shift, cut) = live_kind(kind).unwrap_or_default();
+        Some((kind, path)) if let Some(parts) = live_kind(kind) => {
             let weights = std::fs::read(path)?;
-            Live::new(&weights, shift, cut)?;
+            live(&weights, parts)?;
             let make = move || -> Box<dyn Processor> {
-                Box::new(Live::new(&weights, shift, cut).expect("the same weights loaded before"))
+                Box::new(live(&weights, parts).expect("the same weights loaded before"))
             };
             Ok((Box::new(make), HOP))
         }
@@ -319,8 +338,14 @@ fn cases<'a>(bank: &'a [Room], clips: &'a [Vec<f32>], moving: bool) -> Vec<Case<
         .collect()
 }
 
-/// Milliseconds of each step on noise bursts, as in a real pause and song.
-fn step_times(hop: usize, seconds: usize, mut step: impl FnMut(&mut [f32])) -> Vec<f32> {
+/// Milliseconds of each step on noise bursts, as in a real pause and song. What is done `between` them does not
+/// count.
+fn step_times(
+    hop: usize,
+    seconds: usize,
+    mut step: impl FnMut(&mut [f32]),
+    mut between: impl FnMut(),
+) -> Vec<f32> {
     let mut state = 1u32;
     let mut block = vec![0.0f32; hop];
     let steps = seconds * 750;
@@ -337,9 +362,14 @@ fn step_times(hop: usize, seconds: usize, mut step: impl FnMut(&mut [f32])) -> V
         }
         let start = Instant::now();
         step(&mut block);
-        times.push(start.elapsed().as_secs_f32() * 1000.0);
+        times.push(milliseconds(start));
+        between();
     }
     times
+}
+
+fn milliseconds(since: Instant) -> f32 {
+    since.elapsed().as_secs_f32() * 1000.0
 }
 
 fn recording(path: &Path) -> Result<Vec<f32>, Box<dyn Error>> {
@@ -647,27 +677,47 @@ fn main() -> Result<(), Box<dyn Error>> {
                     at(1.0)
                 );
             };
-            let mut p = processor(&name)?.0();
-            print(48, &step_times(HOP, seconds, |b| p.process(b)));
             let (kind, weights) = name.split_once(':').unwrap_or_default();
-            let live = live_kind(kind);
-            if kind == "net" || live.is_some() {
-                let net = Network::load(&std::fs::read(weights)?)?;
-                let times = if kind == "net" {
-                    let mut stft = Stft::new(2048, 2 * HOP, net);
-                    step_times(2 * HOP, seconds, |b| {
-                        let _ = stft.process_hop(b);
-                    })
-                } else {
-                    let (shift, cut) = live.unwrap_or_default();
-                    let mut live = dfb_core::Canceller::new(2048, 2 * HOP, net);
-                    live.shift(shift);
-                    live.cut_howls(cut);
-                    step_times(2 * HOP, seconds, |b| {
+            if let Some(parts) = live_kind(kind) {
+                let weights = std::fs::read(weights)?;
+                for times in [1, 2] {
+                    let hop = times * HOP;
+                    let net = Network::load(&weights)?;
+                    let mut live = dfb_core::Canceller::new(16 * hop, hop, net);
+                    live.shift(parts.shift_hz);
+                    live.cut_howls(parts.cut);
+                    let mut search = parts.search.then(|| live.search());
+                    let mut searches = Vec::new();
+                    let step = |b: &mut [f32]| {
                         let _ = live.process_hop(b);
-                    })
+                    };
+                    let took = step_times(hop, seconds, step, || {
+                        let start = Instant::now();
+                        if search.as_mut().is_some_and(|search| search.work()) {
+                            searches.push(milliseconds(start));
+                        }
+                    });
+                    print(48 * times, &took);
+                    if parts.search {
+                        let at = |share| quantile(searches.iter().copied(), share);
+                        println!(
+                            "  beside it, once every 128 ms: median {:.1} ms, longest {:.1} ms",
+                            at(0.5),
+                            at(1.0)
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            let mut p = processor(&name)?.0();
+            print(48, &step_times(HOP, seconds, |b| p.process(b), || ()));
+            if kind == "net" {
+                let net = Network::load(&std::fs::read(weights)?)?;
+                let mut stft = Stft::new(2048, 2 * HOP, net);
+                let step = |b: &mut [f32]| {
+                    let _ = stft.process_hop(b);
                 };
-                print(96, &times);
+                print(96, &step_times(2 * HOP, seconds, step, || ()));
             }
         }
         Command::Process {

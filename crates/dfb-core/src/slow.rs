@@ -1,0 +1,846 @@
+//! Finds the way from the PA to the microphone slowly, from the last seconds of the whole microphone, beside the live
+//! sound. The canceller learns from what the network took away, 5 ms at a time, and a part of the voice is always in
+//! that. Here every small piece of time and frequency counts the less the louder the voice is in it, and between the
+//! tones of a voice there is room in which the return stands alone.
+//!
+//! A held note can be foretold from its own beginning, by a way through a hall that does not exist. So the network has a
+//! say twice: a part of what it kept is taken out before the search, and what the search expects counts only where the
+//! network takes a good part of it for a return as well.
+//!
+//! It is a weighted least squares problem with as many unknowns as the way has samples. It is never written down: a
+//! few steps of conjugate gradients, each with four Fourier transforms, go on from the solution before. Low tones
+//! change slowly and need more time to be told from a voice, so they have a search of their own at a low rate.
+//!
+//! This is far too much work for the audio thread. [`Search`] does it wherever somebody calls [`Search::work`]; the
+//! canceller has the other end, [`Found`]. Between them there is no lock, and neither ever waits for the other.
+
+use crate::canceller::{Fourier, PARTS, STEPS, dot, push};
+use realfft::num_complex::Complex32;
+use std::sync::{
+    Arc,
+    atomic::{
+        AtomicU32, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+        fence,
+    },
+};
+
+/// Samples of the way at 48 kHz, 256 ms.
+const TAPS: usize = 12_288;
+/// Samples at 48 kHz between two solutions, 128 ms.
+const EVERY: usize = 6_144;
+/// So many of these fit into the ring. Whoever is farther behind starts again.
+const RING: usize = 8;
+/// The low search runs at this part of 48 kHz, and its result holds below `CROSS` hertz, in between over `SOFT`.
+const LOW: usize = 16;
+const CROSS: f32 = 1_200.0;
+const SOFT: f32 = 200.0;
+/// With 96 kHz nothing is searched for above this.
+const TOP: f32 = 21_000.0;
+/// A hall fades: a sample of the way is expected to be quieter by this rate (1/s) the later it comes.
+const FADES: f32 = 12.0;
+/// How strongly that is expected, against all that was heard.
+const EXPECTED: f64 = 1e-3;
+/// This part of what the network kept is taken out of the microphone first. All of it would be right if the network
+/// never kept a return; with real speech in our hall a half is already worse than a quarter.
+const VOICE: f32 = 0.25;
+/// Where the voice is quieter than usual by more than this (-30 dB), a piece counts no more for it. Without an end to
+/// that, the few steps of a search get nowhere.
+const QUIET: f32 = 1e-3;
+/// How much of the way to a new solution is gone at each look of the canceller, every 5.3 ms.
+const GLIDE: f32 = 0.1;
+/// Which way explains the microphone better is remembered from look to look with this share, about 1 s.
+const HOLD: f32 = 0.995;
+/// And judged over so many neighbours to each side together.
+const WIDE: usize = 6;
+/// The network has to take the first part of what the slow way expects before it is used at all, and the second one
+/// before it is used fully.
+const AGREES: [f32; 2] = [0.1, 0.5];
+/// Below this (Hz) the slow way is not used, from 200 Hz above it on fully.
+const FROM: f32 = 150.0;
+
+/// What the two ends share.
+struct Link {
+    /// Microphone, PA and what the network kept in turn, a ring, and how many samples of each were written since the
+    /// beginning. A microphone that is switched off is no number.
+    sound: Vec<AtomicU32>,
+    written: AtomicUsize,
+    /// Two places for a result. `made` says which piece of sound the newest one was made after, times two, plus the
+    /// place where it is.
+    ways: [Vec<AtomicU32>; 2],
+    made: AtomicUsize,
+    /// So many samples at the beginning of the way stay empty.
+    empty: AtomicUsize,
+    /// The first piece of sound that counts. What was before it belongs to another hall.
+    begins: AtomicUsize,
+}
+
+fn silence(n: usize) -> Vec<AtomicU32> {
+    (0..n).map(|_| AtomicU32::new(0)).collect()
+}
+
+/// The two ends of a new link, for steps of `hop` samples: 64 at 48 kHz, 128 at 96.
+pub(crate) fn pair(hop: usize) -> (Found, Search) {
+    let (times, block) = (hop / 64, STEPS * hop);
+    let numbers = 2 * PARTS * (block + 1);
+    let link = Arc::new(Link {
+        sound: silence(3 * RING * EVERY * times),
+        written: AtomicUsize::new(0),
+        ways: [silence(numbers), silence(numbers)],
+        made: AtomicUsize::new(0),
+        empty: AtomicUsize::new(0),
+        begins: AtomicUsize::new(0),
+    });
+    (Found::new(link.clone(), hop), Search::new(link, hop))
+}
+
+/// Of the microphone, of what the network took, and of what the quick and the slow way expect.
+pub(crate) type Spectra = [Vec<Complex32>; 4];
+
+/// The canceller's end: takes the sound, gives the way, and knows how far to trust it.
+pub(crate) struct Found {
+    link: Arc<Link>,
+    /// Samples between two solutions, and how many were handed over since the beginning.
+    every: usize,
+    pushed: usize,
+    /// Samples since the microphone was switched off. Longer than the way nothing of that is handed over: it would
+    /// push out what was learned.
+    off: usize,
+    /// The piece of sound after which the way in use was made.
+    taken: usize,
+    /// Whether there is a way at all.
+    pub(crate) known: bool,
+    /// Spectra of the way's parts: the newest, and the one on its way there.
+    goal: Vec<Complex32>,
+    pub(crate) way: Vec<Complex32>,
+    /// What the quick way leaves of the microphone, smoothed; how much of that the slow one would explain, how much
+    /// they differ, and the share of the slow one that follows, at each frequency.
+    rest: Vec<f32>,
+    better: Vec<f32>,
+    apart: Vec<f32>,
+    /// How much of what the slow way expects the network took, against all of that.
+    agreed: Vec<f32>,
+    expected: Vec<f32>,
+    pub(crate) share: Vec<f32>,
+    /// Whether it is followed at any frequency.
+    pub(crate) used: bool,
+    /// How far it may be used at each frequency.
+    most: Vec<f32>,
+}
+
+impl Found {
+    fn new(link: Arc<Link>, hop: usize) -> Self {
+        let bins = STEPS * hop + 1;
+        let most = |k: usize| {
+            let hz = 24_000.0 / 64.0 * (k as f32 / STEPS as f32);
+            ((hz - FROM) / 200.0).clamp(0.0, 1.0) * ((TOP - hz) / 500.0).clamp(0.0, 1.0)
+        };
+        Self {
+            link,
+            every: EVERY * hop / 64,
+            pushed: 0,
+            off: 0,
+            taken: 0,
+            known: false,
+            goal: vec![Complex32::default(); PARTS * bins],
+            way: vec![Complex32::default(); PARTS * bins],
+            rest: vec![0.0; bins],
+            better: vec![0.0; bins],
+            apart: vec![0.0; bins],
+            agreed: vec![0.0; bins],
+            expected: vec![0.0; bins],
+            share: vec![0.0; bins],
+            used: false,
+            most: (0..bins).map(most).collect(),
+        }
+    }
+
+    /// One step of what the microphone heard, with what the network kept of it, or nothing when it is switched off.
+    /// `sent` ends with the newest that can have been heard in it.
+    pub(crate) fn hear(&mut self, heard: Option<[&[f32]; 2]>, sent: &[f32], hop: usize) {
+        let way = TAPS * self.every / EVERY;
+        let (before, sent) = sent.split_at(sent.len() - hop);
+        if let Some([mic, kept]) = heard {
+            if self.off > way {
+                // What was sent meanwhile is still on its way. Step by step: a reader trusts that no more than one is
+                // written at a time.
+                for sent in before[before.len() - way..].chunks_exact(hop) {
+                    self.write(None, sent);
+                }
+            }
+            self.off = 0;
+            self.write(Some([mic, kept]), sent);
+        } else {
+            self.off += hop;
+            if self.off <= way {
+                self.write(None, sent);
+            }
+        }
+    }
+
+    fn write(&mut self, heard: Option<[&[f32]; 2]>, sent: &[f32]) {
+        let places = self.link.sound.len() / 3;
+        // Whoever reads a sample of now also learns how much was written before it.
+        fence(Release);
+        for (k, s) in sent.iter().enumerate() {
+            let [mic, kept] = heard.map_or([f32::NAN, 0.0], |[mic, kept]| [mic[k], kept[k]]);
+            let at = 3 * ((self.pushed + k) % places);
+            for (place, v) in self.link.sound[at..at + 3].iter().zip([mic, *s, kept]) {
+                place.store(v.to_bits(), Relaxed);
+            }
+        }
+        self.pushed += sent.len();
+        // The one that is due was made after the piece before the last one. So a thread has a whole piece of time
+        // for it, and whoever is quicker does not change the sound.
+        if self.taken + 1 < self.pushed / self.every {
+            self.take();
+        }
+        self.link.written.store(self.pushed, Release);
+    }
+
+    fn take(&mut self) {
+        let made = self.link.made.load(Acquire);
+        if made / 2 <= self.taken {
+            return;
+        }
+        let numbers = self.link.ways[made % 2].as_chunks::<2>().0;
+        for (g, n) in self.goal.iter_mut().zip(numbers) {
+            let [re, im] = n.each_ref().map(|n| f32::from_bits(n.load(Relaxed)));
+            *g = Complex32::new(re, im);
+        }
+        // A place is written again only after the other one was made known. If that happened while this was read, it
+        // may be two results in one, and the next one will do.
+        fence(Acquire);
+        if self.link.made.load(Relaxed) == made {
+            (self.taken, self.known) = (made / 2, true);
+        } else {
+            self.goal.copy_from_slice(&self.way);
+        }
+    }
+
+    pub(crate) fn begin_at(&self, empty: usize) {
+        self.link.empty.store(empty, Relaxed);
+    }
+
+    /// Which of the two ways to follow, by one look at all of them: the microphone and what the network took of it, and
+    /// what the quick and the slow way expect there.
+    pub(crate) fn judge(&mut self, spectra: &Spectra) {
+        let bins = self.share.len();
+        for k in 0..bins {
+            let [mic, taken, quick, slow] = spectra.each_ref().map(|s| s[k]);
+            let (left, apart) = (mic - quick, slow - quick);
+            let now = left.norm_sqr();
+            self.rest[k] += 0.3 * (now - self.rest[k]);
+            let loud = 1.0 / (self.rest[k] + now + 1e-9);
+            for (sum, part) in [
+                (&mut self.better[k], (left * apart.conj()).re),
+                (&mut self.apart[k], apart.norm_sqr()),
+                (&mut self.agreed[k], (taken * slow.conj()).re),
+                (&mut self.expected[k], slow.norm_sqr()),
+            ] {
+                *sum = HOLD * *sum + part * loud;
+            }
+        }
+        let [least, enough] = AGREES;
+        for k in 0..bins {
+            let near = k.saturating_sub(WIDE)..=(k + WIDE).min(bins - 1);
+            let sum = |of: &[f32]| of[near.clone()].iter().sum::<f32>();
+            let better = sum(&self.better) / (sum(&self.apart) + 1.0);
+            let agreed = sum(&self.agreed) / (sum(&self.expected) + 1e-3);
+            let may = ((agreed - least) / (enough - least)).clamp(0.0, 1.0);
+            self.share[k] = self.most[k] * may * better.clamp(0.0, 1.0);
+        }
+        self.used = self.share.iter().any(|s| *s > 0.0);
+    }
+
+    pub(crate) fn glide(&mut self) {
+        for (w, g) in self.way.iter_mut().zip(&self.goal) {
+            *w += (g - *w) * GLIDE;
+        }
+    }
+
+    /// Another hall. What the search makes of sound from before is not taken any more.
+    pub(crate) fn forget(&mut self) {
+        for all in [
+            &mut self.rest,
+            &mut self.better,
+            &mut self.apart,
+            &mut self.agreed,
+            &mut self.expected,
+            &mut self.share,
+        ] {
+            all.fill(0.0);
+        }
+        self.used = false;
+        self.goal.fill(Complex32::default());
+        self.way.fill(Complex32::default());
+        self.known = false;
+        self.taken = self.pushed / self.every + 1;
+        self.link.begins.store(self.taken, Release);
+    }
+}
+
+/// From a high rate to one that is `step` times lower.
+struct Lower {
+    step: usize,
+    filter: Vec<f32>,
+    past: Vec<f32>,
+}
+
+impl Lower {
+    fn new(step: usize, length: usize) -> Self {
+        let middle = (length / 2) as f32;
+        let filter = (0..length).map(|n| {
+            let t = std::f32::consts::PI * (n as f32 - middle) / step as f32 * 0.95;
+            let wave = if t == 0.0 { 1.0 } else { t.sin() / t };
+            let turn = std::f32::consts::TAU * (n as f32 + 0.5) / length as f32;
+            wave * (0.5 - 0.5 * turn.cos())
+        });
+        let mut filter: Vec<f32> = filter.collect();
+        let sum: f32 = filter.iter().sum();
+        filter.iter_mut().for_each(|f| *f /= sum);
+        Self {
+            step,
+            past: vec![0.0; length - 1],
+            filter,
+        }
+    }
+
+    fn run(&mut self, sound: &[f32]) -> Vec<f32> {
+        let before = self.past.len();
+        self.past.extend_from_slice(sound);
+        let out = (0..sound.len() / self.step)
+            .map(|k| dot(&self.past[k * self.step..][..=before], &self.filter));
+        let out = out.collect();
+        self.past.drain(..sound.len());
+        out
+    }
+}
+
+/// The end that does the work.
+pub struct Search {
+    link: Arc<Link>,
+    times: usize,
+    /// The next piece of sound, and the first one that counts.
+    piece: usize,
+    begins: usize,
+    /// From 96 kHz to 48, and from there to the low rate, each of the three sounds.
+    half: Option<[Lower; 3]>,
+    down: [Lower; 3],
+    high: Solver,
+    low: Solver,
+    /// The whole way at 48 kHz and at the rate of the sound, and a part of it.
+    whole: Fourier,
+    full: Fourier,
+    part: Fourier,
+    spectra: [Vec<Complex32>; 2],
+}
+
+impl Search {
+    fn new(link: Arc<Link>, hop: usize) -> Self {
+        let times = hop / 64;
+        // Longer than the way, so that nothing comes round from its end to its beginning.
+        let size = 2 * TAPS.next_power_of_two();
+        let whole = Fourier::new(size);
+        let spectra = [whole.spectrum.clone(), whole.spectrum.clone()];
+        Self {
+            link,
+            times,
+            piece: 0,
+            begins: 0,
+            half: (times > 1).then(|| [(); 3].map(|()| Lower::new(times, 80 * times + 1))),
+            down: [(); 3].map(|()| Lower::new(LOW, 20 * LOW + 1)),
+            // High tones change with every movement: 4 s, and from 1 kHz on the shorter the higher they are.
+            high: Solver::new(48_000.0, TAPS, 2_048, 461, 4, |hz| {
+                4.0 * (1_000.0 / hz).min(1.0)
+            }),
+            low: Solver::new(48_000.0 / LOW as f32, TAPS / LOW, 256, 745, 6, |_| 30.0),
+            whole,
+            full: Fourier::new(size * times),
+            part: Fourier::new(2 * STEPS * hop),
+            spectra,
+        }
+    }
+
+    /// Makes a new way, once every 128 ms of sound. False when there is nothing to do yet.
+    pub fn work(&mut self) -> bool {
+        let every = EVERY * self.times;
+        let begins = self.link.begins.load(Acquire);
+        if begins != self.begins {
+            self.begins = begins;
+            self.start_at(begins);
+        }
+        let there = self.link.written.load(Acquire) / every;
+        if there <= self.piece {
+            return false;
+        }
+        if there - self.piece >= RING {
+            // It is written over already.
+            self.start_at(there - 1);
+        }
+        let places = self.link.sound.len() / 3;
+        let mut sound = [0, 1, 2].map(|side| -> Vec<f32> {
+            let one = |k: usize| {
+                self.link.sound[3 * ((self.piece * every + k) % places) + side].load(Relaxed)
+            };
+            (0..every).map(|k| f32::from_bits(one(k))).collect()
+        });
+        fence(Acquire);
+        self.piece += 1;
+        if self.link.written.load(Relaxed) / every - self.piece >= RING - 1 {
+            // It was written over while it was read.
+            self.start_at(self.piece);
+            return true;
+        }
+        // A microphone that is off says nothing about the hall, but what was sent meanwhile is still heard after.
+        let on = !sound[0].iter().any(|m| m.is_nan());
+        for m in sound[0].iter_mut().filter(|m| m.is_nan()) {
+            *m = 0.0;
+        }
+        if let Some(half) = &mut self.half {
+            for (s, half) in sound.iter_mut().zip(half) {
+                *s = half.run(s);
+            }
+        }
+        let empty = self.link.empty.load(Relaxed);
+        self.high.hear(on, &sound);
+        self.high.solve(empty / self.times);
+        self.low
+            .hear(on, &[0, 1, 2].map(|k| self.down[k].run(&sound[k])));
+        self.low.solve((empty / self.times).div_ceil(LOW));
+        self.join();
+        self.hand_over(empty);
+        true
+    }
+
+    /// Knows nothing any more: what is left of a hole in the sound would be taken for a hall.
+    fn start_at(&mut self, piece: usize) {
+        self.high.forget();
+        self.low.forget();
+        self.piece = piece;
+    }
+
+    /// The whole way at the rate of the sound, in `full.time`: below the crossing from the low search, above it from
+    /// the other.
+    fn join(&mut self) {
+        for (solver, (step, out)) in [&self.high, &self.low]
+            .into_iter()
+            .zip([1, LOW].into_iter().zip(&mut self.spectra))
+        {
+            self.whole.time.fill(0.0);
+            for (k, w) in solver.way.iter().enumerate() {
+                self.whole.time[k * step] = *w;
+            }
+            self.whole.there(out);
+        }
+        let size = self.whole.time.len() as f32;
+        let scale = 1.0 / self.full.time.len() as f32;
+        self.full.spectrum.fill(Complex32::default());
+        let [high, low] = &self.spectra;
+        for (k, (out, (h, l))) in self
+            .full
+            .spectrum
+            .iter_mut()
+            .zip(high.iter().zip(low))
+            .enumerate()
+        {
+            let hz = k as f32 * 48_000.0 / size;
+            let above = ((hz - CROSS) / SOFT + 0.5).clamp(0.0, 1.0);
+            let top = ((TOP + 1_000.0 - hz) / 500.0).clamp(0.0, 1.0);
+            *out = (h * above + l * (1.0 - above)) * (top * scale);
+        }
+        self.full.back();
+    }
+
+    /// Cuts the way into the canceller's parts and puts their spectra where it finds them.
+    fn hand_over(&mut self, empty: usize) {
+        let way = &mut self.full.time[..TAPS * self.times];
+        way[..empty.min(TAPS * self.times)].fill(0.0);
+        let block = self.part.time.len() / 2;
+        let place = 1 - self.link.made.load(Relaxed) % 2;
+        fence(Release);
+        let out = self.link.ways[place].chunks_exact(2 * (block + 1));
+        for (taps, out) in way.chunks_exact(block).zip(out) {
+            self.part.time[..block].copy_from_slice(taps);
+            self.part.time[block..].fill(0.0);
+            let spectrum = &mut self.spectra[0][..=block];
+            self.part.there(spectrum);
+            for (o, s) in out.as_chunks::<2>().0.iter().zip(spectrum) {
+                o[0].store(s.re.to_bits(), Relaxed);
+                o[1].store(s.im.to_bits(), Relaxed);
+            }
+        }
+        self.link.made.store(2 * self.piece + place, Release);
+    }
+}
+
+/// The way that explains what the microphone heard lately with the least that is left over, weighted.
+struct Solver {
+    /// The way, and the end of the search before.
+    way: Vec<f32>,
+    /// What was sent, as long as the way more, what the microphone heard, and what the network kept of that. The
+    /// newest is last.
+    sent: Vec<f32>,
+    heard: Vec<f32>,
+    kept: Vec<f32>,
+    /// For each `hop` of that whether the microphone was on, 1 or 0.
+    on: Vec<f32>,
+    rate: f32,
+    steps: usize,
+    /// Window and step of the pieces of time, half overlapping sine windows twice over.
+    window: Vec<f32>,
+    hop: usize,
+    /// How much a piece of time and frequency counts by its age, and by that and the voice in it.
+    ages: Vec<f32>,
+    weights: Vec<f32>,
+    tools: Tools,
+}
+
+/// Transforms, and what they need of the solver's sound.
+struct Tools {
+    big: Fourier,
+    small: Fourier,
+    /// Spectrum of what was sent, and one for the work.
+    sent: Vec<Complex32>,
+    spectrum: Vec<Complex32>,
+    piece: Vec<Complex32>,
+}
+
+impl Solver {
+    /// For `taps` samples at `rate`, from `pieces` windows of `n` samples. `keeps` says for how many seconds a
+    /// frequency (Hz) is remembered.
+    fn new(
+        rate: f32,
+        taps: usize,
+        n: usize,
+        pieces: usize,
+        steps: usize,
+        keeps: impl Fn(f32) -> f32,
+    ) -> Self {
+        let (hop, bins) = (n / 4, n / 2 + 1);
+        let length = (pieces + 3) * hop;
+        let big = Fourier::new((length + 2 * taps).next_power_of_two());
+        let small = Fourier::new(n);
+        let keeps: Vec<f32> = (0..bins)
+            .map(|b| keeps((b as f32 * rate / n as f32).max(200.0)).max(0.15))
+            .collect();
+        let age = |piece: usize| ((pieces - 1 - piece) * hop) as f32 / rate;
+        Self {
+            way: vec![0.0; taps],
+            sent: vec![0.0; taps + length],
+            heard: vec![0.0; length],
+            kept: vec![0.0; length],
+            on: vec![0.0; length / hop],
+            rate,
+            steps,
+            window: (0..n)
+                .map(|k| (std::f32::consts::PI * k as f32 / n as f32).sin())
+                .collect(),
+            hop,
+            ages: (0..pieces)
+                .flat_map(|p| keeps.iter().map(move |k| (-age(p) / k).exp()))
+                .collect(),
+            weights: vec![0.0; pieces * bins],
+            tools: Tools {
+                sent: big.spectrum.clone(),
+                spectrum: big.spectrum.clone(),
+                piece: small.spectrum.clone(),
+                big,
+                small,
+            },
+        }
+    }
+
+    fn forget(&mut self) {
+        for all in [
+            &mut self.way,
+            &mut self.sent,
+            &mut self.heard,
+            &mut self.kept,
+            &mut self.on,
+        ] {
+            all.fill(0.0);
+        }
+    }
+
+    /// Microphone, PA and what the network kept.
+    fn hear(&mut self, on: bool, [mic, sent, kept]: &[Vec<f32>; 3]) {
+        push(&mut self.heard, mic);
+        push(&mut self.sent, sent);
+        push(&mut self.kept, kept);
+        let newest = mic.len() / self.hop;
+        self.on.copy_within(newest.., 0);
+        let old = self.on.len() - newest;
+        self.on[old..].fill(f32::from(on));
+    }
+
+    /// `out` is what arrives of what was sent, by this `way`.
+    fn arrives(&mut self, way: &[f32], out: &mut [f32]) {
+        let t = &mut self.tools;
+        t.big.time[..way.len()].copy_from_slice(way);
+        t.big.time[way.len()..].fill(0.0);
+        t.big.there(&mut t.spectrum);
+        for ((o, w), s) in t.big.spectrum.iter_mut().zip(&t.spectrum).zip(&t.sent) {
+            *o = w * s;
+        }
+        t.big.back();
+        let scale = 1.0 / t.big.time.len() as f32;
+        for (o, v) in out.iter_mut().zip(&t.big.time[way.len()..]) {
+            *o = v * scale;
+        }
+    }
+
+    /// The other way round: how much each sample of a way would explain of `sound`.
+    fn explains(&mut self, sound: &[f32], out: &mut [f32]) {
+        let (t, taps) = (&mut self.tools, out.len());
+        t.big.time.fill(0.0);
+        t.big.time[taps..taps + sound.len()].copy_from_slice(sound);
+        t.big.there(&mut t.spectrum);
+        for ((o, w), s) in t.big.spectrum.iter_mut().zip(&t.spectrum).zip(&t.sent) {
+            *o = w * s.conj();
+        }
+        t.big.back();
+        let scale = 1.0 / t.big.time.len() as f32;
+        for (o, v) in out.iter_mut().zip(&t.big.time) {
+            *o = v * scale;
+        }
+    }
+
+    /// The spectrum of piece `p` of `sound`, in `tools.piece`.
+    fn piece_of(&mut self, sound: &[f32], p: usize) {
+        let t = &mut self.tools;
+        for ((o, s), w) in (t.small.time.iter_mut())
+            .zip(&sound[p * self.hop..])
+            .zip(&self.window)
+        {
+            *o = s * w;
+        }
+        t.small.there(&mut t.piece);
+    }
+
+    /// `out` is `sound` with each of its pieces as loud as it counts.
+    fn weigh(&mut self, sound: &[f32], out: &mut [f32]) {
+        let (n, bins) = (self.window.len(), self.window.len() / 2 + 1);
+        out.fill(0.0);
+        // Four windows overlap, and their squares add up to two.
+        let scale = 0.5 / n as f32;
+        for p in 0..self.weights.len() / bins {
+            self.piece_of(sound, p);
+            let t = &mut self.tools;
+            for ((o, s), w) in (t.small.spectrum.iter_mut())
+                .zip(&t.piece)
+                .zip(&self.weights[p * bins..])
+            {
+                *o = s * w;
+            }
+            t.small.back();
+            for ((o, v), w) in out[p * self.hop..]
+                .iter_mut()
+                .zip(&t.small.time)
+                .zip(&self.window)
+            {
+                *o += v * w * scale;
+            }
+        }
+    }
+
+    /// How much each piece of time and frequency counts: the less the louder it is what the way before leaves there,
+    /// which is the voice, and the less the older it is.
+    fn find_weights(&mut self, left: &[f32]) {
+        let bins = self.window.len() / 2 + 1;
+        let pieces = self.weights.len() / bins;
+        let mut loud = vec![0.0f32; self.weights.len()];
+        for (p, out) in loud.chunks_exact_mut(bins).enumerate() {
+            self.piece_of(left, p);
+            let at = |k: usize| self.tools.piece[k].norm_sqr();
+            for (k, o) in out.iter_mut().enumerate() {
+                let (below, above) = (k.saturating_sub(1), (k + 1).min(bins - 1));
+                *o = (at(below) + 2.0 * at(k) + at(above)) / 4.0;
+            }
+        }
+        // A window goes over four steps, and the microphone has to be on in all of them.
+        let on = |p: usize| {
+            self.on[p..p + 4]
+                .iter()
+                .fold(1.0f32, |all, on| all.min(*on))
+        };
+        // How loud it usually is at each frequency.
+        let (mut usual, mut all) = (vec![0.0f32; bins], vec![1e-20f32; bins]);
+        for p in 0..pieces {
+            for k in 0..bins {
+                let counts = on(p) * self.ages[p * bins + k];
+                usual[k] += counts * loud[p * bins + k];
+                all[k] += counts;
+            }
+        }
+        // -90 dB against a full window: silence does not count without end either.
+        let least: Vec<f32> = (usual.iter().zip(&all))
+            .map(|(u, a)| QUIET * u / a + 1e-9 * self.window.len() as f32)
+            .collect();
+        for p in 0..pieces {
+            let near = [p.saturating_sub(1), p, (p + 1).min(pieces - 1)];
+            let on = on(p);
+            for k in 0..bins {
+                let mean = near.iter().map(|p| loud[p * bins + k]).sum::<f32>() / 3.0;
+                self.weights[p * bins + k] = on * self.ages[p * bins + k] / (mean + least[k]);
+            }
+        }
+    }
+
+    /// Goes on from the way before. Its first `empty` samples stay empty.
+    fn solve(&mut self, empty: usize) {
+        let taps = self.way.len();
+        let t = &mut self.tools;
+        t.big.time[..self.sent.len()].copy_from_slice(&self.sent);
+        t.big.time[self.sent.len()..].fill(0.0);
+        t.big.there(&mut t.sent);
+
+        let mut way = std::mem::take(&mut self.way);
+        way[..empty.min(taps)].fill(0.0);
+        let heard = std::mem::take(&mut self.heard);
+        let (mut one, mut other) = (vec![0.0; heard.len()], vec![0.0; heard.len()]);
+        self.arrives(&way, &mut one);
+        for (o, h) in one.iter_mut().zip(&heard) {
+            *o = h - *o;
+        }
+        self.find_weights(&one);
+        // From here on the voice is not to be explained any more, as far as the network knows it.
+        for (o, v) in one.iter_mut().zip(&self.kept) {
+            *o -= VOICE * v;
+        }
+        // What each sample of the way is expected to be at most, by its age, and how much that counts.
+        let may: Vec<f32> = (0..taps)
+            .map(|k| {
+                let age = k as f32 / self.rate;
+                if k < empty {
+                    0.0
+                } else {
+                    (-2.0 * FADES * age).exp()
+                }
+            })
+            .collect();
+        let sent = self.sent[taps..].to_vec();
+        self.weigh(&sent, &mut other);
+        let counts = (EXPECTED * exactly(&other, &sent)) as f32;
+
+        // Conjugate gradients on (what was sent, weighted, against itself + what is expected) * way = what was sent
+        // against what was heard. The gradient at the way before is what it leaves, minus what is expected.
+        self.weigh(&one, &mut other);
+        let mut left = vec![0.0; taps];
+        self.explains(&other, &mut left);
+        for ((l, w), m) in left.iter_mut().zip(&way).zip(&may) {
+            *l -= if *m > 0.0 { counts * w / m } else { 0.0 };
+        }
+        let toward =
+            |left: &[f32]| -> Vec<f32> { left.iter().zip(&may).map(|(l, m)| l * m).collect() };
+        let mut next = toward(&left);
+        let mut size = exactly(&left, &next);
+        let mut turn = vec![0.0; taps];
+        let before = way.clone();
+        for _ in 0..self.steps {
+            self.arrives(&next, &mut one);
+            self.weigh(&one, &mut other);
+            self.explains(&other, &mut turn);
+            for ((t, n), m) in turn.iter_mut().zip(&next).zip(&may) {
+                *t += if *m > 0.0 { counts * n / m } else { 0.0 };
+            }
+            let far = (size / exactly(&next, &turn)) as f32;
+            if !far.is_finite() {
+                // Nothing was sent, or it is as good as it gets.
+                break;
+            }
+            for ((w, l), (n, t)) in way.iter_mut().zip(&mut left).zip(next.iter().zip(&turn)) {
+                *w += far * n;
+                *l -= far * t;
+            }
+            let goal = toward(&left);
+            let now = exactly(&left, &goal);
+            let again = (now / size) as f32;
+            for (n, g) in next.iter_mut().zip(&goal) {
+                *n = g + again * *n;
+            }
+            size = now;
+        }
+        let good = way.iter().all(|w| w.is_finite());
+        (self.way, self.heard) = (if good { way } else { before }, heard);
+    }
+}
+
+fn exactly(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(len: usize) -> Vec<f32> {
+        let mut dice = 1u32;
+        (0..len)
+            .map(|_| {
+                dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                dice as f32 / u32::MAX as f32 - 0.5
+            })
+            .collect()
+    }
+
+    /// The way that was found, as the canceller gets it, at the rate of the sound.
+    fn found(found: &Found, hop: usize) -> Vec<f32> {
+        let block = STEPS * hop;
+        let mut part = Fourier::new(2 * block);
+        let mut way = Vec::new();
+        for spectrum in found.goal.chunks_exact(block + 1) {
+            part.spectrum.copy_from_slice(spectrum);
+            part.back();
+            way.extend(part.time[..block].iter().map(|v| v / (2 * block) as f32));
+        }
+        way
+    }
+
+    /// Stage sound that also goes to the PA is in the microphone sooner than any loudspeaker can be. It is not taken for
+    /// a hall, and what comes later is found all the same.
+    #[test]
+    fn what_comes_before_any_loudspeaker_is_left_out() {
+        for hop in [64, 128] {
+            let at = [100, 900].map(|k| k * hop / 64);
+            let sent = noise(5 * EVERY * hop / 64);
+            let (mut canceller, mut search) = pair(hop);
+            canceller.begin_at(at[1] / 2);
+            let mut history = vec![0.0; TAPS * hop / 64 + 2 * hop];
+            for k in 0..sent.len() / hop {
+                let now = k * hop..(k + 1) * hop;
+                let heard = |n: usize, at: usize| if n < at { 0.0 } else { 0.3 * sent[n - at] };
+                let mic: Vec<f32> = (now.clone())
+                    .map(|n| heard(n, at[0]) + heard(n, at[1]))
+                    .collect();
+                push(&mut history, &sent[now]);
+                canceller.hear(Some([&mic, &vec![0.0; hop]]), &history, hop);
+                search.work();
+            }
+            assert!(canceller.known);
+            let way = found(&canceller, hop);
+            assert!(way[..at[1] / 2].iter().all(|w| w.abs() < 1e-6));
+            let loudest = (0..way.len()).max_by(|a, b| way[*a].abs().total_cmp(&way[*b].abs()));
+            assert_eq!(loudest, Some(at[1]), "in steps of {hop}");
+            assert!(way[at[1]] > 0.1, "{}", way[at[1]]);
+        }
+    }
+
+    /// Whoever was away for longer than the ring goes on with what is there, and does not put a hole into the hall.
+    #[test]
+    fn a_search_that_was_away_starts_again() {
+        let (mut canceller, mut search) = pair(64);
+        let sent = noise((RING + 3) * EVERY);
+        let mut history = vec![0.0; TAPS + 128];
+        for sent in sent.as_chunks::<64>().0 {
+            push(&mut history, sent);
+            canceller.hear(Some([sent, &[0.0; 64]]), &history, 64);
+        }
+        assert!(search.work());
+        assert!(!search.work(), "only the newest is whole");
+        assert_eq!(search.high.on.iter().sum::<f32>(), (EVERY / 512) as f32);
+    }
+}

@@ -13,17 +13,24 @@
 //!
 //! A look at a block of four steps is more work than one step may take, so it
 //! is cut into pieces and done over the four steps until the next one.
+//!
+//! With a [`Search`] beside it, which finds the same way slowly and better as
+//! long as nobody moves, it takes at each frequency as much of that one as has
+//! lately explained the microphone better.
 
 use crate::{
-    Fault, HowlFilter, LoadError, Network, PairGain, Shift, Stft, network::bad, stft::is_sound,
+    Fault, HowlFilter, LoadError, Network, PairGain, Search, Shift, Stft,
+    network::bad,
+    slow::{self, Found, Spectra},
+    stft::is_sound,
 };
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::sync::Arc;
 
 /// Steps between two looks.
-const STEPS: usize = 4;
+pub(crate) const STEPS: usize = 4;
 /// Blocks of the learned way: 256 ms.
-const PARTS: usize = 48;
+pub(crate) const PARTS: usize = 48;
 /// Order of the voice's linear prediction, and the steps it is made from.
 const ORDER: usize = 32;
 const LOOK_STEPS: usize = 16;
@@ -68,17 +75,17 @@ const FALLBACK: f32 = 0.251_188_64;
 const CUTS_FROM: f32 = 0.5;
 
 /// Forward and back, with their memory.
-struct Fourier {
+pub(crate) struct Fourier {
     forward: Arc<dyn RealToComplex<f32>>,
     inverse: Arc<dyn ComplexToReal<f32>>,
-    time: Vec<f32>,
-    spectrum: Vec<Complex32>,
+    pub(crate) time: Vec<f32>,
+    pub(crate) spectrum: Vec<Complex32>,
     scratch_f: Vec<Complex32>,
     scratch_i: Vec<Complex32>,
 }
 
 impl Fourier {
-    fn new(size: usize) -> Self {
+    pub(crate) fn new(size: usize) -> Self {
         let mut planner = RealFftPlanner::<f32>::new();
         let (forward, inverse) = (
             planner.plan_fft_forward(size),
@@ -95,14 +102,14 @@ impl Fourier {
     }
 
     /// From `time` to `out`; `time` is used up.
-    fn there(&mut self, out: &mut [Complex32]) {
+    pub(crate) fn there(&mut self, out: &mut [Complex32]) {
         self.forward
             .process_with_scratch(&mut self.time, out, &mut self.scratch_f)
             .expect("buffer sizes come from the plan");
     }
 
     /// From `spectrum` to `time`; `spectrum` is used up. Not scaled.
-    fn back(&mut self) {
+    pub(crate) fn back(&mut self) {
         let last = self.spectrum.len() - 1;
         self.spectrum[0].im = 0.0;
         self.spectrum[last].im = 0.0;
@@ -121,6 +128,9 @@ struct Convolver {
     past: Vec<Complex32>,
     newest: usize,
     input: Vec<f32>,
+    /// The way before, while the next step still goes from it to the new one.
+    before: Vec<Complex32>,
+    fades: bool,
 }
 
 impl Convolver {
@@ -133,28 +143,55 @@ impl Convolver {
             past: vec![Complex32::default(); size],
             newest: 0,
             input: vec![0.0; 2 * hop],
+            before: vec![Complex32::default(); size],
+            fades: false,
         }
     }
 
     fn push(&mut self, sent: &[f32], out: &mut [f32]) {
         let (hop, bins, count) = (self.hop, self.hop + 1, PARTS * STEPS);
+        debug_assert_eq!(out.len(), hop);
         self.input.copy_within(hop.., 0);
         self.input[hop..].copy_from_slice(sent);
         self.fourier.time.copy_from_slice(&self.input);
         self.newest = (self.newest + count - 1) % count;
         self.fourier
             .there(&mut self.past[self.newest * bins..(self.newest + 1) * bins]);
+        self.arrives(false);
+        out.copy_from_slice(&self.fourier.time[hop..]);
+        if std::mem::take(&mut self.fades) {
+            self.arrives(true);
+            for (k, (o, b)) in out.iter_mut().zip(&self.fourier.time[hop..]).enumerate() {
+                let new = (k as f32 + 0.5) / hop as f32;
+                *o = new * *o + (1.0 - new) * b;
+            }
+        }
+    }
+
+    /// What arrives in this step, in the second half of `fourier.time`: by the way in use, or by the one `before`.
+    fn arrives(&mut self, before: bool) {
+        let bins = self.hop + 1;
+        let way = if before { &self.before } else { &self.way };
         self.fourier.spectrum.fill(Complex32::default());
         // The ring from the newest on, then its other end.
         let (late, early) = self.past.split_at(self.newest * bins);
         let past = early.chunks_exact(bins).chain(late.chunks_exact(bins));
-        for (way, past) in self.way.chunks_exact(bins).zip(past) {
+        for (way, past) in way.chunks_exact(bins).zip(past) {
             for ((s, a), b) in self.fourier.spectrum.iter_mut().zip(way).zip(past) {
                 *s += a * b;
             }
         }
         self.fourier.back();
-        out.copy_from_slice(&self.fourier.time[hop..]);
+    }
+
+    /// Takes the way in `next` into use, at once or from the old one to the new one within a step. What is in `next`
+    /// afterwards is of no use.
+    fn change(&mut self, next: &mut Vec<Complex32>, fades: bool) {
+        std::mem::swap(&mut self.way, next);
+        if fades {
+            self.before.copy_from_slice(next);
+        }
+        self.fades = fades;
     }
 }
 
@@ -192,6 +229,11 @@ struct Learner {
     /// The loudest sample of each part of the way, and the first one that is not far below the loudest of all.
     loudest: [f32; PARTS],
     first: [Option<usize>; PARTS],
+    /// The way that was found slowly, and what it needs: the whole microphone of this look, and the spectra by which it
+    /// is compared with the quick one.
+    slow: Option<Found>,
+    heard: Vec<f32>,
+    spectra: Spectra,
 }
 
 /// One for the whitener, one for each block of the sent sound, one for what is
@@ -236,7 +278,15 @@ impl Learner {
             empty: 0,
             loudest: [0.0; PARTS],
             first: [None; PARTS],
+            slow: None,
+            heard: vec![0.0; block + ORDER],
+            spectra: [(); 4].map(|()| vec![Complex32::default(); bins]),
         }
+    }
+
+    /// The slow way, as long as it is followed anywhere. Without that everything is as if there were none.
+    fn followed(&self) -> Option<&Found> {
+        self.slow.as_ref().filter(|slow| slow.used)
     }
 
     fn forget(&mut self) {
@@ -257,6 +307,9 @@ impl Learner {
             self.doubt[parts.start * bins..parts.end * bins].fill(OPEN);
         }
         self.empty = empty;
+        if let Some(slow) = &self.slow {
+            slow.begin_at(empty);
+        }
     }
 
     /// A quarter of the work.
@@ -318,8 +371,42 @@ impl Learner {
         }
     }
 
+    /// What the microphone heard in this look, what the network took of it, and what each of the two ways expects, all
+    /// whitened. With that it is known which way to follow. Both were made before this sound came.
+    fn choose(&mut self) {
+        let Some(mut slow) = self.slow.take_if(|slow| slow.known) else {
+            return;
+        };
+        slow.glide();
+        let (block, bins, whole) = (self.block, self.block + 1, &mut self.whole);
+        let [mic, taken, quick, other] = &mut self.spectra;
+        for (sound, out) in [(&self.heard, mic), (&self.taken, taken)] {
+            whole.time[..block].fill(0.0);
+            for (k, v) in whole.time[block..].iter_mut().enumerate() {
+                *v = dot(&self.whitener, &sound[k..k + ORDER + 1]);
+            }
+            whole.there(out);
+        }
+        for (way, out) in [(&self.way, quick), (&slow.way, other)] {
+            whole.spectrum.fill(Complex32::default());
+            for (w, x) in way.chunks_exact(bins).zip(self.x.chunks_exact(bins)) {
+                for ((s, w), x) in whole.spectrum.iter_mut().zip(w).zip(x) {
+                    *s += w * x;
+                }
+            }
+            whole.back();
+            let scale = 1.0 / (2 * block) as f32;
+            whole.time[..block].fill(0.0);
+            whole.time[block..].iter_mut().for_each(|v| *v *= scale);
+            whole.there(out);
+        }
+        slow.judge(&self.spectra);
+        self.slow = Some(slow);
+    }
+
     /// What is left of the return after the prediction, and how far to trust it.
     fn compare(&mut self) {
+        self.choose();
         let (block, bins) = (self.block, self.block + 1);
         self.whole.spectrum.fill(Complex32::default());
         for (w, x) in self.way.chunks_exact(bins).zip(self.x.chunks_exact(bins)) {
@@ -342,6 +429,12 @@ impl Learner {
             }
             *n = 2.0 * *r + 1e-9;
         }
+        if let Some(slow) = self.slow.as_ref().filter(|slow| slow.used) {
+            // Beside the slow way the quick one is there for what moves, and may believe more.
+            for ((n, r), share) in self.noise.iter_mut().zip(&self.rest).zip(&slow.share) {
+                *n -= 0.6 * share * r;
+            }
+        }
         // What the doubt about the way makes of the sent sound.
         for (d, x) in self.doubt.chunks_exact(bins).zip(self.x.chunks_exact(bins)) {
             for ((n, d), x) in self.noise.iter_mut().zip(d).zip(x) {
@@ -355,7 +448,7 @@ impl Learner {
         let (hop, block, bins) = (self.hop, self.block, self.block + 1);
         let part = p * bins..(p + 1) * bins;
         let (way, x) = (&mut self.way[part.clone()], &self.x[part.clone()]);
-        let doubt = &mut self.doubt[part];
+        let doubt = &mut self.doubt[part.clone()];
         // What arrives in this part of the way does so at all frequencies: where it is not known, it may be as loud
         // as it is elsewhere below 24 kHz.
         let usual = way[..HEARD].iter().map(|w| w.norm_sqr()).sum::<f32>() / HEARD as f32;
@@ -387,9 +480,22 @@ impl Learner {
             .iter()
             .position(|t| t.abs() > heard)
             .map(|t| p * block + t);
+        let slow = self.slow.as_ref().filter(|slow| slow.used);
+        if let Some(slow) = slow {
+            // Only what goes to the convolver. The quick way goes on learning by itself.
+            self.whole.there(way);
+            let ways = way.iter().zip(&slow.way[part.clone()]);
+            let out = self.whole.spectrum.iter_mut();
+            for ((o, (quick, slow)), share) in out.zip(ways).zip(&slow.share) {
+                *o = (quick + (slow - quick) * share) * scale;
+            }
+            self.whole.back();
+            self.whole.time[..empty].fill(0.0);
+        }
         let next = &mut self.next[p * STEPS * (hop + 1)..(p + 1) * STEPS * (hop + 1)];
         let scale = 1.0 / (2 * hop) as f32;
-        for (taps, out) in taps.chunks_exact(hop).zip(next.chunks_exact_mut(hop + 1)) {
+        let taps = self.whole.time[..block].chunks_exact(hop);
+        for (taps, out) in taps.zip(next.chunks_exact_mut(hop + 1)) {
             let (first, second) = self.step.time.split_at_mut(hop);
             for (f, t) in first.iter_mut().zip(taps) {
                 *f = t * scale;
@@ -397,12 +503,14 @@ impl Learner {
             second.fill(0.0);
             self.step.there(out);
         }
-        self.whole.there(way);
+        if slow.is_none() {
+            self.whole.there(way);
+        }
     }
 }
 
 /// In lanes, which the compiler turns into vector instructions.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     const LANES: usize = 8;
     let (a, a_rest) = a.as_chunks::<LANES>();
     let (b, b_rest) = b.as_chunks::<LANES>();
@@ -416,7 +524,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum::<f32>() + rest
 }
 
-fn push(history: &mut [f32], block: &[f32]) {
+pub(crate) fn push(history: &mut [f32], block: &[f32]) {
     history.copy_within(block.len().., 0);
     let at = history.len() - block.len();
     history[at..].copy_from_slice(block);
@@ -509,6 +617,24 @@ impl<G: PairGain> Canceller<G> {
             wrong: 0.0,
             learner,
         }
+    }
+
+    /// The slow search beside it, to be called in a thread of its own. From the first way that it finds on, the
+    /// canceller uses it.
+    pub fn search(&mut self) -> Search {
+        let (found, search) = slow::pair(self.back.len());
+        found.begin_at(self.learner.empty);
+        self.learner.slow = Some(found);
+        search
+    }
+
+    /// How far the way that was found slowly is followed, from 0 to 1: the mean over all frequencies up to 12 kHz.
+    pub fn follows_search(&self) -> f32 {
+        let share = |slow: &Found| {
+            let part = &slow.share[..slow.share.len().min(HEARD) / 2];
+            part.iter().sum::<f32>() / part.len() as f32
+        };
+        self.learner.slow.as_ref().map_or(0.0, share)
     }
 
     /// Whether howls that the network leaves alone are cut out.
@@ -637,7 +763,7 @@ impl<G: PairGain> Canceller<G> {
         if pa.is_some() != self.from_pa {
             // The way from the one is not the way from the other.
             self.from_pa = pa.is_some();
-            self.forget();
+            self.forget_all();
         }
         if let Some(pa) = pa {
             let newest = self.sent.len() - hop;
@@ -721,6 +847,12 @@ impl<G: PairGain> Canceller<G> {
     /// `kept` is what the network let through, one step late.
     fn learn_from(&mut self, kept: &[f32]) {
         push(&mut self.kept, kept);
+        if let Some(slow) = &mut self.learner.slow {
+            // The step before too, where the network's answer is.
+            let [mic, sent] = [&self.mic, &self.sent].map(|h| &h[..h.len() - kept.len()]);
+            let heard = [&mic[mic.len() - kept.len()..], kept];
+            slow.hear((self.off == 0).then_some(heard), sent, kept.len());
+        }
         // The prediction of the step before against what the network took away
         // of it. Not against the microphone: a voice and its return can cancel
         // each other there, and the right prediction would look wrong.
@@ -756,11 +888,14 @@ impl<G: PairGain> Canceller<G> {
     /// Takes the way from the last look into use and starts the next look.
     fn look(&mut self) {
         let l = &mut self.learner;
-        std::mem::swap(&mut self.convolver.way, &mut l.next);
+        let fades = l.followed().is_some();
+        self.convolver.change(&mut l.next, fades);
         // Everything one step back, where the network's answer is.
         for ((t, m), k) in l.taken.iter_mut().zip(&self.mic).zip(&self.kept) {
             *t = m - k;
         }
+        let looked_at = l.heard.len();
+        l.heard.copy_from_slice(&self.mic[..looked_at]);
         l.sent
             .copy_from_slice(&self.sent[..self.sent.len() - self.back.len()]);
         l.clean.copy_from_slice(&self.clean);
@@ -774,9 +909,16 @@ impl<G: PairGain> Canceller<G> {
         self.back_before.fill(0.0);
     }
 
+    fn forget_all(&mut self) {
+        self.forget();
+        if let Some(slow) = &mut self.learner.slow {
+            slow.forget();
+        }
+    }
+
     /// As new: another microphone or another hall.
     pub fn reset(&mut self) {
-        self.forget();
+        self.forget_all();
         self.pause();
     }
 }
@@ -844,6 +986,25 @@ mod tests {
             .collect()
     }
 
+    /// Words without any tone: hiss through a mouth that has another shape every 80 ms, and is shut for a while. What
+    /// comes next cannot be foretold from it.
+    fn whisper(len: usize) -> Vec<f32> {
+        const LENGTH: usize = 3_840;
+        let dice = noise(2 * len / LENGTH + 2, 21);
+        let (mut one, mut two) = (0.0, 0.0);
+        (noise(len, 5).iter().enumerate())
+            .map(|(n, hiss)| {
+                let at = n as f32 / LENGTH as f32;
+                let [shape, open] = [0, 1].map(|k| dice[2 * (at as usize) + k]);
+                let turn = std::f32::consts::TAU * 1_500.0 * 3f32.powf(shape) / 48_000.0;
+                let now = hiss + 2.0 * 0.95 * turn.cos() * one - 0.95 * 0.95 * two;
+                (two, one) = (one, now);
+                let loud = (std::f32::consts::PI * at.fract()).sin() * open.max(0.0);
+                0.05 * now * loud + 1e-4 * hiss
+            })
+            .collect()
+    }
+
     /// In the pauses the noise of the stage is all that is left.
     fn voice_with_pauses(len: usize) -> Vec<f32> {
         let mut voice = voice(len);
@@ -893,10 +1054,22 @@ mod tests {
         direct: (usize, f32),
         /// The canceller gets all that the PA plays, not only what went out.
         feed: bool,
+        /// So much of the voice the network takes away too, by mistake.
+        mistake: f32,
     }
 
     impl Hall<'_> {
         fn learned_db(&self, c: &mut Canceller<Unused>, voice: &[f32]) -> f32 {
+            self.learned_beside_db(c, voice, || ())
+        }
+
+        /// `beside` is what somebody else does after each step.
+        fn learned_beside_db(
+            &self,
+            c: &mut Canceller<Unused>,
+            voice: &[f32],
+            mut beside: impl FnMut(),
+        ) -> f32 {
             let (rooms, hop) = (self.rooms, c.back.len());
             c.from_pa = self.feed;
             let mut hall = Convolver::new(hop);
@@ -950,6 +1123,10 @@ mod tests {
                 // It does not touch a return that nobody can hear.
                 let unheard = power(&ret) < 1e-4 * power(v);
                 late.copy_from_slice(if unheard || off { &mic } else { v });
+                if !unheard && !off {
+                    late.iter_mut().for_each(|l| *l *= 1.0 - self.mistake);
+                }
+                beside();
             }
             10.0 * (all / wrong).log10()
         }
@@ -964,6 +1141,156 @@ mod tests {
                 last
             })
             .collect()
+    }
+
+    /// The hall with the canceller alone, and with the slow search beside it.
+    fn alone_and_with_search(hall: &Hall, hop: usize, voice: &[f32]) -> [f32; 2] {
+        let new = || Canceller::new(16 * hop, hop, Unused);
+        let (mut c, alone) = (new(), hall.learned_db(&mut new(), voice));
+        let mut search = c.search();
+        let with = hall.learned_beside_db(&mut c, voice, || {
+            search.work();
+        });
+        [alone, with]
+    }
+
+    /// The network takes a part of the voice for a return, as every network does, and that is as loud as the return
+    /// itself. Between the tones and the words the hall can be told from the voice all the same, at both rates.
+    #[test]
+    fn a_slow_search_knows_the_hall_better() {
+        let voice = whisper(8 * 48_000);
+        // The loudspeaker is 3 m away.
+        let mut far = vec![0.0; 480];
+        far.extend(room());
+        let (room, music) = (far, music(voice.len()));
+        let half: Vec<f32> = twice(&room).iter().map(|r| r * 0.5).collect();
+        for (hop, voice, room, music) in [
+            (64, voice.clone(), room, music.clone()),
+            (128, twice(&voice), half, twice(&music)),
+        ] {
+            let hall = Hall {
+                rooms: &[&room],
+                from: voice.len() / 4 * 3,
+                music: &music,
+                feed: true,
+                mistake: 0.3,
+                ..Hall::default()
+            };
+            let [alone, with] = alone_and_with_search(&hall, hop, &voice);
+            println!("steps of {hop}: {alone:.1} dB alone, {with:.1} dB with the slow search");
+            assert!(with > alone + 3.0, "{alone} and {with} dB");
+        }
+    }
+
+    /// A song of a few held notes, and nothing comes back. Each of them can be foretold from its own beginning, but
+    /// the network did not take it for a return.
+    #[test]
+    fn a_slow_search_leaves_held_notes_alone() {
+        let mut phase = 0.0f32;
+        let song: Vec<f32> = (0..10 * 48_000)
+            .map(|n| {
+                let hz = [220.0, 247.0, 294.0, 247.0, 330.0][n / 30_000 % 5];
+                phase = (phase + hz / 48_000.0).fract();
+                let tones =
+                    (1..8).map(|k| (std::f32::consts::TAU * phase * k as f32).sin() / k as f32);
+                0.1 * tones.sum::<f32>()
+            })
+            .collect();
+        let hiss = noise(song.len(), 5);
+        let mut c = Canceller::new(1024, 64, Unused);
+        let mut search = c.search();
+        let mut late = [0.0; 64];
+        let (mut all, mut taken) = (0.0, 0.0);
+        for (k, (note, hiss)) in song
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .zip(hiss.chunks(64))
+            .enumerate()
+        {
+            let mic: [f32; 64] = std::array::from_fn(|n| note[n] + 1e-4 * hiss[n]);
+            c.expect(&mic);
+            if k > 6 * 750 {
+                all += power(&mic);
+                taken += power(&c.back);
+            }
+            c.learn_from(&late);
+            push(&mut c.sent, &late);
+            late = mic;
+            search.work();
+        }
+        let taken = 10.0 * (taken / all).log10();
+        println!("of held notes {taken:.1} dB are taken for a return");
+        assert!(taken < -30.0, "{taken} dB");
+    }
+
+    /// The microphone is off during a song and longer, and the search goes on as if that time had not been. What the PA
+    /// still plays into it when it is on again is no mistake.
+    #[test]
+    fn a_slow_search_forgets_nothing_while_the_microphone_is_off() {
+        const ON: usize = 8 * 48_000;
+        const OFF: usize = 14 * 48_000;
+        let mut words = whisper(ON);
+        words.resize(OFF, 0.0);
+        words.extend(whisper(3 * 48_000));
+        let (room, music) = (room(), music(words.len()));
+        let hall = Hall {
+            rooms: &[&room],
+            muted: ON..OFF,
+            music: &music,
+            feed: true,
+            mistake: 0.3,
+            ..Hall::default()
+        };
+        let known = |from: usize, muted: std::ops::Range<usize>, words: &[f32]| {
+            let hall = Hall {
+                from,
+                muted,
+                ..hall
+            };
+            let mut c = Canceller::new(1024, 64, Unused);
+            let mut search = c.search();
+            let known = hall.learned_beside_db(&mut c, words, || {
+                search.work();
+            });
+            (known, c.follows_search())
+        };
+        let before = known(ON - 48_000, 0..0, &words[..ON]);
+        let after = known(OFF + 24_000, ON..OFF, &words);
+        println!("known {before:?} before the song, {after:?} after it");
+        assert!(after.0 > before.0 - 2.0, "{before:?} and {after:?}");
+    }
+
+    /// A search that nobody calls changes nothing at all.
+    #[test]
+    fn without_an_answer_everything_is_as_without_a_search() {
+        let (voice, room) = (voice(2 * 48_000), room());
+        let hall = Hall {
+            rooms: &[&room],
+            from: 48_000,
+            ..Hall::default()
+        };
+        let mut c = Canceller::new(1024, 64, Unused);
+        let _search = c.search();
+        let alone = hall.learned_db(&mut Canceller::new(1024, 64, Unused), &voice);
+        assert_eq!(hall.learned_db(&mut c, &voice), alone);
+    }
+
+    /// In another hall the slow search is wrong for seconds. Until it is right again the quick way counts.
+    #[test]
+    fn a_slow_search_is_not_believed_when_the_hall_has_changed() {
+        let voice = voice(8 * 48_000);
+        let (one, mut other) = (room(), room());
+        other.reverse();
+        other.drain(..5_000);
+        let hall = Hall {
+            rooms: &[&one, &other],
+            from: voice.len() / 2 + 48_000,
+            ..Hall::default()
+        };
+        let [alone, with] = alone_and_with_search(&hall, 64, &voice);
+        println!("after a change {alone:.1} dB alone, {with:.1} dB with the slow search");
+        assert!(with > alone - 1.0, "{alone} and {with} dB");
     }
 
     fn room() -> Vec<f32> {

@@ -1,7 +1,7 @@
 //! The code that will ship, as one processor in the loop.
 
 use crate::{HOP, closed_loop::Processor};
-use dfb_core::{Canceller, LoadError, Network, Shift, Stft};
+use dfb_core::{Canceller, LoadError, Network, Search, Shift, Stft};
 
 pub struct VoiceFilter(Stft<Network>);
 
@@ -36,6 +36,9 @@ impl Processor for VoiceFilter {
 /// The network with its canceller and the cuts, as it will ship.
 pub struct Live {
     canceller: Canceller<Network>,
+    /// Works right after each step. In the plug-in it has a thread of its own, and the canceller waits for its result
+    /// as long as a thread may need: so the same comes out here.
+    search: Option<Search>,
     shift_hz: f32,
     /// The canceller hears what the PA plays, not its own output.
     feed: bool,
@@ -51,10 +54,17 @@ impl Live {
         canceller.shift(shift_hz);
         Ok(Self {
             canceller,
+            search: None,
             shift_hz,
             feed: false,
             pa: None,
         })
+    }
+
+    /// With the slow search for the way through the hall beside it.
+    pub fn searching(mut self) -> Self {
+        self.search = Some(self.canceller.search());
+        self
     }
 }
 
@@ -63,6 +73,9 @@ impl Processor for Live {
         let pa = self.pa.take();
         self.canceller
             .process_hop_with(block, pa.as_ref().map(|pa| &pa[..]));
+        if let Some(search) = &mut self.search {
+            search.work();
+        }
     }
     fn with_feed(&mut self, after: usize) -> bool {
         self.feed = true;

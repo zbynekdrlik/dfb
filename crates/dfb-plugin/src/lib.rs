@@ -2,13 +2,16 @@
 //! does with the sound stands in the modules.
 
 pub mod again;
+pub mod beside;
 pub mod channel;
 pub mod log;
 pub mod steps;
 pub mod watch;
 pub mod weights;
 
+use beside::Beside;
 use channel::{Channel, lower};
+use dfb_core::Search;
 use log::Log;
 use nice_plug::prelude::*;
 use std::{path::Path, sync::Arc};
@@ -22,6 +25,15 @@ pub struct Dfb {
     mono: Vec<f32>,
     pa: Vec<f32>,
     log: Option<Log>,
+    search: Option<Slow>,
+}
+
+/// Where the slow search for the way through the hall runs.
+enum Slow {
+    /// In a thread of its own, held only to end it.
+    Beside { _thread: Beside },
+    /// After every block. The host writes a file, and sound that comes faster than it is heard leaves a thread behind.
+    Here(Box<Search>),
 }
 
 #[derive(Params)]
@@ -99,7 +111,7 @@ impl Dfb {
     fn prepare(&mut self, rate: f32, most: usize, folder: Option<&Path>) {
         let watch = Arc::new(Watch::default());
         // First of all the old ones: a channel for another rate must not go on.
-        (self.log, self.channel) = (None, None);
+        (self.log, self.search, self.channel) = (None, None, None);
         (self.mono, self.pa) = (vec![0.0; most], vec![0.0; most]);
         let version = Self::VERSION;
         let (net, which) = weights::network(folder);
@@ -113,6 +125,19 @@ impl Dfb {
         self.log = folder.and_then(|folder| {
             Log::start(folder, &about, watch)
                 .map_err(|e| nice_error!("dfb: no log in {}: {e}", folder.display()))
+                .ok()
+        });
+    }
+
+    /// From now on the way through the hall is searched for as well.
+    fn search(&mut self, mode: ProcessMode) {
+        self.search = self.channel.as_mut().and_then(|channel| {
+            if mode == ProcessMode::Offline {
+                return Some(Slow::Here(Box::new(channel.search())));
+            }
+            (channel.beside())
+                .map(|thread| Slow::Beside { _thread: thread })
+                .map_err(|e| nice_error!("dfb: the hall is learned without the slow search: {e}"))
                 .ok()
         });
     }
@@ -171,11 +196,12 @@ impl Plugin for Dfb {
         // It does not tell the host its delay: the host would hold back all the other tracks.
         let most = config.max_buffer_size as usize;
         self.prepare(config.sample_rate, most, log::folder().as_deref());
+        self.search(config.process_mode);
         true
     }
 
     fn deactivate(&mut self) {
-        self.log = None;
+        (self.log, self.search) = (None, None);
     }
 
     fn reset(&mut self) {
@@ -192,6 +218,9 @@ impl Plugin for Dfb {
     ) -> ProcessStatus {
         let pa = beside.inputs.first_mut().map(|pa| &*pa.as_slice());
         self.run(buffer.as_slice(), pa.unwrap_or_default());
+        if let Some(Slow::Here(search)) = &mut self.search {
+            while search.work() {}
+        }
         // It keeps working in silence: Windows would move its memory out to the disk.
         ProcessStatus::KeepAlive
     }
