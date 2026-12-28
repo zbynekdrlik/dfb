@@ -431,7 +431,7 @@ fn for_case(
     })
 }
 
-/// Prints what each recording loses that comes from the stage and by the PA, and the middle of all.
+/// Prints what each recording loses that comes from the stage and by the PA, the middle of all and the most.
 fn harm_beside_the_pa(
     cases: &[Case],
     folder: &Path,
@@ -463,13 +463,16 @@ fn harm_beside_the_pa(
             line(lost)
         );
     }
-    let middle = Lost {
-        under_the_voice_db: quantile(all.iter().map(|l| l.under_the_voice_db), 0.5),
-        in_the_pause_db: quantile(all.iter().map(|l| l.in_the_pause_db), 0.5),
+    let at = |part| Lost {
+        under_the_voice_db: quantile(all.iter().map(|l| l.under_the_voice_db), part),
+        in_the_pause_db: quantile(all.iter().map(|l| l.in_the_pause_db), part),
     };
+    let middle = at(0.5);
+    // Eight pieces that lose nothing hide two that are gone.
     println!(
-        "from the stage while the PA plays it too: {}",
-        line(&middle)
+        "from the stage while the PA plays it too: {}; the most: {}",
+        line(&middle),
+        line(&at(1.0))
     );
     if !middle.is_within(limit) {
         return Err(format!(
