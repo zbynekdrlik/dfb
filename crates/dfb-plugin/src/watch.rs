@@ -296,6 +296,18 @@ mod tests {
         );
     }
 
+    /// On 28.12.2026 steps of up to 1.28 ms made the host too late 22 times in 40 s, and the log said that none was
+    /// over the limit.
+    #[test]
+    fn a_step_leaves_the_host_half_of_its_time() {
+        let watch = Watch::default();
+        for us in [300, 660, 700, 1_280] {
+            watch.step(Duration::from_micros(us));
+        }
+        let r = watch.read().to_string();
+        assert!(r.contains("2 over the limit"), "{r}");
+    }
+
     /// A dropout in the second hour must not drown in the steps of the first one.
     #[test]
     fn every_report_is_about_the_time_since_the_one_before() {
