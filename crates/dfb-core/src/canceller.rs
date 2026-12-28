@@ -1345,6 +1345,43 @@ mod tests {
         }
     }
 
+    /// Somebody stands for 8 s and then walks: every tenth of a second the way is another one, and only its loudness
+    /// stays. No wave that was found fits any more, but how the hall fades is as true as before.
+    #[test]
+    fn how_the_hall_fades_stays_believed_while_somebody_walks() {
+        // So much else is to be heard that the time in which he stood is soon outweighed, as in the hall.
+        let words: Vec<f32> = (whisper(14 * 48_000).iter())
+            .zip(noise(14 * 48_000, 8))
+            .map(|(w, n)| w + 0.03 * n)
+            .collect();
+        let ways: Vec<Vec<f32>> = (3..63).map(a_room).collect();
+        let stands = std::iter::repeat_n(&ways[0][..], 80);
+        let rooms: Vec<&[f32]> = stands.chain(ways.iter().map(|w| &w[..])).collect();
+        let music = music(words.len());
+        let hall = Hall {
+            rooms: &rooms,
+            from: 9 * 48_000,
+            music: &music,
+            feed: true,
+            mistake: 0.3,
+            ..Hall::default()
+        };
+        let mut c = Canceller::new(1024, 64, Told(0.0));
+        let mut search = c.search();
+        let known = hall.learned_beside_db(&mut c, &words, || {
+            search.work();
+        });
+        let (followed, believed) = (c.follows_search(), c.believes_hall());
+        println!(
+            "while somebody walks {known:.1} dB are known, followed {followed}, believed {believed}"
+        );
+        assert!(
+            known < 3.0,
+            "this is nobody who walks: {known} dB are known"
+        );
+        assert!(believed > 0.7, "{believed}");
+    }
+
     /// Nobody knows how a number that is none could get into the sums by which the slow way is judged. It would stay
     /// there, and everything that is made of them would be none either.
     #[test]
@@ -1411,7 +1448,12 @@ mod tests {
     }
 
     fn room() -> Vec<f32> {
-        noise(9_000, 3)
+        a_room(3)
+    }
+
+    /// As loud as every other one, and another one.
+    fn a_room(seed: u32) -> Vec<f32> {
+        noise(9_000, seed)
             .iter()
             .enumerate()
             .map(|(n, r)| r * 0.05 * (-(n as f32) / 2_000.0).exp())
