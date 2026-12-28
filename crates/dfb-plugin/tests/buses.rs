@@ -176,6 +176,16 @@ fn searches() -> usize {
     names.filter(|name| name.trim() == "dfb search").count()
 }
 
+/// The same once it is `wanted`, or after 10 s. A thread gets its name only when it runs, and one that was waited for is
+/// still in that folder for a moment.
+fn searches_by_and_by(wanted: usize) -> usize {
+    let began = Instant::now();
+    while searches() != wanted && began.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    searches()
+}
+
 /// Beside live sound the hall is searched for in a thread of its own, beside a file in none. What the host says counts
 /// at once, not from the next time on.
 #[test]
@@ -183,17 +193,12 @@ fn a_thread_searches_beside_live_sound_only() {
     let host = Host::new();
     let seen = [(kRealtime, 1), (kOffline, 0), (kRealtime, 1)].map(|(mode, wanted)| {
         host.activate(mode as i32);
-        // It gets its name only when it runs.
-        let began = Instant::now();
-        while searches() != wanted && began.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let seen = searches();
+        let seen = searches_by_and_by(wanted);
         // SAFETY: it is active.
         assert_eq!(unsafe { host.component.setActive(0) }, kResultOk);
         seen
     });
-    assert_eq!((seen, searches()), ([1, 0, 1], 0));
+    assert_eq!((seen, searches_by_and_by(0)), ([1, 0, 1], 0));
 }
 
 /// Without this the other tests could not fail.
