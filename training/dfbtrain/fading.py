@@ -57,8 +57,8 @@ def beside(tables, random=None):
     """The tables as somebody knows them who has listened for a while: some dB beside the truth."""
     n, groups, places = tables.shape
     dice = {"generator": random, "device": tables.device}
-    # Learned from 12 s of a loop on our own voices it was 3 to 4 dB beside the truth here and there (28.12.2026).
-    coarse = 3.0 * torch.randn(n, 1, 6, 9, **dice)
+    # Learned beside our own voices, in a hand, it was 1 to 2 dB beside the truth, here and there 3 (28.12.2026).
+    coarse = 2.5 * torch.randn(n, 1, 6, 9, **dice)
     wrong = torch.nn.functional.interpolate(coarse, (groups, places), mode="bilinear")[:, 0]
     return tables * 10 ** ((wrong + 2.0 * torch.randn(n, 1, 1, **dice)) / 10)
 
@@ -66,12 +66,12 @@ def beside(tables, random=None):
 def learned(tables, random=None):
     """The tables as they are known in a service: most of them some dB `beside` the truth, one of ten far too quiet
     because the listening has just begun, one of ten not at all, and one of twenty is that of another hall. What comes
-    straight from the loudspeaker is missing in half of them: the voice still sounds then, and hardly ever is it heard
-    alone, as the hall is that fades after a word."""
+    straight from the loudspeaker is missing in one of ten: the slow search has to say when it comes, for the voice still
+    sounds then, and hardly ever is it heard alone, as the hall is that fades after a word."""
     n = len(tables)
     dice = {"generator": random, "device": tables.device}
     kind, quiet, straight = torch.rand(3, n, 1, 1, **dice)
-    known = torch.where(straight < 0.5, without_straight(tables), tables)
+    known = torch.where(straight < 0.1, without_straight(tables), tables)
     known = beside(torch.where(kind > 0.95, known.roll(1, 0), known), random)
     known = torch.where(kind < 0.1, known * 10 ** (-0.5 - 1.5 * quiet), known)
     return torch.where((kind >= 0.1) & (kind < 0.2), 0.0, known)

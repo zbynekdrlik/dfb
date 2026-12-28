@@ -63,6 +63,6 @@ def test_what_somebody_knows_is_near_the_truth_most_of_the_time():
     assert 0.05 < nothing.float().mean() < 0.15
     apart = 10 * torch.log10(known / truth)[~nothing]
     straight = apart[:, 2].mean(1) - apart[:, 8:].mean((1, 2))
-    assert 0.4 < (straight < -12).float().mean() < 0.6
+    assert 0.05 < (straight < -12).float().mean() < 0.2
     hall = apart[:, 8:].mean((1, 2))
     assert 0.75 < (hall.abs() < 6).float().mean() < 0.95 and hall.min() < -10
