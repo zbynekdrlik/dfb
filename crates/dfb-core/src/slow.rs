@@ -15,6 +15,7 @@
 //! canceller has the other end, [`Found`]. Between them there is no lock, and neither ever waits for the other.
 
 use crate::canceller::{Fourier, PARTS, STEPS, dot, push};
+use crate::fading::{DELAYS, Listener, PLACES, STRAIGHT, by_place};
 use realfft::num_complex::Complex32;
 use std::sync::{
     Arc,
@@ -56,6 +57,10 @@ const WIDE: usize = 6;
 /// The network has to take the first part of what the slow way expects before it is used at all, and the second one
 /// before it is used fully.
 const AGREES: [f32; 2] = [0.1, 0.5];
+/// The same for the table of how the hall fades, which nothing else holds back.
+const HALL_THERE: [f32; 2] = [0.25, 0.45];
+/// Between these frequencies of a look, 0.4 to 1.1 kHz, the network says whether there is a hall to fade at all.
+const TRUSTED: std::ops::RangeInclusive<usize> = 4..=12;
 /// Below this (Hz) the slow way is not used, from 200 Hz above it on fully.
 const FROM: f32 = 150.0;
 
@@ -68,6 +73,8 @@ struct Link {
     /// Two places for a result. `made` says which piece of sound the newest one was made after, times two, plus the
     /// place where it is.
     ways: [Vec<AtomicU32>; 2],
+    /// And two for how the hall fades, made together with the way.
+    fades: [Vec<AtomicU32>; 2],
     made: AtomicUsize,
     /// So many samples at the beginning of the way stay empty.
     empty: AtomicUsize,
@@ -87,11 +94,17 @@ pub(crate) fn pair(hop: usize) -> (Found, Search) {
         sound: silence(3 * RING * EVERY * times),
         written: AtomicUsize::new(0),
         ways: [silence(numbers), silence(numbers)],
+        fades: [silence(DELAYS * PLACES), silence(DELAYS * PLACES)],
         made: AtomicUsize::new(0),
         empty: AtomicUsize::new(0),
         begins: AtomicUsize::new(0),
     });
     (Found::new(link.clone(), hop), Search::new(link, hop))
+}
+
+/// How far to believe in a return of which the network took so much, 0 to 1.
+fn agrees(taken: f32, expected: f32, [least, enough]: [f32; 2]) -> f32 {
+    ((taken / (expected + 1e-3) - least) / (enough - least)).clamp(0.0, 1.0)
 }
 
 /// Of the microphone, of what the network took, and of what the quick and the slow way expect.
@@ -126,6 +139,9 @@ pub(crate) struct Found {
     pub(crate) used: bool,
     /// How far it may be used at each frequency.
     most: Vec<f32>,
+    /// How the hall fades, and whether that is new.
+    fades: Vec<f32>,
+    new: bool,
 }
 
 impl Found {
@@ -152,6 +168,8 @@ impl Found {
             share: vec![0.0; bins],
             used: false,
             most: (0..bins).map(most).collect(),
+            fades: vec![0.0; DELAYS * PLACES],
+            new: false,
         }
     }
 
@@ -208,14 +226,29 @@ impl Found {
             let [re, im] = n.each_ref().map(|n| f32::from_bits(n.load(Relaxed)));
             *g = Complex32::new(re, im);
         }
+        for (f, n) in self.fades.iter_mut().zip(&self.link.fades[made % 2]) {
+            *f = f32::from_bits(n.load(Relaxed));
+        }
         // A place is written again only after the other one was made known. If that happened while this was read, it
         // may be two results in one, and the next one will do.
         fence(Acquire);
         if self.link.made.load(Relaxed) == made {
-            (self.taken, self.known) = (made / 2, true);
+            (self.taken, self.known, self.new) = (made / 2, true, true);
         } else {
             self.goal.copy_from_slice(&self.way);
         }
+    }
+
+    /// How the hall fades by the newest search, once after each. A held note without any return looks like a hall as
+    /// well, so it counts only as far as the network takes what the slow way expects for a return.
+    pub(crate) fn fades(&mut self) -> Option<&[f32]> {
+        if !std::mem::take(&mut self.new) {
+            return None;
+        }
+        let sum = |of: &[f32]| of[TRUSTED].iter().sum::<f32>();
+        let agreed = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE);
+        self.fades.iter_mut().for_each(|f| *f *= agreed);
+        Some(&self.fades)
     }
 
     pub(crate) fn begin_at(&self, empty: usize) {
@@ -241,13 +274,11 @@ impl Found {
                 *sum = HOLD * *sum + part * loud;
             }
         }
-        let [least, enough] = AGREES;
         for k in 0..bins {
             let near = k.saturating_sub(WIDE)..=(k + WIDE).min(bins - 1);
             let sum = |of: &[f32]| of[near.clone()].iter().sum::<f32>();
             let better = sum(&self.better) / (sum(&self.apart) + 1.0);
-            let agreed = sum(&self.agreed) / (sum(&self.expected) + 1e-3);
-            let may = ((agreed - least) / (enough - least)).clamp(0.0, 1.0);
+            let may = agrees(sum(&self.agreed), sum(&self.expected), AGREES);
             self.share[k] = self.most[k] * may * better.clamp(0.0, 1.0);
         }
         self.used = self.share.iter().any(|s| *s > 0.0);
@@ -274,7 +305,7 @@ impl Found {
         self.used = false;
         self.goal.fill(Complex32::default());
         self.way.fill(Complex32::default());
-        self.known = false;
+        (self.known, self.new) = (false, false);
         self.taken = self.pushed / self.every + 1;
         self.link.begins.store(self.taken, Release);
     }
@@ -329,6 +360,7 @@ pub struct Search {
     down: [Lower; 3],
     high: Solver,
     low: Solver,
+    listener: Listener,
     /// The whole way at 48 kHz and at the rate of the sound, and a part of it.
     whole: Fourier,
     full: Fourier,
@@ -355,6 +387,7 @@ impl Search {
                 4.0 * (1_000.0 / hz).min(1.0)
             }),
             low: Solver::new(48_000.0 / LOW as f32, TAPS / LOW, 256, 745, 6, |_| 30.0),
+            listener: Listener::new(),
             whole,
             full: Fourier::new(size * times),
             part: Fourier::new(2 * STEPS * hop),
@@ -409,6 +442,7 @@ impl Search {
             .hear(on, &[0, 1, 2].map(|k| self.down[k].run(&sound[k])));
         self.low.solve((empty / self.times).div_ceil(LOW));
         self.join();
+        self.listener.hear(on, &sound[0], &sound[1]);
         self.hand_over(empty);
         true
     }
@@ -417,6 +451,7 @@ impl Search {
     fn start_at(&mut self, piece: usize) {
         self.high.forget();
         self.low.forget();
+        self.listener.forget();
         self.piece = piece;
     }
 
@@ -470,7 +505,28 @@ impl Search {
                 o[1].store(s.im.to_bits(), Relaxed);
             }
         }
+        let straight = self.straight();
+        self.listener.learn(straight);
+        for (o, f) in self.link.fades[place].iter().zip(self.listener.table()) {
+            o.store(f.to_bits(), Relaxed);
+        }
         self.link.made.store(2 * self.piece + place, Release);
+    }
+
+    /// The power of the beginning of the way at each delay and place of a table of [`Listener`].
+    fn straight(&mut self) -> [[f32; PLACES]; STRAIGHT] {
+        let block = self.part.time.len() / 2;
+        std::array::from_fn(|delay| {
+            // The way begins one step late, and a block of the table is on average two steps older than its end says.
+            let end = delay * block + block * 6 / 4;
+            let from = if delay == 0 { 0 } else { end - block };
+            self.part.time.fill(0.0);
+            self.part.time[..end - from].copy_from_slice(&self.full.time[from..end]);
+            let spectrum = &mut self.spectra[0][..=block];
+            self.part.there(spectrum);
+            let power: Vec<f32> = spectrum[..=256].iter().map(|s| s.norm_sqr()).collect();
+            by_place(&power, 4)
+        })
     }
 }
 

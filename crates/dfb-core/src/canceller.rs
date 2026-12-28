@@ -852,6 +852,9 @@ impl<G: PairGain> Canceller<G> {
             let [mic, sent] = [&self.mic, &self.sent].map(|h| &h[..h.len() - kept.len()]);
             let heard = [&mic[mic.len() - kept.len()..], kept];
             slow.hear((self.off == 0).then_some(heard), sent, kept.len());
+            if let Some(table) = slow.fades() {
+                self.stft.gain_mut().hall_fades(table);
+            }
         }
         // The prediction of the step before against what the network took away
         // of it. Not against the microphone: a voice and its return can cancel
@@ -1015,6 +1018,19 @@ mod tests {
         voice
     }
 
+    /// The loudest part of all that it was told about how the hall fades.
+    struct Told(f32);
+    impl FrameGain for Told {
+        fn gains(&mut self, _: &[f32], _: &mut [f32]) {}
+        fn reset(&mut self) {}
+    }
+    impl PairGain for Told {
+        fn gains_and_shares(&mut self, _: &Heard, _: &mut [f32], _: &mut [f32]) {}
+        fn hall_fades(&mut self, table: &[f32]) {
+            self.0 = table.iter().fold(self.0, |most, part| most.max(*part));
+        }
+    }
+
     /// How far below the return the error of the prediction ends up, dB, when
     /// the network is right about what the voice is. Read in the last quarter.
     /// The rooms follow each other in equal parts of the time.
@@ -1066,7 +1082,7 @@ mod tests {
         /// `beside` is what somebody else does after each step.
         fn learned_beside_db(
             &self,
-            c: &mut Canceller<Unused>,
+            c: &mut Canceller<impl PairGain>,
             voice: &[f32],
             mut beside: impl FnMut(),
         ) -> f32 {
@@ -1145,12 +1161,13 @@ mod tests {
 
     /// The hall with the canceller alone, and with the slow search beside it.
     fn alone_and_with_search(hall: &Hall, hop: usize, voice: &[f32]) -> [f32; 2] {
-        let new = || Canceller::new(16 * hop, hop, Unused);
-        let (mut c, alone) = (new(), hall.learned_db(&mut new(), voice));
+        let alone = hall.learned_db(&mut Canceller::new(16 * hop, hop, Unused), voice);
+        let mut c = Canceller::new(16 * hop, hop, Told(0.0));
         let mut search = c.search();
         let with = hall.learned_beside_db(&mut c, voice, || {
             search.work();
         });
+        assert!(c.stft.gain_mut().0 > 0.0, "and how the hall fades");
         [alone, with]
     }
 
@@ -1197,7 +1214,7 @@ mod tests {
             })
             .collect();
         let hiss = noise(song.len(), 5);
-        let mut c = Canceller::new(1024, 64, Unused);
+        let mut c = Canceller::new(1024, 64, Told(0.0));
         let mut search = c.search();
         let mut late = [0.0; 64];
         let (mut all, mut taken) = (0.0, 0.0);
@@ -1222,6 +1239,7 @@ mod tests {
         let taken = 10.0 * (taken / all).log10();
         println!("of held notes {taken:.1} dB are taken for a return");
         assert!(taken < -30.0, "{taken} dB");
+        assert_eq!(c.stft.gain_mut().0, 0.0, "nor is a hall that fades");
     }
 
     /// The microphone is off during a song and longer, and the search goes on as if that time had not been. What the PA

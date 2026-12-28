@@ -8,6 +8,19 @@ use std::fmt;
 const MAGIC: &[u8; 5] = b"DFNN1";
 /// Power in a band below which nothing is compared, -120 dB.
 const NOTHING: f32 = 1e-12;
+/// What the level that must come back leaves of a band at least, -26 dB.
+const LEAST: f32 = 0.05;
+/// A band with this part of its power left goes out as loud as this power of it: 1 is what takes most of the return,
+/// 0.5 is what leaves the stage as loud as it was. With 1 the stage loses more beside a PA that plays it than it may.
+const GENTLE: f32 = 0.8;
+/// The return is taken to be alone when the microphone is so many times as loud as expected, and that is not below
+/// -90 dB.
+const ALONE: std::ops::Range<f32> = 0.3..3.0;
+const AUDIBLE: f32 = 1e-9;
+/// How much of it stays is remembered from step to step with this share, about 2 s, and judged over so many bands to
+/// each side together.
+const HOLD: f32 = 0.9993;
+const BESIDE: usize = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoadError(String);
@@ -188,6 +201,13 @@ pub struct Network {
     /// Gains, and with two inputs the shares behind them.
     bands: Vec<f32>,
     fading: Fading,
+    /// Whether somebody has said how the hall fades.
+    fades: bool,
+    /// Of each band: what must come back, what the prediction leaves of the microphone, and of a return that was alone
+    /// how much stayed and how much there was.
+    faded: Vec<f32>,
+    left: Vec<f32>,
+    stays: Vec<[f32; 2]>,
 }
 
 impl Network {
@@ -283,6 +303,10 @@ impl Network {
             both: vec![0.0; 2 * n],
             bands: vec![0.0; given],
             fading: Fading::new(&edges),
+            fades: false,
+            faded: vec![0.0; bands],
+            left: vec![0.0; bands],
+            stays: vec![[0.0; 2]; bands],
             edges,
             setup,
         })
@@ -296,12 +320,6 @@ impl Network {
     /// Whether it also hears the return a canceller expects.
     pub fn hears_return(&self) -> bool {
         self.seen.len() > self.setup.bands
-    }
-
-    /// How the hall fades: the part of the power sent to the PA that comes back, one row of [`crate::PLACES`]
-    /// frequencies for each of [`crate::DELAYS`] delays. Until somebody says so nothing is expected by it.
-    pub fn hall_fades(&mut self, table: &[f32]) {
-        self.fading.learn(table);
     }
 
     /// Window and step the network was trained with, at 48 kHz.
@@ -365,12 +383,43 @@ impl Network {
     }
 
     /// The same for the level that must come back by how the hall fades.
-    fn expect(&mut self, sent: &[f32], at: usize) {
+    fn expect(&mut self, at: usize) {
         let [least, most] = self.setup.range_db;
-        let faded = self.fading.hear(means(&self.edges, sent));
-        for (level, k) in faded.iter().zip(at..) {
+        for (level, k) in self.fading.level.iter().zip(at..) {
             let level = (level - self.level).clamp(least, most);
             self.seen[k] = (level - self.mean[k]) * self.scale[k];
+        }
+    }
+
+    /// No band lets more through than what is left without the return that must still be in it.
+    ///
+    /// On a stand most of the return is gone with the prediction, in a lively hand hardly any of it at high tones. How
+    /// much of it stays is learned while the return is alone, when the microphone is about as loud as expected.
+    fn leave_out_the_return(&mut self, heard: &Heard) {
+        let count = self.setup.bands;
+        let (gains, shares) = self.bands.split_at_mut(count);
+        let mic = means(&self.edges, heard.mic);
+        let sizes = (mic.zip(means(&self.edges, heard.back))).zip(means(&self.edges, heard.same));
+        for (k, ((mic, back), same)) in sizes.enumerate() {
+            let share = shares.get(k).copied().unwrap_or(0.0);
+            self.left[k] = (mic - 2.0 * share * same + share * share * back).max(0.0) + NOTHING;
+            self.faded[k] = 10f32.powf(self.fading.level[k] / 10.0);
+            let expected = self.faded[k] + NOTHING;
+            let [stays, all] = &mut self.stays[k];
+            (*stays, *all) = (HOLD * *stays, HOLD * *all);
+            if expected > AUDIBLE && ALONE.contains(&(mic / expected)) {
+                *stays += self.left[k] / expected;
+                *all += mic / expected;
+            }
+        }
+        for (k, gain) in gains.iter_mut().enumerate() {
+            let near = &self.stays[k.saturating_sub(BESIDE)..(k + BESIDE + 1).min(count)];
+            let [stays, all] = near
+                .iter()
+                .fold([1.0, 1.0], |[a, b], [s, t]| [a + s, b + t]);
+            let expected = (stays / all).min(1.0) * self.faded[k] * self.fading.spare(k);
+            let rest = (1.0 - expected / self.left[k]).max(0.0);
+            *gain = gain.min(rest.powf(GENTLE).max(LEAST));
         }
     }
 
@@ -442,12 +491,18 @@ impl FrameGain for Network {
         self.level = self.setup.floor_db;
         self.first.h.fill(0.0);
         self.second.h.fill(0.0);
+        self.stays.fill([0.0; 2]);
     }
 }
 
 impl PairGain for Network {
     fn hears_all(&self) -> bool {
-        self.seen.len() > 2 * self.setup.bands
+        self.fades || self.seen.len() > 2 * self.setup.bands
+    }
+
+    fn hall_fades(&mut self, table: &[f32]) {
+        self.fading.learn(table);
+        self.fades = true;
     }
 
     /// A network with one input trusts no prediction.
@@ -460,10 +515,17 @@ impl PairGain for Network {
         self.start(heard.mic);
         self.look(heard.back, bands);
         if self.hears_all() {
+            self.fading.hear(means(&self.edges, heard.sent));
+        }
+        if self.seen.len() > 2 * bands {
             self.compare(heard, 2 * bands);
-            self.expect(heard.sent, 3 * bands);
+            self.expect(3 * bands);
         }
         self.think();
+        // A network that hears the level itself has learned what to do with it.
+        if self.fades && self.seen.len() <= 2 * bands {
+            self.leave_out_the_return(heard);
+        }
         self.spread_out(0, gains);
         self.spread_out(bands, shares);
     }
@@ -471,7 +533,49 @@ impl PairGain for Network {
 
 #[cfg(test)]
 mod tests {
-    use super::Matrix;
+    use super::*;
+
+    /// Noise that goes to the PA and comes back after 32 ms, 6 dB quieter, and one table that says so and one that
+    /// knows of nothing. What is let through of the return alone and of a voice 20 dB above it, dB, once with a
+    /// prediction that leaves all of the return and once with one that knows it all.
+    #[test]
+    fn no_more_than_what_is_left_without_the_return_goes_through() {
+        let through = |part: f32, exact: bool, louder: f32| {
+            let mut net = Network::load(include_bytes!("../tests/data/pair.dfnn")).unwrap();
+            let n = net.setup.window / 2 + 1;
+            let mut table = vec![0.0; crate::DELAYS * crate::PLACES];
+            table[5 * crate::PLACES..6 * crate::PLACES].fill(part);
+            net.hall_fades(&table);
+            let (mut gains, mut shares) = (vec![0.0; n], vec![0.0; n]);
+            let sent = vec![1e-2; n];
+            let back = vec![2.5e-3; n];
+            let mut mean = 0.0;
+            for step in 0..3_000 {
+                // First the return is alone for a while.
+                let voice = if step < 2_000 { 1.0 } else { louder };
+                let mic: Vec<f32> = back.iter().map(|b| b * voice).collect();
+                let known = if exact { &back } else { &table[..1].repeat(n) };
+                let heard = Heard {
+                    mic: &mic,
+                    back: known,
+                    same: known,
+                    sent: &sent,
+                };
+                net.gains_and_shares(&heard, &mut gains, &mut shares);
+                // The network of the tests was never trained; all that counts is what the rule leaves of its answer.
+                net.bands[..net.setup.bands].fill(1.0);
+                net.leave_out_the_return(&heard);
+                mean = net.bands[..net.setup.bands].iter().sum::<f32>() / net.setup.bands as f32;
+            }
+            20.0 * mean.log10()
+        };
+        assert!(
+            through(0.0, false, 1.0) > -0.1,
+            "nothing is known of a hall"
+        );
+        assert!(through(0.25, false, 1.0) < -25.0, "the return alone");
+        assert!(through(0.25, false, 100.0) > -0.2, "a voice far above it");
+    }
 
     /// Rounding a weight moves it by half a step of its column at most, for
     /// any number of inputs and also with a column of zeros.

@@ -31,6 +31,9 @@ pub trait PairGain: FrameGain {
     fn hears_all(&self) -> bool {
         false
     }
+    /// How the hall fades: the part of the power sent to the PA that comes back, one row of [`crate::PLACES`]
+    /// frequencies for each of [`crate::DELAYS`] delays. Until somebody says so nothing is expected by it.
+    fn hall_fades(&mut self, _table: &[f32]) {}
     /// `share` (0 to 1) is the part of the prediction that is subtracted.
     fn gains_and_shares(&mut self, heard: &Heard, gains: &mut [f32], shares: &mut [f32]);
 }
@@ -54,7 +57,7 @@ pub(crate) fn is_sound(v: f32) -> bool {
 }
 
 /// The last window of one signal and its spectrum.
-struct Ear {
+pub(crate) struct Ear {
     forward: Arc<dyn RealToComplex<f32>>,
     analysis: Vec<f32>,
     /// `2 / sum(window)`: turns a bin's size into the level of a tone.
@@ -62,12 +65,12 @@ struct Ear {
     input: Vec<f32>,
     time: Vec<f32>,
     spectrum: Vec<Complex32>,
-    power: Vec<f32>,
+    pub(crate) power: Vec<f32>,
     scratch: Vec<Complex32>,
 }
 
 impl Ear {
-    fn new(forward: Arc<dyn RealToComplex<f32>>, n_fft: usize, hop: usize) -> Self {
+    pub(crate) fn new(forward: Arc<dyn RealToComplex<f32>>, n_fft: usize, hop: usize) -> Self {
         let analysis = analysis_window(n_fft, hop);
         Self {
             level: 2.0 / analysis.iter().sum::<f32>(),
@@ -83,7 +86,7 @@ impl Ear {
 
     /// Takes the newest step. Says no when it held something that is no sound;
     /// that counts as zero.
-    fn hear(&mut self, block: &[f32]) -> bool {
+    pub(crate) fn hear(&mut self, block: &[f32]) -> bool {
         let (n, hop) = (self.input.len(), block.len());
         self.input.copy_within(hop.., 0);
         let mut good = true;
@@ -233,6 +236,10 @@ impl<G: FrameGain> Stft<G> {
 
     pub fn gain(&self) -> &G {
         &self.gain
+    }
+
+    pub(crate) fn gain_mut(&mut self) -> &mut G {
+        &mut self.gain
     }
 }
 
