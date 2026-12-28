@@ -584,6 +584,47 @@ mod tests {
         assert!(through(0.25, true, 4.0) > -0.2, "the return is foretold");
     }
 
+    /// The table of a hall knows only the mean of neighbours, and one frequency comes back 10 dB louder than that. What
+    /// goes through there when the return is alone, dB, at first and after 10 s, and beside it for a voice far above.
+    #[test]
+    fn a_tone_that_the_hall_answers_louder_is_learned() {
+        let mut net = Network::load(include_bytes!("../tests/data/pair.dfnn")).unwrap();
+        let n = net.setup.window / 2 + 1;
+        let mut table = vec![0.0; crate::DELAYS * crate::PLACES];
+        table[5 * crate::PLACES..6 * crate::PLACES].fill(0.25);
+        net.hall_fades(&table);
+        let loud = net.edges.partition_point(|e| *e <= 100) - 1;
+        let mut back = vec![2.5e-3; n];
+        back[net.edges[loud]..net.edges[loud + 1]].fill(2.5e-2);
+        let (sent, nothing) = (vec![1e-2; n], vec![0.0; n]);
+        let (mut gains, mut shares) = (vec![0.0; n], vec![0.0; n]);
+        let mut through = |voice: f32, steps: usize| {
+            let mic: Vec<f32> = back.iter().map(|b| b * voice).collect();
+            let heard = Heard {
+                mic: &mic,
+                back: &nothing,
+                same: &nothing,
+                sent: &sent,
+            };
+            for _ in 0..steps {
+                let stays = net.stays.clone();
+                net.gains_and_shares(&heard, &mut gains, &mut shares);
+                net.stays = stays;
+                net.bands.fill(1.0);
+                net.leave_out_the_return(&heard);
+            }
+            [loud, loud + 2].map(|k| 20.0 * net.bands[k].log10())
+        };
+        let [first, _] = through(1.0, 40);
+        let [then, _] = through(1.0, 7_500);
+        assert!(
+            then < -20.0,
+            "{then} dB of the tone goes through, {first} at first"
+        );
+        let [_, beside] = through(100.0, 1);
+        assert!(beside > -0.5, "{beside} dB of a voice beside it");
+    }
+
     /// After a break in the sound nothing of before it is still on its way.
     #[test]
     fn no_return_is_expected_of_what_was_sent_before_a_break() {
