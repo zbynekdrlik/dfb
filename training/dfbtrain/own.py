@@ -1,8 +1,7 @@
 """Recordings of an own microphone and hall, for `dfbtrain.train --own <folder>`.
 
-They stay in one folder that nobody else can read, apart from the public ones: it is copied to the
-computer that trains, and deleted there when the training is over. Neither the folder nor the weights
-that learned from it go into this repository.
+They stay in one folder that nobody else can read, apart from the public ones, on our own computers: see the
+rules in `AGENTS.md`. Neither the folder nor the weights that learned from it go into this repository.
 """
 
 import argparse

@@ -288,7 +288,8 @@ class Material:
         """`own`: a folder from `dfbtrain.own`, whose rooms come as often as their number says."""
         self.rng = np.random.default_rng(seed)
         self.behind = Behind(stage, device, seed)
-        self.sways = torch.Generator(device).manual_seed(seed)
+        # Not the dice of `behind`, else everything there hangs on how far the hand moves.
+        self.sways = torch.Generator(device).manual_seed(seed + 1_000_003)
         self.device = device
         self.people = {
             kind: [np.load(p, mmap_mode="r") for p in sorted(Path(voices).glob(f"{kind}_*.npy"))]

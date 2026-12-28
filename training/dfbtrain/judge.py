@@ -2,8 +2,8 @@
 before more whistles beside the words than in today's channel. Speech and singing apart.
 
 It leads a training, whose own loss can fall while this gets worse. It is quicker than `clean` of the
-benchmark and not the same: four seconds, no cuts, halls of both kinds. What a network reaches, the
-benchmark says.
+benchmark and not the same: four seconds, no cuts, no slow search, halls of both kinds. What a network
+reaches, the benchmark says. Until 28.12.2026 the microphone stood still here, so older numbers are higher.
 
     uv run python -m dfbtrain.judge <weights>...
 """
@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from dfbtrain import export, fading, loop, mix
+from dfbtrain import export, fading, hand, loop, mix
 from dfbtrain import features as F
 from dfbtrain.swell import swell_db
 
@@ -25,6 +25,8 @@ from dfbtrain.swell import swell_db
 WORKING = -6.0
 GAINS = (-3.0, 0.0, 3.0, 6.0, 9.0, 12.0)
 LEVELS_DB = (-50.0, -44.0, -38.0)
+#: How far the hand moves that holds every microphone, as `--hand 3` of the benchmark: like the one in our hall.
+HAND_CM = 3.0
 #: Rows whose spectra are held at once.
 ROWS = 16
 
@@ -89,6 +91,8 @@ def clean(net, material, cases=24, before=2, seed=1):
     halls = torch.tensor(np.stack([material.rooms[k] for k in chosen]), device=device)
     delay = torch.tensor(rng.integers(192, 1200, n), device=device)
     level = torch.tensor([20 * math.log10(x.std()) for x in rounds[-1]], dtype=torch.float32, device=device)
+    dice = torch.Generator(device).manual_seed(seed + 1_000_003)
+    sways = hand.path(torch.full((n,), HAND_CM, device=device), rounds[-1].shape[1] // F.HOP, dice)
 
     def setting(gains, level):
         """Every case at every gain, with gate and compressor set for voices of this `level`."""
@@ -101,6 +105,7 @@ def clean(net, material, cases=24, before=2, seed=1):
             walk=still,
             channel_db=level.repeat(times),
             shift=still,
+            hand=sways.repeat(times, 1, 1),
         )
 
     voice = torch.tensor(rounds[-1], device=device)

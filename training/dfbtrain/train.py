@@ -497,7 +497,9 @@ def main(argv=None):
             if halls:
                 # One after the other: the second look begins with what the first one has learned.
                 checked = (one for name, b in held.items() for one in in_known_halls(name, b))
-            with torch.no_grad():
+            # The same dice every time, and the training goes on with its own.
+            with torch.no_grad(), torch.random.fork_rng():
+                torch.manual_seed(1)
                 for name, b, again in checked:
                     mic, back, faded = heard(b, kinds[name], steady, again)
                     signals = (mic, b.source, back, *([faded] if net.inputs > 2 else []), kept_by_ear(b, mic))
