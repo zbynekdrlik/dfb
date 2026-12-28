@@ -706,4 +706,40 @@ mod tests {
             }
         }
     }
+
+    /// The multiplication is most of a step, and a host at 96 kHz gives a step 1.33 ms for everything. Turning one
+    /// weight after the other into a number took 0.37 ms for a step in the hall, and a third more in a bad minute.
+    #[test]
+    fn two_weights_are_multiplied_at_once() {
+        let (out, input) = (1536, 512);
+        let rows: Vec<f32> = (0..out * input).map(|k| (k as f32 * 0.7).sin()).collect();
+        let x: Vec<f32> = (0..input).map(|k| (k as f32 * 1.3).cos()).collect();
+        let weights: Vec<i8> = rows.iter().map(|w| (w * 127.0) as i8).collect();
+        let one_by_one = |y: &mut [f32]| {
+            for (columns, x) in weights.chunks_exact(8 * out).zip(x.as_chunks::<8>().0) {
+                let column: [&[i8]; 8] = std::array::from_fn(|i| &columns[i * out..][..out]);
+                for (o, y) in y.iter_mut().enumerate() {
+                    for (w, x) in column.iter().zip(x) {
+                        *y = f32::from(w[o]).mul_add(*x, *y);
+                    }
+                }
+            }
+        };
+        let mut matrix = Matrix::new(&rows, out, input);
+        // The least of many, for other programs run as well.
+        let least = |run: &mut dyn FnMut(&mut [f32])| {
+            let mut y = vec![0.0; out];
+            let took = (0..500).map(|_| {
+                let start = std::time::Instant::now();
+                run(std::hint::black_box(&mut y));
+                start.elapsed()
+            });
+            took.min().unwrap().as_secs_f32()
+        };
+        let (new, old) = (
+            least(&mut |y| matrix.add(&x, y)),
+            least(&mut |y| one_by_one(y)),
+        );
+        assert!(new < 0.7 * old, "{:.2} of the time", new / old);
+    }
 }
