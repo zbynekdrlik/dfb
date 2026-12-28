@@ -21,6 +21,11 @@ const AUDIBLE: f32 = 1e-9;
 /// each side together.
 const HOLD: f32 = 0.9993;
 const BESIDE: usize = 3;
+/// How much louder than its neighbours a band comes back is remembered for about 4 s and judged against so many bands
+/// to each side. It begins with this much of "as loud as they are".
+const REMEMBERS: f32 = 0.9997;
+const NEIGHBOURS: usize = 4;
+const ALIKE: f32 = 2.0;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoadError(String);
@@ -208,6 +213,10 @@ pub struct Network {
     faded: Vec<f32>,
     left: Vec<f32>,
     stays: Vec<[f32; 2]>,
+    /// What each band heard in this step, and which part of what it and its neighbours heard was its own while the
+    /// return was alone, beside the part the table gives it.
+    heard: Vec<f32>,
+    answers: Vec<[f32; 2]>,
 }
 
 impl Network {
@@ -308,6 +317,8 @@ impl Network {
             faded: vec![0.0; bands],
             left: vec![0.0; bands],
             stays: vec![[0.0; 2]; bands],
+            heard: vec![0.0; bands],
+            answers: vec![[0.0; 2]; bands],
             edges,
             setup,
         })
@@ -395,7 +406,9 @@ impl Network {
     /// No band lets more through than what is left without the return that must still be in it.
     ///
     /// On a stand most of the return is gone with the prediction, in a lively hand hardly any of it at high tones. How
-    /// much of it stays is learned while the return is alone, when the microphone is about as loud as expected.
+    /// much of it stays is learned while the return is alone, when the microphone is about as loud as expected. So is
+    /// how much louder than its neighbours a band comes back: the table knows only their mean, and what whistles is the
+    /// one tone that the hall answers louder.
     fn leave_out_the_return(&mut self, heard: &Heard) {
         let count = self.setup.bands;
         let (gains, shares) = self.bands.split_at_mut(count);
@@ -404,6 +417,7 @@ impl Network {
         for (k, ((mic, back), same)) in sizes.enumerate() {
             let share = shares.get(k).copied().unwrap_or(0.0);
             self.left[k] = (mic - 2.0 * share * same + share * share * back).max(0.0) + NOTHING;
+            self.heard[k] = mic;
             self.faded[k] = 10f32.powf(self.fading.level[k] / 10.0);
             let expected = self.faded[k] + NOTHING;
             let [stays, all] = &mut self.stays[k];
@@ -413,12 +427,25 @@ impl Network {
                 *all += mic / expected;
             }
         }
+        for k in 0..count {
+            let near = k.saturating_sub(NEIGHBOURS)..(k + NEIGHBOURS + 1).min(count);
+            let all: f32 = self.heard[near.clone()].iter().sum();
+            let expected = self.faded[near.clone()].iter().sum::<f32>() + NOTHING;
+            let [own, table] = &mut self.answers[k];
+            (*own, *table) = (REMEMBERS * *own, REMEMBERS * *table);
+            if expected > AUDIBLE * near.len() as f32 && ALONE.contains(&(all / expected)) {
+                *own += self.heard[k] / expected;
+                *table += self.faded[k] / expected;
+            }
+        }
         for (k, gain) in gains.iter_mut().enumerate() {
             let near = &self.stays[k.saturating_sub(BESIDE)..(k + BESIDE + 1).min(count)];
             let [stays, all] = near
                 .iter()
                 .fold([1.0, 1.0], |[a, b], [s, t]| [a + s, b + t]);
-            let expected = (stays / all).min(1.0) * self.faded[k] * self.fading.spare(k);
+            let [own, table] = self.answers[k];
+            let spare = self.fading.spare(k, (own + ALIKE) / (table + ALIKE));
+            let expected = (stays / all).min(1.0) * self.faded[k] * spare;
             let rest = (1.0 - expected / self.left[k]).max(0.0);
             *gain = gain.min(rest.powf(GENTLE).max(LEAST));
         }
@@ -493,6 +520,7 @@ impl FrameGain for Network {
         self.first.h.fill(0.0);
         self.second.h.fill(0.0);
         self.stays.fill([0.0; 2]);
+        self.answers.fill([0.0; 2]);
         self.fading.reset();
     }
 }

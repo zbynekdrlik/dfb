@@ -83,11 +83,13 @@ impl Fading {
     }
 
     /// How many times the expected level to take from a band to be on the safe side. In a hand the return of the high
-    /// tones swings around it. The low ones hardly do, and there the voice is.
-    pub(crate) fn spare(&self, band: usize) -> f32 {
+    /// tones swings around it, and single ones come back `louder` times as loud as their neighbours. The low ones hardly
+    /// swing, and there the voice is.
+    pub(crate) fn spare(&self, band: usize, louder: f32) -> f32 {
         let (place, share) = self.at[band];
         let high = (place as f32 + share - SWINGS[0]) / (SWINGS[1] - SWINGS[0]);
-        1.0 + (SPARE - 1.0) * high.clamp(0.0, 1.0)
+        let of = |times: f32| 1.0 + (times - 1.0) * high.clamp(0.0, 1.0);
+        (of(SPARE) * of(louder)).clamp(1.0, MOST)
     }
 
     /// Takes the power of each band in the newest step that was sent. After that `level` is what must come back in this
@@ -127,9 +129,10 @@ impl Fading {
     }
 }
 
-/// How many times the level that is expected may come back at high tones, and from where to where in the places these
-/// begin, 1 to 2 kHz.
-const SPARE: f32 = 2.3;
+/// How many times the level that is expected may come back at high tones, how many times at most where the hall answers
+/// a tone louder than its neighbours, and from where to where in the places the high ones begin, 1 to 2 kHz.
+const SPARE: f32 = 1.9;
+const MOST: f32 = 20.0;
 const SWINGS: [f32; 2] = [2.7, 5.3];
 /// So many blocks are remembered to learn from, 12 s, and one of `SPARSE` is looked at: neighbours hear nearly the same.
 const MEMORY: usize = 2_250;
