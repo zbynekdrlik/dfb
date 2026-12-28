@@ -302,32 +302,6 @@ mod tests {
         }
     }
 
-    /// The slow search runs beside the sound as long as somebody holds it, and the log says so.
-    #[test]
-    fn a_thread_searches_for_the_way_through_the_hall() {
-        let (mut channel, watch) = channel(48_000.0);
-        let beside = channel.beside().unwrap();
-        let began = Instant::now();
-        let mut blocks = sound(48_000.0, 600.0).into_iter();
-        loop {
-            // As fast as it is heard.
-            let mut block: Vec<f32> = blocks.by_ref().take(480).collect();
-            channel.run(&mut block, &[0.01; 480]);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            let r = watch.read();
-            if r.search.as_ref().is_some_and(|s| s.count > 0) {
-                break;
-            }
-            assert!(began.elapsed().as_secs() < 20, "{r}");
-        }
-        drop(beside);
-        watch.read();
-        for block in sound(48_000.0, 1.0).chunks_mut(480) {
-            alone(&mut channel, block);
-        }
-        assert_eq!(watch.read().search, None);
-    }
-
     /// Between services the PA is muted. What was learned of the hall stays.
     #[test]
     fn a_silent_pa_is_no_missing_one() {

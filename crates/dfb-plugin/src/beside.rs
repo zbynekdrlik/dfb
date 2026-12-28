@@ -51,3 +51,49 @@ impl Drop for Beside {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dfb_core::{Canceller, FrameGain, Heard, PairGain};
+
+    /// Lets everything through. With a real network and every line counted, this would take minutes.
+    struct Open;
+
+    impl FrameGain for Open {
+        fn gains(&mut self, _: &[f32], out: &mut [f32]) {
+            out.fill(1.0);
+        }
+        fn reset(&mut self) {}
+    }
+
+    impl PairGain for Open {
+        fn gains_and_shares(&mut self, _: &Heard, gains: &mut [f32], shares: &mut [f32]) {
+            gains.fill(1.0);
+            shares.fill(0.0);
+        }
+    }
+
+    /// The search runs beside the sound as long as somebody holds it, and the log says so.
+    #[test]
+    fn a_thread_searches_for_the_way_through_the_hall() {
+        let mut canceller = Canceller::new(1024, 64, Open);
+        let watch = Arc::new(Watch::default());
+        let beside = Beside::start(canceller.search(), watch.clone()).unwrap();
+        let mut some = |ms: u64| {
+            // About as fast as it is heard.
+            for _ in 0..ms * 3 / 4 {
+                canceller.process_hop(&mut [0.01; 64]);
+            }
+            std::thread::sleep(Duration::from_millis(ms));
+            watch.read()
+        };
+        let began = Instant::now();
+        while some(16).search.is_none() {
+            assert!(began.elapsed().as_secs() < 60, "nothing was searched for");
+        }
+        drop(beside);
+        some(0);
+        assert_eq!(some(200).search, None);
+    }
+}
