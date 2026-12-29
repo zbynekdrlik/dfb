@@ -104,10 +104,10 @@ def collect(raw, out):
     return {hall: len(rows) for hall, rows in halls.items()}
 
 
-def make_room(rng, *places, front=False):
+def make_room(rng, *places, front=False, colour=rooms.pa_colour):
     """The responses of a bank from measured ones, in the order a performer would pass them. The first
-    place in `front` of a loudspeaker says how close it is for all of them."""
-    pa = rooms.pa_colour(rng)
+    place in `front` of a loudspeaker says how close it is for all of them. `colour` makes that of the PA."""
+    pa = colour(rng)
     behind = 10 ** (-rng.uniform(0, 15) / 20)
     faster = np.exp(-np.arange(TAPS) / RATE * rng.uniform(0, 4))
     late = int(rng.uniform(0.003, 0.03) * RATE)

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 import torch
+from scipy import signal
 from test_mix import make_stage
 
 from dfbtrain import features as F
@@ -57,6 +58,24 @@ def test_takes_of_an_earlier_time_do_not_stay_among_the_new_ones(recorded):
     # Somebody may have taken a voice out because it must not be learned from.
     with pytest.raises(FileExistsError):
         own.prepare(recorded / "clips", recorded / "hall.dfir", recorded / "own", count=1, seed=1)
+
+
+def test_the_equaliser_of_the_channel_is_a_part_of_the_hall(recorded, tmp_path):
+    """Between the module and the PA the channel makes the high tones louder, so they come back louder: that is what
+    the hall whistles at, and a sweep that began behind the channel does not hold it."""
+    channel = signal.firwin2(511, [0, 4000, 6000, 24_000], [1, 1, 4, 4], fs=F.RATE)
+    np.save(tmp_path / "channel.npy", channel)
+    own.prepare(recorded / "clips", recorded / "hall.dfir", tmp_path / "own", 24, 1, tmp_path / "channel.npy")
+
+    def high_db(bank):
+        level = np.abs(np.fft.rfft(np.asarray(rooms.read_bank(bank))[:, 0], 1 << 15)) ** 2
+        hz = np.fft.rfftfreq(1 << 15, 1 / F.RATE)
+        high, low = level[:, (hz > 7000) & (hz < 14_000)].sum(1), level[:, (hz > 500) & (hz < 3000)].sum(1)
+        return np.median(10 * np.log10(high / low))
+
+    assert high_db(tmp_path / "own" / "rooms.dfir") == pytest.approx(
+        high_db(recorded / "hall.dfir") + 12, abs=2
+    )
 
 
 @pytest.mark.parametrize("name", ["voice_000.npy", "rooms.dfir", "last.dfnn"])

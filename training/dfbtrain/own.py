@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from scipy import signal
 
 from dfbtrain import measured, rooms
 from dfbtrain.mix import SAMPLES
@@ -17,10 +18,14 @@ from dfbtrain.mix import SAMPLES
 MARK = "recordings of an own microphone and hall, NOT TO BE PUBLISHED"
 
 
-def prepare(clips, hall, folder, count, seed):
+def prepare(clips, hall, folder, count, seed, channel=None):
     """`clips`: a folder of dry takes. `hall`: a bank of the places measured in the hall, each with its
     neighbour. The rooms made from them differ as the public ones do, for the network shall learn the hall
-    and not a handful of its points."""
+    and not a handful of its points.
+
+    `channel`: a file of numpy with the impulse response of the channel between the module and what the PA plays, its
+    equaliser above all. The loop goes through it as well, and where it lifts a tone the hall whistles first. With it
+    the colour is known, so it only differs a little."""
     if folder.exists() and any(folder.iterdir()):
         # A take that was left out on purpose would stay in it and be learned from.
         raise FileExistsError(f"{folder} is not empty")
@@ -39,11 +44,14 @@ def prepare(clips, hall, folder, count, seed):
 
     rng = np.random.default_rng(seed)
     places = rooms.read_bank(hall)
+    through = np.ones(1) if channel is None else np.load(channel)
+    colour = rooms.pa_colour if channel is None else rooms.slight_colour
 
     def one():
-        here, there = rng.permutation(places[rng.integers(len(places))])
         # Every measurement begins with the straight sound, however long it was on its way.
-        return measured.make_room(rng, measured.trim(here), measured.trim(there), front=True)
+        pair = [measured.trim(place) for place in rng.permutation(places[rng.integers(len(places))])]
+        pair = [signal.fftconvolve(place, through)[: rooms.TAPS] for place in pair]
+        return measured.make_room(rng, *pair, front=True, colour=colour)
 
     rooms.write_bank(folder / "rooms.dfir", (one() for _ in range(count)), count)
 
@@ -53,7 +61,10 @@ if __name__ == "__main__":
     ap.add_argument("folder", type=Path)
     ap.add_argument("--clips", type=Path, required=True)
     ap.add_argument("--hall", type=Path, required=True)
+    ap.add_argument(
+        "--channel", type=Path, help="what the channel behind the module does, a response in a .npy"
+    )
     ap.add_argument("--count", type=int, default=1000, help="rooms; their number is their share of the loops")
     ap.add_argument("--seed", type=int, default=41)
     args = ap.parse_args()
-    prepare(args.clips, args.hall, args.folder, args.count, args.seed)
+    prepare(args.clips, args.hall, args.folder, args.count, args.seed, args.channel)

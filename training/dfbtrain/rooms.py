@@ -48,20 +48,31 @@ def _tail(rng, rt60):
     return out
 
 
-def pa_colour(rng):
-    """The colour of the PA: its band limits and a few broad peaks and dips."""
-    sos = [
-        signal.butter(4, rng.uniform(60, 120), "high", fs=RATE, output="sos"),
-        signal.butter(2, rng.uniform(10_000, 18_000), "low", fs=RATE, output="sos"),
-    ]
-    for _ in range(rng.integers(3, 7)):
+def _peaks(rng, count, lowest, highest):
+    """Broad peaks and dips of so many dB."""
+    sos = []
+    for _ in range(count):
         w = 2 * np.pi * np.exp(rng.uniform(np.log(120), np.log(8000))) / RATE
-        a = 10 ** (rng.uniform(-8, 6) / 40)
+        a = 10 ** (rng.uniform(lowest, highest) / 40)
         alpha = np.sin(w) / (2 * rng.uniform(0.7, 4))
         c = -2 * np.cos(w)
         sos.append(np.array([[1 + alpha * a, c, 1 - alpha * a, 1 + alpha / a, c, 1 - alpha / a]]))
         sos[-1] /= sos[-1][0, 3]
-    return np.concatenate(sos)
+    return sos
+
+
+def pa_colour(rng):
+    """The colour of the PA: its band limits and a few broad peaks and dips."""
+    limits = [
+        signal.butter(4, rng.uniform(60, 120), "high", fs=RATE, output="sos"),
+        signal.butter(2, rng.uniform(10_000, 18_000), "low", fs=RATE, output="sos"),
+    ]
+    return np.concatenate(limits + _peaks(rng, rng.integers(3, 7), -8, 6))
+
+
+def slight_colour(rng):
+    """What another day changes in a PA and a channel that are known: a few broad peaks and dips of up to 3 dB."""
+    return np.concatenate(_peaks(rng, 3, -3, 3))
 
 
 def make_room(rng):
