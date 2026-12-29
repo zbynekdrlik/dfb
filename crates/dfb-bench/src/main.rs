@@ -431,6 +431,11 @@ fn for_case(
     })
 }
 
+/// Each recording is played in so many halls, counted from its own number. Some halls take more of everything, and with
+/// one hall for each the middle of ten was 0.5 dB or 4.6, by who met whom. Never 0: the folder of the voices may be the
+/// one of the recordings.
+const HALLS_FURTHER: [usize; 4] = [1, 2, 4, 6];
+
 /// Prints what each recording loses that comes from the stage and by the PA, the middle of all and the most.
 fn harm_beside_the_pa(
     cases: &[Case],
@@ -443,11 +448,13 @@ fn harm_beside_the_pa(
         return Err("no rooms or no voices".into());
     }
     let recordings = read_clips(folder)?;
-    let all: Vec<Lost> = (recordings.par_iter().enumerate())
-        .map(|(k, sound)| {
-            // The next voice, in case both folders are the same.
-            let case = &cases[(k + 1) % cases.len()];
-            lost_from_stage(case, sound, make(case).as_mut(), delay)
+    let pairs: Vec<(usize, usize)> = (0..recordings.len())
+        .flat_map(|k| HALLS_FURTHER.map(|further| (k, (k + further) % cases.len())))
+        .collect();
+    let all: Vec<Lost> = (pairs.par_iter())
+        .map(|&(k, hall)| {
+            let case = &cases[hall];
+            lost_from_stage(case, &recordings[k], make(case).as_mut(), delay)
         })
         .collect();
     let line = |l: &Lost| {
@@ -456,10 +463,11 @@ fn harm_beside_the_pa(
             l.under_the_voice_db, l.in_the_pause_db
         )
     };
-    for (file, lost) in wav_files(folder)?.iter().zip(&all) {
+    let files = wav_files(folder)?;
+    for ((k, hall), lost) in pairs.iter().zip(&all) {
         println!(
-            "{}: {}",
-            file.file_stem().unwrap_or_default().display(),
+            "{} in hall {hall}: {}",
+            files[*k].file_stem().unwrap_or_default().display(),
             line(lost)
         );
     }

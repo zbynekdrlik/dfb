@@ -26,18 +26,18 @@ const LOUD_DB: f32 = -10.0;
 const BEFORE: usize = 16 * RATE as usize;
 const PAUSE: usize = 10 * RATE as usize;
 
-/// What the module reaches: 3.0 and 4.3 dB, the middle of ten pieces of music in ten halls with the microphone in
-/// front of the loudspeaker (26.12.2026, `models/voice.dfnn` without the feed; single ones lose up to 5 and 10 dB).
+/// What the module reaches: 4.2 and 6.1 dB, the middle of ten pieces of music, each in four halls with the microphone in
+/// front of the loudspeaker (29.12.2026, `models/voice.dfnn` without the feed; single ones lose up to 7 and 12 dB).
 /// This is no wish and no limit of the ear: that stays at half a decibel for the voice and one for the pauses, as in
 /// [`crate::quality::Harm::is_small`]. Whoever makes it better sets it lower.
 pub const REACHED: Lost = Lost {
-    under_the_voice_db: 3.1,
-    in_the_pause_db: 4.4,
+    under_the_voice_db: 4.3,
+    in_the_pause_db: 6.2,
 };
-/// The same with the feed: 4.4 and 5.6 dB, single ones up to 10 and 12 dB.
+/// The same with the feed: 6.0 and 7.8 dB, single ones up to 11 and 14 dB.
 pub const REACHED_WITH_FEED: Lost = Lost {
-    under_the_voice_db: 4.5,
-    in_the_pause_db: 5.7,
+    under_the_voice_db: 6.1,
+    in_the_pause_db: 7.9,
 };
 
 impl Lost {

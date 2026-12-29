@@ -53,8 +53,9 @@ uv run python -m dfbtrain.judge <weights>  # rough, on the card of dev2, only to
 # `harm` must pass before any gain counts
 cargo run --release -p dfb-bench -- harm --processor net:<weights> ~/data/dfb/own
 #   and the same with ~/data/dfb/bench/stage-valid
-# and with a PA that plays the stage too: the module then takes 3 dB of what comes straight from the stage under the
-#   voice and 4 in the pause. It must not become more; the limits above stay what is wanted
+# and with a PA that plays the stage too: the module then takes 4 dB of what comes straight from the stage under the
+#   voice and 6 in the pause. It must not become more; the limits above stay what is wanted. Read `the most` as well:
+#   a middle of 0.5 dB stood there beside pieces that lost 12
 cargo run --release -p dfb-bench -- harm --processor live:<weights> ~/data/dfb/bench/band \
   --rooms ~/data/dfb/rooms/front-valid.dfir --voices ~/data/dfb/bench/valid-speakers   # and `--feed`, with limits of its own
 ```
