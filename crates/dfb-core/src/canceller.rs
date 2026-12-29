@@ -1309,7 +1309,10 @@ mod tests {
         let quiet: Vec<f32> = noise(6 * 48_000, 7).iter().map(|x| 1e-4 * x).collect();
         // So that nothing rings when all of it is sent again.
         let room: Vec<f32> = room().iter().map(|r| 0.2 * r).collect();
-        let music = music(quiet.len());
+        // With a beat. While all stays as loud as it is nobody can tell how a hall fades.
+        let music: Vec<f32> = (music(quiet.len()).iter().enumerate())
+            .map(|(n, m)| if n / 9_600 % 2 == 0 { *m } else { 0.01 * m })
+            .collect();
         let hall = Hall {
             rooms: &[&room],
             music: &music,
