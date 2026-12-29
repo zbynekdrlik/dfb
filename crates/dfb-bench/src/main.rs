@@ -593,6 +593,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                     curve(&swells)
                 );
             }
+            let louder = |c: &Clean, b: &Beside| b.hall_db - c.today.hall_db;
+            for (k, c) in all.iter().enumerate() {
+                let with: Vec<f32> = c.with.iter().map(|b| louder(c, b)).collect();
+                println!(
+                    "{k:3} voice in the hall against today, with it at {}",
+                    curve(&with)
+                );
+            }
             for (k, c) in all.iter().enumerate() {
                 let of = |b: &Beside| format!("{:.0} dB at {:.0} Hz", b.whistle.db, b.whistle.hz);
                 let with: Vec<String> = c.with.iter().map(of).collect();
@@ -649,6 +657,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
             let loudest = |of: &dyn Fn(&Clean) -> f32| quantile(all.iter().map(of), 0.9);
+            let with: Vec<f32> = (0..LOUDER_DB.len())
+                .map(|k| middle(&|c| louder(c, &c.with[k])))
+                .collect();
+            println!(
+                "voice in the hall against today: with it at {}",
+                curve(&with)
+            );
             println!(
                 "a tone that stands for 0.25 s, against what hides it, worst tenth: {:.1} dB today, with it at {}",
                 loudest(&|c| c.today.whistle.db),

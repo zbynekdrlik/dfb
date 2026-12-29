@@ -429,9 +429,10 @@ impl<'a> Trial<'a> {
     }
 
     fn beside(&mut self, gain_db: f32, delay: usize) -> Beside {
-        let (_, clean) = self.pass(gain_db, false, &Event::Nothing);
+        let (run, clean) = self.pass(gain_db, false, &Event::Nothing);
         let beside = self.stands_out(&clean, delay);
         Beside {
+            hall_db: self.voice_in(&run.speaker, delay),
             swell_db: beside.swell_db(),
             whistle: beside.whistle(),
             // Other sound hangs behind the words too, and is meant to.
@@ -519,6 +520,9 @@ pub fn hall_hears(case: &Case, before: &[f32], gain_db: f32, p: &mut dyn Process
 /// words, and what hangs behind them ([`hangs_db`]).
 #[derive(Clone, Debug)]
 pub struct Beside {
+    /// How loud the hall hears the voice, against the voice at the microphone. A processing that takes much of the
+    /// voice whistles less at the same gain, so two of them are compared at the same of this.
+    pub hall_db: f32,
     pub swell_db: f32,
     /// The loudest tone that stands beside the voice for a quarter of a second, see [`StandsOut::whistle`].
     pub whistle: Whistle,
@@ -781,6 +785,21 @@ mod tests {
                 assert!(s.clean_db.abs() <= 0.5, "{down} dB: {s:?}");
             }
         }
+    }
+
+    /// The gain says nothing about how loud a voice is that the processing turned down.
+    #[test]
+    fn how_loud_the_hall_hears_the_voice_is_known_at_every_gain() {
+        in_case(1, |case| {
+            let clean = |size| clean(case, &[], &mut Quieter(size), 0);
+            let (same, down) = (clean(1.0), clean(0.5));
+            let today = same.today.hall_db;
+            for ((same, down), louder) in same.with.iter().zip(&down.with).zip(LOUDER_DB).take(3) {
+                let (up, less) = (same.hall_db - today, down.hall_db - today);
+                assert!((up - louder).abs() < 0.7, "{up} at {louder}");
+                assert!((less - louder + 6.0).abs() < 0.7, "{less} at {louder}");
+            }
+        });
     }
 
     /// Half of what comes back taken away is 6 dB more loudness, no more.
