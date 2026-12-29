@@ -1122,6 +1122,8 @@ mod tests {
         feed: bool,
         /// So much of the voice the network takes away too, by mistake.
         mistake: f32,
+        /// The network takes nothing away at all.
+        keeps: bool,
     }
 
     impl Hall<'_> {
@@ -1188,8 +1190,9 @@ mod tests {
                 push(&mut c.sent, if self.feed { &out } else { &late });
                 // It does not touch a return that nobody can hear.
                 let unheard = power(&ret) < 1e-4 * power(v);
-                late.copy_from_slice(if unheard || off { &mic } else { v });
-                if !unheard && !off {
+                let kept = unheard || off || self.keeps;
+                late.copy_from_slice(if kept { &mic } else { v });
+                if !kept {
                     late.iter_mut().for_each(|l| *l *= 1.0 - self.mistake);
                 }
                 beside();
@@ -1297,6 +1300,31 @@ mod tests {
             (0.0, 0.0),
             "nor is a hall that fades"
         );
+    }
+
+    /// Songs from the PA alone. A network that does not know the hall yet takes them for the stage and keeps them, and
+    /// so nothing of the hall was ever learned from them, nor from what was said after them.
+    #[test]
+    fn songs_that_the_network_keeps_say_that_there_is_a_hall() {
+        let quiet: Vec<f32> = noise(6 * 48_000, 7).iter().map(|x| 1e-4 * x).collect();
+        // So that nothing rings when all of it is sent again.
+        let room: Vec<f32> = room().iter().map(|r| 0.2 * r).collect();
+        let music = music(quiet.len());
+        let hall = Hall {
+            rooms: &[&room],
+            music: &music,
+            feed: true,
+            keeps: true,
+            ..Hall::default()
+        };
+        let mut c = Canceller::new(1024, 64, Told(0.0));
+        let mut search = c.search();
+        hall.learned_beside_db(&mut c, &quiet, || {
+            search.work();
+        });
+        let (told, believed) = (c.stft.gain_mut().0, c.believes_hall());
+        println!("after 6 s of songs the hall is believed to {believed}, the table says {told}");
+        assert!(believed > 0.9 && told > 0.0, "{believed}, {told}");
     }
 
     /// The microphone is off during a song and longer, and the search goes on as if that time had not been. What the PA
