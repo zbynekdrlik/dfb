@@ -210,11 +210,20 @@ struct Parts {
     cut: bool,
     /// The slow search for the way through the hall runs beside it.
     search: bool,
+    /// Everything is turned down where the hall answers louder than this, dB.
+    ride_db: Option<f32>,
 }
 
 /// `live` is all of it, `quick` is without the slow search, and `bare` without the cuts as well, as the training sees
-/// it. `=<hertz>` behind the name moves the output. `None` for anything else.
+/// it. `=<hertz>` behind the name moves the output. `ride=<dB>` is `live` that turns everything down where the hall
+/// answers louder than that. `None` for anything else.
 fn live_kind(kind: &str) -> Option<Parts> {
+    if let Some(limit) = kind.strip_prefix("ride=") {
+        return Some(Parts {
+            ride_db: Some(limit.parse().ok()?),
+            ..live_kind("live")?
+        });
+    }
     let (name, shift) = kind.split_once('=').unwrap_or((kind, "0"));
     let (cut, search) = match name {
         "live" => (true, true),
@@ -226,11 +235,16 @@ fn live_kind(kind: &str) -> Option<Parts> {
         shift_hz: shift.parse().ok()?,
         cut,
         search,
+        ride_db: None,
     })
 }
 
 fn live(weights: &[u8], parts: Parts) -> Result<Live, LoadError> {
     let live = Live::new(weights, parts.shift_hz, parts.cut)?;
+    let live = match parts.ride_db {
+        Some(limit) => live.riding(limit),
+        None => live,
+    };
     Ok(if parts.search { live.searching() } else { live })
 }
 
@@ -909,6 +923,15 @@ mod tests {
         let make = |feed| for_case(processor("none").unwrap().0, true, feed, "none");
         assert!(make(false).is_ok());
         assert!(make(true).is_err());
+    }
+
+    #[test]
+    fn what_turns_down_is_all_that_ships_and_that() {
+        let ride = live_kind("ride=-2.5").unwrap();
+        assert!(ride.cut && ride.search);
+        assert_eq!((ride.ride_db, ride.shift_hz), (Some(-2.5), 0.0));
+        assert_eq!(live_kind("live").unwrap().ride_db, None);
+        assert!(live_kind("ride").is_none() && live_kind("ride=x").is_none());
     }
 
     #[test]

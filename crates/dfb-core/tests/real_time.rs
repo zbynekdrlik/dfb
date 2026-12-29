@@ -202,6 +202,7 @@ fn no_allocation_with_a_network_that_hears_all() {
     let mut c = Canceller::load(include_bytes!("data/all.dfnn")).unwrap();
     let before = CALLS.with(Cell::get);
     for k in 0..200 {
+        c.ride((k % 50 > 20).then_some(-20.0));
         let mut block = [if k == 100 { f32::NAN } else { 0.01 }; 64];
         c.process_hop_with(&mut block, (k < 150).then_some(&[0.02; 64]));
         assert!(block.iter().all(|v| v.is_finite()));

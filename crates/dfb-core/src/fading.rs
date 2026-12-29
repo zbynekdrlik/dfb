@@ -13,7 +13,7 @@ const GROUPS: [(usize, usize); 5] = [(8, 1), (4, 2), (4, 4), (4, 8), (4, 16)];
 const BLOCKS: usize = 128;
 /// Groups of the table, and its places on the frequency axis: every eighth frequency of a spectrum, 375 Hz apart.
 pub const DELAYS: usize = 24;
-const EVERY: usize = 8;
+pub(crate) const EVERY: usize = 8;
 pub const PLACES: usize = 65;
 /// What is expected where nothing is known, dB.
 const NOTHING_DB: f32 = -200.0;

@@ -105,6 +105,12 @@ impl Ear {
         }
         good
     }
+
+    /// What was heard before a break is gone.
+    pub(crate) fn pause(&mut self) {
+        self.input.fill(0.0);
+        self.power.fill(0.0);
+    }
 }
 
 pub struct Stft<G> {
@@ -122,6 +128,8 @@ pub struct Stft<G> {
     synthesis: Vec<f32>,
     gains: Vec<f32>,
     shares: Vec<f32>,
+    /// Power of what the gains and the shares take away.
+    taken: Vec<f32>,
     time: Vec<f32>,
     /// The half-finished output of the newest step.
     tail: Vec<f32>,
@@ -178,6 +186,7 @@ impl<G: FrameGain> Stft<G> {
             same: vec![0.0; n_fft / 2 + 1],
             gains: vec![0.0; n_fft / 2 + 1],
             shares: vec![0.0; n_fft / 2 + 1],
+            taken: vec![0.0; n_fft / 2 + 1],
             time: vec![0.0; n_fft],
             tail: vec![0.0; hop],
             scratch: inverse.make_scratch_vec(),
@@ -241,6 +250,17 @@ impl<G: FrameGain> Stft<G> {
     pub(crate) fn gain_mut(&mut self) -> &mut G {
         &mut self.gain
     }
+
+    /// Power of each frequency in the last step: what was taken away of the microphone, and what was sent. Only for a
+    /// gain that [`PairGain::hears_all`].
+    pub(crate) fn taken_and_sent(&self) -> [&[f32]; 2] {
+        [&self.taken, &self.sent.power]
+    }
+
+    /// Another ear like its own.
+    pub(crate) fn ear(&self) -> Ear {
+        Ear::new(self.mic.forward.clone(), self.mic.input.len(), self.hop)
+    }
 }
 
 impl<G: PairGain> Stft<G> {
@@ -270,6 +290,19 @@ impl<G: PairGain> Stft<G> {
             .gains_and_shares(&heard, &mut self.gains, &mut self.shares);
         if self.shares.iter().any(|s| !s.is_finite()) {
             self.gains.fill(f32::NAN);
+        }
+        if self.gain.hears_all() {
+            let sizes = (self.mic.power.iter().zip(&self.back.power)).zip(&self.same);
+            let parts = self.gains.iter().zip(&self.shares);
+            for ((t, ((mic, back), same)), (gain, share)) in
+                self.taken.iter_mut().zip(sizes).zip(parts)
+            {
+                // The microphone less `gain * (mic - share * back)`.
+                let (of_mic, of_back) = (1.0 - gain, gain * share);
+                *t = of_mic * of_mic * mic
+                    + of_back * of_back * back
+                    + 2.0 * of_mic * of_back * same;
+            }
         }
         let mic = self.mic.spectrum.iter_mut();
         for ((m, b), s) in mic.zip(&self.back.spectrum).zip(&self.shares) {

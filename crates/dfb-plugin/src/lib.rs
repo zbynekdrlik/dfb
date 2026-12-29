@@ -47,6 +47,9 @@ struct Settings {
     /// How soon the loudspeakers can be heard at the microphone at all, counted from what goes out here.
     #[id = "after"]
     after: FloatParam,
+    /// Whether the microphone is turned down in front of a loudspeaker.
+    #[id = "near"]
+    near: BoolParam,
 }
 
 impl Default for Settings {
@@ -73,6 +76,7 @@ impl Default for Settings {
             after: FloatParam::new("PA heard after", 5.0, times)
                 .with_unit(" ms")
                 .with_step_size(0.5),
+            near: BoolParam::new("Quieter near the PA", false),
         }
     }
 }
@@ -156,6 +160,7 @@ impl Dfb {
         };
         channel.set(s.amount.value(), s.off.value(), s.drop.value());
         channel.heard_after(s.after.value());
+        channel.quieter_there(s.near.value());
         // A host that hands over more than it said still gets all of it back.
         for from in (0..sides.first().map_or(0, |s| s.len())).step_by(self.mono.len().max(1)) {
             let n = (sides[0].len() - from).min(self.mono.len());

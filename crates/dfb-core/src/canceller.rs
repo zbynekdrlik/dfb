@@ -21,8 +21,9 @@
 use crate::{
     Fault, HowlFilter, LoadError, Network, PairGain, Search, Shift, Stft,
     network::bad,
+    ride::Ride,
     slow::{self, Found, Spectra},
-    stft::is_sound,
+    stft::{Ear, is_sound},
 };
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::sync::Arc;
@@ -575,6 +576,10 @@ pub struct Canceller<G> {
     heard: f32,
     taken: f32,
     wrong: f32,
+    /// Turns everything down where the hall answers too loud.
+    ride: Ride,
+    /// Hears what goes out, when `sent` is all that the PA plays.
+    own: Ear,
 }
 
 impl Canceller<Network> {
@@ -594,8 +599,11 @@ impl Canceller<Network> {
 impl<G: PairGain> Canceller<G> {
     pub fn new(n_fft: usize, hop: usize, gain: G) -> Self {
         let learner = Learner::new(hop);
+        let stft = Stft::new(n_fft, hop, gain);
         Self {
-            stft: Stft::new(n_fft, hop, gain),
+            ride: Ride::new(),
+            own: stft.ear(),
+            stft,
             convolver: Convolver::new(hop),
             mic: vec![0.0; learner.taken.len() + hop],
             kept: vec![0.0; learner.taken.len()],
@@ -650,6 +658,17 @@ impl<G: PairGain> Canceller<G> {
     /// Whether howls that the network leaves alone are cut out.
     pub fn cut_howls(&mut self, on: bool) {
         self.howls = on.then(|| HowlFilter::new(self.back.len()));
+    }
+
+    /// Turns everything down where the hall answers louder than this (dB) at its loudest tones, by what it is louder:
+    /// nothing holds a loop in front of a loudspeaker. `None` never does. Only for a network that hears the hall fade.
+    pub fn ride(&mut self, limit_db: Option<f32>) {
+        self.ride.limit = limit_db;
+    }
+
+    /// How far everything is turned down for that now, dB, never above 0.
+    pub fn down_db(&self) -> f32 {
+        self.ride.down_db()
     }
 
     /// The frequency (Hz) of a howl that the last step has made sure of.
@@ -716,6 +735,8 @@ impl<G: PairGain> Canceller<G> {
         if let Some(shift) = &mut self.shift {
             shift.reset();
         }
+        self.ride.pause();
+        self.own.pause();
         // A look that is under way has lost its sound.
         self.learner.piece = PIECES;
         self.learner.next.copy_from_slice(&self.convolver.way);
@@ -804,6 +825,12 @@ impl<G: PairGain> Canceller<G> {
         }
         // It learns from what the network and the cuts did, not from what is done to it afterwards.
         self.learn_from(block);
+        if self.stft.gain().hears_all() {
+            let [taken, sent] = self.stft.taken_and_sent();
+            let own = self.from_pa.then_some(&self.own.power[..]);
+            self.ride.hear(taken, sent, own);
+            self.ride.process(block);
+        }
         self.mix(block, fault == Fault::Gain);
         if let Some(shift) = &mut self.shift {
             shift.process(block);
@@ -813,6 +840,9 @@ impl<G: PairGain> Canceller<G> {
         }
         // What really goes out, also when it is silence after a fault.
         self.goes_out(block);
+        if self.from_pa && self.stft.gain().hears_all() {
+            self.own.hear(block);
+        }
         if good { fault } else { Fault::Input }
     }
 
@@ -930,6 +960,7 @@ impl<G: PairGain> Canceller<G> {
 
     fn forget_all(&mut self) {
         self.forget();
+        self.ride.forget();
         if let Some(slow) = &mut self.learner.slow {
             slow.forget();
             if let Some(nothing) = slow.fades() {
@@ -1863,6 +1894,72 @@ mod tests {
             with < without - 30.0,
             "{with} dB, without the cut {without} dB"
         );
+    }
+
+    /// Knows how loud the hall answers after 1000 samples, and takes so much away.
+    struct Knows {
+        answer: f32,
+        sent: std::collections::VecDeque<Vec<f32>>,
+    }
+    impl FrameGain for Knows {
+        fn gains(&mut self, _: &[f32], _: &mut [f32]) {}
+        fn reset(&mut self) {}
+    }
+    impl PairGain for Knows {
+        fn hears_all(&self) -> bool {
+            true
+        }
+        fn gains_and_shares(&mut self, heard: &Heard, g: &mut [f32], s: &mut [f32]) {
+            self.sent.push_back(heard.sent.to_vec());
+            let sent = self.sent.pop_front().unwrap();
+            for ((g, m), sent) in g.iter_mut().zip(heard.mic).zip(sent) {
+                *g = (1.0 - (self.answer * sent / (m + 1e-12)).sqrt()).max(0.0);
+            }
+            s.fill(0.0);
+        }
+    }
+
+    /// Somebody walks in front of a loudspeaker after 5 s, stays there for 5 s and walks back. The hall answers the own
+    /// output 6 dB below it, 4 dB above it, and as before.
+    #[test]
+    fn everything_is_turned_down_in_front_of_a_loudspeaker_and_nowhere_else() {
+        const S: usize = 48_000;
+        let voice = voice(17 * S);
+        let music = noise(17 * S, 77);
+        // Whether the canceller hears what the PA plays: the own output twice as loud, and the music.
+        for feed in [false, true] {
+            // It hears what was sent as long as the way is.
+            let sent = vec![vec![0.0; 513]; 1_000 / 64].into();
+            let mut c = Canceller::new(1024, 64, Knows { answer: 0.0, sent });
+            c.ride(Some(-1.0));
+            let mut hall = std::collections::VecDeque::from(vec![0.0f32; 1_000]);
+            let mut pa = [0.0f32; 64];
+            let mut down = Vec::new();
+            for (k, v) in voice.as_chunks::<64>().0.iter().enumerate() {
+                let near = (5 * S..10 * S).contains(&(k * 64));
+                let mut size = 10f32.powf(if near { 4.0 } else { -6.0 } / 20.0);
+                if feed {
+                    size *= 0.5;
+                }
+                c.stft.gain_mut().answer = size * size;
+                let mut block = v.map(|v| v + size * hall.pop_front().unwrap());
+                c.process_hop_with(&mut block, feed.then_some(&pa[..]));
+                pa = block;
+                if feed {
+                    // Two beats in a second.
+                    let beat = (k as f32 / 750.0 * 2.0).fract();
+                    for (p, m) in pa.iter_mut().zip(&music[k * 64..]) {
+                        *p = 2.0 * *p + 0.01 * (1.0 - beat) * m;
+                    }
+                }
+                hall.extend(pa.map(|x| x.clamp(-0.5, 0.5)));
+                down.push(c.down_db());
+            }
+            let at = |second: usize| down[second * 750 - 1];
+            assert!(at(5) > -0.3, "{feed}: {} dB before", at(5));
+            assert!((-6.5..-2.0).contains(&at(10)), "{feed}: {} dB", at(10));
+            assert!(at(17) > -0.3, "{feed}: {} dB afterwards", at(17));
+        }
     }
 
     /// A broken driver sends bits, and most of those that are no sound are

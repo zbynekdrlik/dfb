@@ -47,6 +47,7 @@ fn a_channel_never_allocates() {
         if k == 350 {
             channel.reset();
         }
+        channel.quieter_there(k % 30 > 10);
         channel.set(0.5, k % 50 > 40, 12.0);
         let size = [128, 256, 0, 37, 5_000][k / 80];
         channel.run(&mut sound[..size], &pa[..size]);

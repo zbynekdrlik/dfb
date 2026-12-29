@@ -46,6 +46,8 @@ pub struct Watch {
     search_longest_us: AtomicU32,
     followed: AtomicU32,
     believed: AtomicU32,
+    /// How far everything was turned down at most, in thousandths of a dB.
+    down: AtomicU32,
     howls: Vec<AtomicU32>,
 }
 
@@ -67,6 +69,7 @@ impl Default for Watch {
             search_longest_us: AtomicU32::new(0),
             followed: AtomicU32::new(0),
             believed: AtomicU32::new(0),
+            down: AtomicU32::new(0),
             howls: zeros(HIGHEST / HERTZ + 1),
         }
     }
@@ -123,6 +126,11 @@ impl Watch {
         self.believed.store((hall * 1000.0) as u32, Relaxed);
     }
 
+    /// How far everything is turned down now because the hall answers too loud, dB, never above 0.
+    pub fn down(&self, db: f32) {
+        self.down.fetch_max((-1000.0 * db) as u32, Relaxed);
+    }
+
     pub fn howl(&self, hz: f32) {
         let class = (hz / HERTZ as f32).round() as usize;
         self.howls[class.min(HIGHEST / HERTZ)].fetch_add(1, Relaxed);
@@ -171,6 +179,7 @@ impl Watch {
                     followed: self.followed.load(Relaxed) as f32 / 1000.0,
                     believed: self.believed.load(Relaxed) as f32 / 1000.0,
                 }),
+            down_db: Some(self.down.swap(0, Relaxed) as f32 / 1000.0).filter(|db| *db >= 0.1),
             howls: (self.howls.iter().enumerate())
                 .map(|(class, c)| (class * HERTZ, c.swap(0, Relaxed)))
                 .filter(|(_, c)| *c > 0)
@@ -201,6 +210,8 @@ pub struct Report {
     pub pa_db: Option<f32>,
     pub first_ms: Option<f32>,
     pub search: Option<Searches>,
+    /// How far everything was turned down at most, because the hall answered too loud.
+    pub down_db: Option<f32>,
     /// Frequency of a howl and how often it was cut.
     pub howls: Vec<(usize, u32)>,
 }
@@ -246,6 +257,7 @@ impl fmt::Display for Report {
                     100.0 * s.believed
                 )
             }),
+            (self.down_db).map(|db| format!("turned down up to {db:.1} dB")),
             (!rang.is_empty()).then(|| format!("howls{rang}")),
         ]
         .into_iter()
@@ -366,6 +378,19 @@ mod tests {
         let wanted = "; 3 searches up to 130 ms, 1 too late, followed 62 %, hall believed 90 %;";
         assert!(text.contains(wanted), "{text}");
         assert!(!watch.read().to_string().contains("search"));
+    }
+
+    /// In front of a loudspeaker. The most of ten seconds, for it comes back up between the words.
+    #[test]
+    fn it_says_how_far_it_was_turned_down() {
+        let watch = Watch::default();
+        for db in [0.0, -3.25, -1.0] {
+            watch.down(db);
+        }
+        let text = watch.read().to_string();
+        assert!(text.contains("; turned down up to 3.2 dB;"), "{text}");
+        watch.down(-0.05);
+        assert!(!watch.read().to_string().contains("turned"));
     }
 
     /// Songs while the microphone is off: against nothing no level can be said, but silent the PA is not.

@@ -61,6 +61,12 @@ impl Live {
         })
     }
 
+    /// Turns everything down where the hall answers louder than this, dB.
+    pub fn riding(mut self, limit_db: f32) -> Self {
+        self.canceller.ride(Some(limit_db));
+        self
+    }
+
     /// With the slow search for the way through the hall beside it.
     pub fn searching(mut self) -> Self {
         self.search = Some(self.canceller.search());

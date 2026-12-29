@@ -4,6 +4,7 @@ mod canceller;
 mod fading;
 mod howl;
 mod network;
+mod ride;
 mod shift;
 mod slow;
 mod stft;

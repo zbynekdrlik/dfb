@@ -22,6 +22,9 @@ fn energy(sound: &[f32]) -> f32 {
 const IS_THERE: u32 = 75;
 const SOUND: f32 = 1e-8;
 
+/// The hall answers louder than this only near a loudspeaker, as long as it does not ring elsewhere too.
+const TOO_LOUD_DB: f32 = -3.0;
+
 pub struct Channel {
     steps: Steps,
     canceller: Canceller<Network>,
@@ -82,6 +85,12 @@ impl Channel {
         self.canceller.heard_after((ms * self.ms) as usize);
     }
 
+    /// Whether everything is turned down in front of a loudspeaker, by what the hall answers louder there than any
+    /// processing can hold.
+    pub fn quieter_there(&mut self, on: bool) {
+        self.canceller.ride(on.then_some(TOO_LOUD_DB));
+    }
+
     /// `pa` is all that the loudspeakers play, as long as `sound`, and zeros where nobody hands it over. Once it was
     /// heard for a tenth of a second it takes the place of what goes out here, for good: between services the PA is
     /// muted, and nothing that was learned of the hall may be lost by that.
@@ -105,6 +114,7 @@ impl Channel {
             }
             watch.levels(mic, energy(canceller.back()), energy(step));
             watch.followed(canceller.follows_search(), canceller.believes_hall());
+            watch.down(canceller.down_db());
             if there {
                 watch.pa(played, canceller.first_heard().map(|n| n as f32 / ms));
             }
