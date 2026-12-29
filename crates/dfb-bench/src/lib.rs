@@ -11,6 +11,7 @@ pub mod hang;
 pub mod left;
 pub mod limit;
 pub mod notch;
+pub mod pipe;
 pub mod played;
 pub mod quality;
 pub mod room;

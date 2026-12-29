@@ -7,6 +7,7 @@ use dfb_bench::{
     from_db,
     hand::Moves,
     notch::NotchBank,
+    pipe::Pipe,
     played::Played,
     quality::harm,
     rms,
@@ -260,6 +261,15 @@ fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
         None if name.starts_with("shift=") => {
             let hz = name["shift=".len()..].parse()?;
             Ok((Box::new(move || Box::new(PlainShift::new(hz))), 0))
+        }
+        // An opponent in a program of its own.
+        Some(("pipe", line)) => {
+            let line: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            Pipe::new(line.clone()).ok_or("`pipe:` needs a program")?;
+            let make = move || -> Box<dyn Processor> {
+                Box::new(Pipe::new(line.clone()).expect("looked at above"))
+            };
+            Ok((Box::new(make), 0))
         }
         Some(("net", path)) => {
             let weights = std::fs::read(path)?;
