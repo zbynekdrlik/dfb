@@ -19,6 +19,7 @@ use crate::{
     quality::quality_db,
     rms,
     room::{Room, first_sound},
+    short::{ShortTones, short_tones},
     swell::{Meant, StandsOut, Whistle, stands_out},
 };
 use rayon::prelude::*;
@@ -407,9 +408,13 @@ impl<'a> Trial<'a> {
     /// What swells beside the voice in `clean`. A processing that turns down
     /// turns the whistling down as well, which makes nothing cleaner: the voice
     /// counts at the same level always.
-    fn stands_out(&self, clean: &[f32], delay: usize) -> StandsOut {
+    fn as_loud_as_the_voice(&self, clean: &[f32], delay: usize) -> Vec<f32> {
         let up = from_db(-self.voice_in(clean, delay));
-        let clean: Vec<f32> = clean.iter().map(|s| s * up).collect();
+        clean.iter().map(|s| s * up).collect()
+    }
+
+    fn stands_out(&self, clean: &[f32], delay: usize) -> StandsOut {
+        let clean = self.as_loud_as_the_voice(clean, delay);
         let under_the_voice = |x: &'a [f32]| x.get(self.before.len()..).unwrap_or(&[]);
         let meant = self.played.map_or(Meant::default(), |p| Meant {
             music: under_the_voice(&p.returned),
@@ -433,6 +438,13 @@ impl<'a> Trial<'a> {
             hangs_db: (self.played.is_none())
                 .then(|| hangs_db(&self.voice, &clean, delay))
                 .flatten(),
+            short: (self.played.is_none()).then(|| {
+                short_tones(
+                    &self.voice,
+                    &self.as_loud_as_the_voice(&clean, delay),
+                    delay,
+                )
+            }),
         }
     }
 
@@ -505,12 +517,14 @@ pub fn hall_hears(case: &Case, before: &[f32], gain_db: f32, p: &mut dyn Process
 
 /// What is to be heard beside the voice at one gain: what swells with the
 /// words, and what hangs behind them ([`hangs_db`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Beside {
     pub swell_db: f32,
     /// The loudest tone that stands beside the voice for a quarter of a second, see [`StandsOut::whistle`].
     pub whistle: Whistle,
     pub hangs_db: Option<f32>,
+    /// The tones too short for either, see [`short_tones`]. Nobody can say it with music in the PA.
+    pub short: Option<ShortTones>,
 }
 
 /// The result of [`clean`]: `with` is the processing at each of [`LOUDER_DB`].

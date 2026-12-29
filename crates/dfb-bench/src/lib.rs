@@ -15,6 +15,7 @@ pub mod played;
 pub mod quality;
 pub mod room;
 pub mod score;
+pub mod short;
 pub mod stage;
 pub mod swell;
 pub mod voices;

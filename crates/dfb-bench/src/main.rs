@@ -15,6 +15,7 @@ use dfb_bench::{
         BEARABLE_DB, Beside, Case, Clean, LOUDER_DB, Report, band_for, clean_beside, hall_hears,
         quantile, report, today_rings_at,
     },
+    short::ShortTones,
     stage::{Lost, REACHED, REACHED_WITH_FEED, lost_from_stage},
     voices::{read_clips, read_wav, wav_files, write_wav},
 };
@@ -600,6 +601,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                     curve(&behind)
                 );
             }
+            let short =
+                |b: &Beside| (b.short.as_ref()).map_or(f32::NAN, ShortTones::in_ten_seconds);
+            for (k, c) in all.iter().enumerate().filter(|_| band.is_none()) {
+                let with: Vec<f32> = c.with.iter().map(short).collect();
+                println!(
+                    "{k:3} short tones in 10 s {:.1} today, with it at {}",
+                    short(&c.today),
+                    curve(&with)
+                );
+            }
             let middle = |of: &dyn Fn(&Clean) -> f32| {
                 quantile(all.iter().map(of).filter(|v| v.is_finite()), 0.5)
             };
@@ -613,6 +624,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "behind the words 200 to 800 Hz against the words: {:.1} dB today, with it at {}",
                     middle(&|c| hangs(&c.today)),
                     curve(&curves(&hangs))
+                );
+                // Most cases have none, so the mean and not the middle one.
+                let mean = |of: &dyn Fn(&Clean) -> f32| {
+                    all.iter().map(of).sum::<f32>() / all.len().max(1) as f32
+                };
+                let with: Vec<f32> = (0..LOUDER_DB.len())
+                    .map(|k| mean(&|c| short(&c.with[k])))
+                    .collect();
+                println!(
+                    "short tones above 1.2 kHz that the voice does not have, in 10 s of speech: {:.1} today, with it at {}",
+                    mean(&|c| short(&c.today)),
+                    curve(&with)
                 );
             }
             let loudest = |of: &dyn Fn(&Clean) -> f32| quantile(all.iter().map(of), 0.9);
