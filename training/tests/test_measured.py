@@ -1,4 +1,6 @@
 import numpy as np
+import pytest
+from scipy import signal
 
 from dfbtrain import measured, rooms
 
@@ -64,6 +66,20 @@ def test_in_front_of_a_loudspeaker_the_sound_comes_straight(tmp_path):
     front, beside = straight_db(True), straight_db(False)
     assert np.median(front) > np.median(beside) + 5, (front, beside)
     assert (front > -8).all() and front.max() > 4, front
+
+
+@pytest.mark.parametrize("front", [False, True])
+def test_a_hall_whistles_at_high_tones_often_enough_to_be_learned(tmp_path, front):
+    """The measured halls swallow the high tones, and of 3500 rooms made from them none rang above 4.5 kHz. In ours
+    most whistles of the second trial stood there (29.12.2026)."""
+    halls(tmp_path / "m", ["church"])
+    hall = dict(np.load(tmp_path / "m" / "church.npz"))
+    dull = signal.butter(1, 2500, "low", fs=rooms.RATE, output="sos")
+    np.savez(tmp_path / "m" / "church.npz", **hall | {"x": signal.sosfilt(dull, hall["x"])})
+    measured.bank(tmp_path / "m", "train", tmp_path / "bank.dfir", 150, seed=2, front=front)
+    level = np.abs(np.fft.rfft(np.asarray(rooms.read_bank(tmp_path / "bank.dfir"))[:, 0], 1 << 15))
+    high = (np.fft.rfftfreq(1 << 15, 1 / rooms.RATE)[level.argmax(1)] > 4500).mean()
+    assert 0.1 < high < 0.35, high
 
 
 def test_a_bank_that_is_made_again_leaves_the_one_in_use_alone(tmp_path):

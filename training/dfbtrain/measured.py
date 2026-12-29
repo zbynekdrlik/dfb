@@ -26,6 +26,10 @@ BEFORE = 48  # samples kept in front of the first sound
 #: In front of a loudspeaker: the straight sound against all the rest, dB. In our own hall -9 to +11 dB, half
 #: of the places above +2.
 STRAIGHT_DB = (-6.0, 10.0)
+#: How far the loudest of the high tones, from `HIGH` on, stands above the loudest of all others in a room, dB, and by
+#: how much they are turned to get there at most. The measured halls swallow them, and a voice microphone in front of
+#: a PA behind a channel with an equaliser does not: in our own hall most whistles stood there.
+HIGH, HIGH_DB, TURNED_DB = 4500.0, (-12.0, 3.0), (-3.0, 19.0)
 #: Halls kept out of training.
 HELD = {
     "valid": {"aachen_chapel", "copenhagen_auditorium", "ok5_jeti_lecture_hall", "ok5_kitchen_akulab"},
@@ -104,10 +108,24 @@ def collect(raw, out):
     return {hall: len(rows) for hall, rows in halls.items()}
 
 
-def make_room(rng, *places, front=False, colour=rooms.pa_colour):
+def lift(rng, irs):
+    """The high tones as loud as it is drawn for this room, in all of its places alike."""
+    hz, level = np.fft.rfftfreq(1 << 16, 1 / RATE), np.abs(np.fft.rfft(irs[0], 1 << 16))
+    high, want = hz > HIGH, rng.uniform(*HIGH_DB)
+
+    def misses(db):
+        """The shelf lifts a part of what lies below as well."""
+        got = level * np.abs(signal.sosfreqz(rooms.shelf(HIGH, db), hz, fs=RATE)[1])
+        return abs(20 * np.log10(got[high].max() / got[~high].max()) - want)
+
+    return signal.sosfilt(rooms.shelf(HIGH, min(np.arange(*TURNED_DB), key=misses)), irs)
+
+
+def make_room(rng, *places, front=False, colour=None):
     """The responses of a bank from measured ones, in the order a performer would pass them. The first
-    place in `front` of a loudspeaker says how close it is for all of them. `colour` makes that of the PA."""
-    pa = colour(rng)
+    place in `front` of a loudspeaker says how close it is for all of them. `colour` makes that of a PA that is known;
+    without it any PA and any channel are drawn."""
+    pa = (colour or rooms.pa_colour)(rng)
     behind = 10 ** (-rng.uniform(0, 15) / 20)
     faster = np.exp(-np.arange(TAPS) / RATE * rng.uniform(0, 4))
     late = int(rng.uniform(0.003, 0.03) * RATE)
@@ -130,7 +148,7 @@ def make_room(rng, *places, front=False, colour=rooms.pa_colour):
         x = signal.sosfilt(pa, x)
         at = max(1, late + (int(longer[k] * RATE) if len(places) == 2 else 0))
         irs[k, at:] = x[: TAPS - at]
-    return rooms.finish(irs)
+    return rooms.finish(irs if colour else lift(rng, irs))
 
 
 def bank(measured, part, path, count, seed, front=False):

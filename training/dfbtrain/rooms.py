@@ -70,7 +70,7 @@ def pa_colour(rng):
     return np.concatenate(limits + _peaks(rng, rng.integers(3, 7), -8, 6))
 
 
-def _shelf(hz, db):
+def shelf(hz, db):
     """All above `hz` louder by so many dB."""
     w, a = 2 * np.pi * hz / RATE, 10 ** (db / 40)
     c, s = np.cos(w), np.sin(w) * np.sqrt(2 * a)
@@ -83,7 +83,7 @@ def slight_colour(rng):
     """What another day, another hand and another place change in a PA and a channel that are known: a few broad
     peaks and dips of up to 3 dB, and the high tones as a whole, for they come and go with the way the microphone
     looks. Up to 6 dB more of them: a hall that whistles there has to be heard often enough."""
-    high = _shelf(np.exp(rng.uniform(np.log(3000), np.log(6000))), rng.uniform(-3, 6))
+    high = shelf(np.exp(rng.uniform(np.log(3000), np.log(6000))), rng.uniform(-3, 6))
     return np.concatenate([high, *_peaks(rng, 3, -3, 3)])
 
 
