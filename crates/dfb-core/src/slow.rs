@@ -65,6 +65,14 @@ const CONFIRMS: f32 = 0.032;
 const REMAINS: f32 = 0.9993;
 /// Between these frequencies of a look, 0.4 to 1.1 kHz, the network says whether there is a hall to fade at all.
 const TRUSTED: std::ops::RangeInclusive<usize> = 4..=12;
+/// A song of the PA says so as well. The own output comes out of the PA within so many samples at the low rate, 40 ms;
+/// what is remembered of both counts with this share after each search, about 2 s; and it is a song when more than the
+/// first part of the PA's sound is not the own output, surely from the second part on.
+const LATER: usize = 120;
+const LASTS: f32 = 0.94;
+const NOT_OWN: [f32; 2] = [0.4, 0.6];
+/// And how much of the microphone has to follow the way that was found before, the least and enough.
+const FOLLOWS: [f32; 2] = [0.1, 0.2];
 /// Below this (Hz) the slow way is not used, from 200 Hz above it on fully.
 const FROM: f32 = 150.0;
 
@@ -79,6 +87,8 @@ struct Link {
     ways: [Vec<AtomicU32>; 2],
     /// And two for how the hall fades, made together with the way.
     fades: [Vec<AtomicU32>; 2],
+    /// And how surely the microphone hears a song of the PA by that way, 0 to 1.
+    songs: [AtomicU32; 2],
     made: AtomicUsize,
     /// So many samples at the beginning of the way stay empty.
     empty: AtomicUsize,
@@ -99,6 +109,7 @@ pub(crate) fn pair(hop: usize) -> (Found, Search) {
         written: AtomicUsize::new(0),
         ways: [silence(numbers), silence(numbers)],
         fades: [silence(DELAYS * PLACES), silence(DELAYS * PLACES)],
+        songs: [AtomicU32::new(0), AtomicU32::new(0)],
         made: AtomicUsize::new(0),
         empty: AtomicUsize::new(0),
         begins: AtomicUsize::new(0),
@@ -145,6 +156,7 @@ pub(crate) struct Found {
     most: Vec<f32>,
     /// How the hall fades, whether that is new, and how far it is believed, 0 to 1.
     fades: Vec<f32>,
+    songs: f32,
     new: bool,
     pub(crate) believed: f32,
     /// What of that remains when nothing confirms it any more.
@@ -176,6 +188,7 @@ impl Found {
             used: false,
             most: (0..bins).map(most).collect(),
             fades: vec![0.0; DELAYS * PLACES],
+            songs: 0.0,
             new: false,
             believed: 0.0,
             confirmed: 0.0,
@@ -238,6 +251,7 @@ impl Found {
         for (f, n) in self.fades.iter_mut().zip(&self.link.fades[made % 2]) {
             *f = f32::from_bits(n.load(Relaxed));
         }
+        self.songs = f32::from_bits(self.link.songs[made % 2].load(Relaxed));
         // A place is written again only after the other one was made known. If that happened while this was read, it
         // may be two results in one, and the next one will do.
         fence(Acquire);
@@ -251,6 +265,9 @@ impl Found {
     /// How the hall fades by the newest search, once after each. A held note without any return looks like a hall as
     /// well, so it counts only as far as the network takes what the slow way expects for a return.
     ///
+    /// Or a song of the PA was heard by that way, for that is no note of our own. Without this a network that does not
+    /// know the hall yet, and so keeps the songs, would never be told of it.
+    ///
     /// Only while the microphone stands still, though. When somebody walks with it no wave fits any more, and the hall
     /// answers as loud as before. Then what was confirmed stays, and a table that is too loud mends itself.
     pub(crate) fn fades(&mut self) -> Option<&[f32]> {
@@ -258,7 +275,7 @@ impl Found {
             return None;
         }
         let sum = |of: &[f32]| of[TRUSTED].iter().sum::<f32>();
-        let now = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE);
+        let now = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE).max(self.songs);
         self.confirmed = (REMAINS * self.confirmed + CONFIRMS * now).min(1.0);
         self.believed = now.max(self.confirmed);
         self.fades.iter_mut().for_each(|f| *f *= self.believed);
@@ -330,6 +347,7 @@ impl Found {
         self.goal.fill(Complex32::default());
         self.way.fill(Complex32::default());
         self.fades.fill(0.0);
+        self.songs = 0.0;
         (self.known, self.new) = (false, true);
         (self.believed, self.confirmed) = (0.0, 0.0);
         self.taken = self.pushed / self.every + 1;
@@ -363,6 +381,17 @@ impl Lower {
         }
     }
 
+    /// Lets the tones around the middle of `TRUSTED` through, at the low rate, and leaves the rate as it is.
+    fn trusted() -> Self {
+        let mut band = Self::new(4, 81);
+        band.step = 1;
+        for (n, f) in band.filter.iter_mut().enumerate() {
+            let turn = std::f32::consts::TAU * 750.0 * LOW as f32 / 48_000.0;
+            *f *= 2.0 * (turn * (n as f32 - 40.0)).cos();
+        }
+        band
+    }
+
     fn run(&mut self, sound: &[f32]) -> Vec<f32> {
         let before = self.past.len();
         self.past.extend_from_slice(sound);
@@ -371,6 +400,83 @@ impl Lower {
         let out = out.collect();
         self.past.drain(..sound.len());
         out
+    }
+}
+
+/// Whether the microphone hears what the PA plays beside the own output.
+struct Songs {
+    /// Microphone, PA, own output.
+    bands: [Lower; 3],
+    /// The own output and what was before it, and the same of what the PA plays beside it.
+    own: Vec<f32>,
+    other: Vec<f32>,
+    /// How the PA goes along with the own output of so many samples before.
+    along: Vec<f32>,
+    /// The power of the PA and of the own output, and how loud the PA usually is.
+    sent: f32,
+    kept: f32,
+    usual: f32,
+    /// The power of the microphone and of what is foretold of it, and how they go along with each other.
+    heard: f32,
+    foretold: f32,
+    follows: f32,
+}
+
+impl Songs {
+    fn new() -> Self {
+        Self {
+            bands: [(); 3].map(|()| Lower::trusted()),
+            own: vec![0.0; LATER + EVERY / LOW],
+            other: vec![0.0; (TAPS + EVERY) / LOW],
+            along: vec![0.0; LATER],
+            sent: 0.0,
+            kept: 0.0,
+            usual: 0.0,
+            heard: 0.0,
+            foretold: 0.0,
+            follows: 0.0,
+        }
+    }
+
+    /// The next piece at the low rate, and the way that was found before it. How surely the microphone hears by that
+    /// way what the PA plays beside the own output, 0 to 1.
+    fn hear(&mut self, [mic, sent, own]: &[Vec<f32>; 3], way: &[f32]) -> f32 {
+        let [mics, pa, output] = &mut self.bands;
+        let (mic, sent, own) = (mics.run(mic), pa.run(sent), output.run(own));
+        push(&mut self.own, &own);
+        let power = dot(&sent, &sent);
+        // Loud pieces count no more than quiet ones.
+        let loud = 1.0 / (self.usual + power + 1e-12);
+        self.usual += 0.1 * (power - self.usual);
+        let keep = |sum: &mut f32, new: f32| *sum = LASTS * *sum + loud * new;
+        let before = |later: usize| LATER - later..LATER - later + sent.len();
+        for (later, along) in self.along.iter_mut().enumerate() {
+            keep(along, dot(&sent, &self.own[before(later)]));
+        }
+        keep(&mut self.sent, power);
+        keep(&mut self.kept, dot(&own, &own));
+        // The own output is taken out of the PA first. A held note foretells itself, also beside a song.
+        let (later, along) = (self.along.iter().enumerate())
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .expect("there are some");
+        let gain = along / (self.kept + 1e-12);
+        let own = &self.own[before(later)];
+        let other: Vec<f32> = sent.iter().zip(own).map(|(s, o)| s - gain * o).collect();
+        push(&mut self.other, &other);
+        let foretold: Vec<f32> = (0..mic.len())
+            .map(|n| {
+                let past = &self.other[n + 1 + TAPS / LOW - way.len()..][..way.len()];
+                past.iter().rev().zip(way).map(|(p, w)| p * w).sum()
+            })
+            .collect();
+        keep(&mut self.heard, dot(&mic, &mic));
+        keep(&mut self.foretold, dot(&foretold, &foretold));
+        keep(&mut self.follows, dot(&mic, &foretold));
+        let other = 1.0 - gain * along / (self.sent + 1e-12);
+        let follows = self.follows / (self.heard * self.foretold + 1e-12).sqrt();
+        let [other, follows] = [(other, NOT_OWN), (follows, FOLLOWS)]
+            .map(|(is, [least, enough])| ((is - least) / (enough - least)).clamp(0.0, 1.0));
+        other * follows
     }
 }
 
@@ -386,6 +492,7 @@ pub struct Search {
     down: [Lower; 3],
     high: Solver,
     low: Solver,
+    songs: Songs,
     listener: Listener,
     /// The whole way at 48 kHz and at the rate of the sound, and a part of it.
     whole: Fourier,
@@ -413,6 +520,7 @@ impl Search {
                 4.0 * (1_000.0 / hz).min(1.0)
             }),
             low: Solver::new(48_000.0 / LOW as f32, TAPS / LOW, 256, 745, 6, |_| 30.0),
+            songs: Songs::new(),
             listener: Listener::new(),
             whole,
             full: Fourier::new(size * times),
@@ -464,12 +572,18 @@ impl Search {
         let empty = self.link.empty.load(Relaxed);
         self.high.hear(on, &sound);
         self.high.solve(empty / self.times);
-        self.low
-            .hear(on, &[0, 1, 2].map(|k| self.down[k].run(&sound[k])));
+        let low = [0, 1, 2].map(|k| self.down[k].run(&sound[k]));
+        // A microphone that is off follows nothing.
+        let songs = if on {
+            self.songs.hear(&low, &self.low.way)
+        } else {
+            0.0
+        };
+        self.low.hear(on, &low);
         self.low.solve((empty / self.times).div_ceil(LOW));
         self.join();
         self.listener.hear(on, &sound[0], &sound[1]);
-        self.hand_over(empty);
+        self.hand_over(empty, songs);
         true
     }
 
@@ -477,6 +591,7 @@ impl Search {
     fn start_at(&mut self, piece: usize) {
         self.high.forget();
         self.low.forget();
+        self.songs = Songs::new();
         self.listener.forget();
         self.piece = piece;
     }
@@ -514,7 +629,7 @@ impl Search {
     }
 
     /// Cuts the way into the canceller's parts and puts their spectra where it finds them.
-    fn hand_over(&mut self, empty: usize) {
+    fn hand_over(&mut self, empty: usize, songs: f32) {
         let way = &mut self.full.time[..TAPS * self.times];
         way[..empty.min(TAPS * self.times)].fill(0.0);
         let block = self.part.time.len() / 2;
@@ -536,6 +651,7 @@ impl Search {
         for (o, f) in self.link.fades[place].iter().zip(self.listener.table()) {
             o.store(f.to_bits(), Relaxed);
         }
+        self.link.songs[place].store(songs.to_bits(), Relaxed);
         self.link.made.store(2 * self.piece + place, Release);
     }
 

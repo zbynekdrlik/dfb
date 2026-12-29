@@ -1330,6 +1330,47 @@ mod tests {
         assert!(believed > 0.9 && told > 0.0, "{believed}, {told}");
     }
 
+    /// The amplifiers are off, or the PA is far too quiet to be heard: songs say nothing then, and neither does a note
+    /// that is held while they play, though it can be foretold from its own beginning.
+    #[test]
+    fn songs_that_nobody_hears_say_nothing_of_a_hall() {
+        let mut phase = 0.0f32;
+        let song: Vec<f32> = (0..10 * 48_000)
+            .map(|n| {
+                let hz = [220.0, 247.0, 294.0, 247.0, 330.0][n / 60_000 % 5];
+                phase = (phase + hz / 48_000.0).fract();
+                let sung = n / 24_000 % 4 > 0;
+                let tones =
+                    (1..8).map(|k| (std::f32::consts::TAU * phase * k as f32).sin() / k as f32);
+                f32::from(sung) * 0.02 * tones.sum::<f32>()
+            })
+            .collect();
+        let hiss = noise(song.len(), 7);
+        let words = whisper(song.len());
+        let (nowhere, music) = (vec![0.0; 9_000], music(song.len()));
+        for (name, voice) in [("words", words), ("held notes", song)] {
+            let voice: Vec<f32> = voice.iter().zip(&hiss).map(|(v, h)| v + 1e-4 * h).collect();
+            for loud in [0.3, 3.0] {
+                let music: Vec<f32> = music.iter().map(|m| loud * m).collect();
+                let hall = Hall {
+                    rooms: &[&nowhere],
+                    music: &music,
+                    feed: true,
+                    keeps: true,
+                    ..Hall::default()
+                };
+                let mut c = Canceller::new(1024, 64, Told(0.0));
+                let mut search = c.search();
+                hall.learned_beside_db(&mut c, &voice, || {
+                    search.work();
+                });
+                let believed = c.believes_hall();
+                println!("{name} beside songs {loud} times as loud: believed to {believed}");
+                assert!(believed < 0.1, "{name}, {loud}: {believed}");
+            }
+        }
+    }
+
     /// The microphone is off during a song and longer, and the search goes on as if that time had not been. What the PA
     /// still plays into it when it is on again is no mistake. The same when nobody tells the canceller what the PA plays.
     #[test]
