@@ -897,7 +897,9 @@ impl<G: PairGain> Canceller<G> {
             let heard = [&mic[mic.len() - kept.len()..], kept];
             let live = self.off == 0 && self.silent == 0;
             slow.hear(live.then_some(heard), sent, kept.len());
-            if let Some(table) = slow.fades() {
+            // Without the PA's sound there is no song beside the own output, and a moved one would look like one.
+            let songs = self.from_pa && self.shift.is_none();
+            if let Some(table) = slow.fades(songs) {
                 self.stft.gain_mut().hall_fades(table);
             }
         }
@@ -963,7 +965,7 @@ impl<G: PairGain> Canceller<G> {
         self.ride.forget();
         if let Some(slow) = &mut self.learner.slow {
             slow.forget();
-            if let Some(nothing) = slow.fades() {
+            if let Some(nothing) = slow.fades(false) {
                 self.stft.gain_mut().hall_fades(nothing);
             }
         }
@@ -972,6 +974,7 @@ impl<G: PairGain> Canceller<G> {
     /// As new: another microphone or another hall.
     pub fn reset(&mut self) {
         self.forget_all();
+        self.ride.reset();
         self.pause();
     }
 }

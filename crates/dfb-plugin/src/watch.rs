@@ -195,7 +195,7 @@ pub struct Report {
     pub median_ms: f32,
     pub most_ms: f32,
     pub longest_ms: f32,
-    /// Steps that took longer than a step lasts.
+    /// Steps that took longer than half of what a step lasts.
     pub over: u32,
     /// Size of a block and how often it came.
     pub sizes: Vec<(usize, u32)>,

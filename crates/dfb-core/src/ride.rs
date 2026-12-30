@@ -31,12 +31,17 @@ const HISS: f32 = 1e-10;
 const SYLLABLE: f32 = 0.1;
 const COMPARED: f32 = 10.0;
 const NEAR: usize = 2;
+/// In less than so many seconds the band and the first word rise together by chance.
+const SOONEST: f32 = 1.0;
 /// In the own output there is always a rest of the band too, and that would look as if the desk made it far louder. So only
 /// moments count in which the network took at most so many times what it left, and of the last blocks of so many seconds
 /// of such moments also how loud the PA was at least against the own output: then the voice was louder than the band.
 const LEFT: f32 = 4.0;
 const BLOCKS: usize = 3;
 const BLOCK: f32 = 10.0;
+/// The PA's sound may come so many steps later than the own output, 32 ms. At the beginning of a word the desk would
+/// look far too quiet otherwise.
+const LATE: usize = 24;
 /// Numbers below this are nothing, see `canceller.rs`.
 const NOTHING: f32 = 1e-25;
 
@@ -75,6 +80,9 @@ pub(crate) struct Ride {
     sent: [f32; PLACES],
     /// The own output, when what was sent is all that the PA plays.
     own: [f32; PLACES],
+    /// The same in the last steps, the oldest one at `oldest`.
+    own_before: [[f32; PLACES]; LATE],
+    oldest: usize,
     desk: [Desk; PLACES],
     /// The newest block first, and the steps in it.
     least: [[f32; PLACES]; BLOCKS],
@@ -91,6 +99,8 @@ impl Ride {
             taken: [0.0; PLACES],
             sent: [0.0; PLACES],
             own: [0.0; PLACES],
+            own_before: [[0.0; PLACES]; LATE],
+            oldest: 0,
             desk: [Desk::default(); PLACES],
             least: [[f32::INFINITY; PLACES]; BLOCKS],
             steps: 0,
@@ -116,15 +126,17 @@ impl Ride {
         smooth(&mut self.sent, sent);
         if let Some(own) = own {
             smooth(&mut self.own, own);
+            let before = std::mem::replace(&mut self.own_before[self.oldest], self.own);
+            self.oldest = (self.oldest + 1) % LATE;
             let now = by_place(own, EVERY).into_iter().zip(by_place(sent, EVERY));
             let mut counts = false;
-            let speaks = heard(&self.own);
+            let speaks = heard(&before);
             let most = LEFT / (self.gain * self.gain);
             for (place, (desk, (own, sent))) in self.desk.iter_mut().zip(now).enumerate() {
-                if speaks(place) && self.taken[place] < most * self.own[place] {
+                if speaks(place) && self.taken[place] < most * before[place] {
                     counts = true;
                     desk.hear([own, sent]);
-                    let louder = self.sent[place] / self.own[place];
+                    let louder = self.sent[place] / before[place];
                     self.least[0][place] = self.least[0][place].min(louder);
                 }
             }
@@ -153,8 +165,11 @@ impl Ride {
         }
     }
 
-    /// How much louder the PA plays the own output at this place.
+    /// How much louder the PA plays the own output at this place, 0 while that is not known.
     fn through_the_desk(&self, place: usize) -> f32 {
+        if self.desk[place].steps < SOONEST * STEPS {
+            return 0.0;
+        }
         let near = &self.desk[place.saturating_sub(NEAR)..(place + NEAR + 1).min(PLACES)];
         let sum = |of: fn(&Desk) -> f32| near.iter().map(of).sum::<f32>();
         let along = (sum(|d| d.along) / (sum(|d| d.varies) + HISS * HISS)).max(0.0);
@@ -211,13 +226,20 @@ impl Ride {
         self.taken.fill(0.0);
         self.sent.fill(0.0);
         self.own.fill(0.0);
+        self.own_before.fill([0.0; PLACES]);
     }
 
-    /// Another hall, or another way through the desk.
+    /// Another way through the desk. How far it is turned down stays, for a voice that jumps up is what nobody wants in
+    /// front of a loudspeaker.
     pub(crate) fn forget(&mut self) {
         self.pause();
         self.forget_the_desk();
-        self.down = 0.0;
+    }
+
+    /// Another microphone.
+    pub(crate) fn reset(&mut self) {
+        self.forget();
+        (self.down, self.gain) = (0.0, 1.0);
     }
 }
 

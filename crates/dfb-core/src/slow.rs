@@ -266,16 +266,18 @@ impl Found {
     /// well, so it counts only as far as the network takes what the slow way expects for a return.
     ///
     /// Or a song of the PA was heard by that way, for that is no note of our own. Without this a network that does not
-    /// know the hall yet, and so keeps the songs, would never be told of it.
+    /// know the hall yet, and so keeps the songs, would never be told of it. `songs` says whether that can be: whether
+    /// the PA's sound is there, and what goes out is what the network kept.
     ///
     /// Only while the microphone stands still, though. When somebody walks with it no wave fits any more, and the hall
     /// answers as loud as before. Then what was confirmed stays, and a table that is too loud mends itself.
-    pub(crate) fn fades(&mut self) -> Option<&[f32]> {
+    pub(crate) fn fades(&mut self, songs: bool) -> Option<&[f32]> {
         if !std::mem::take(&mut self.new) {
             return None;
         }
         let sum = |of: &[f32]| of[TRUSTED].iter().sum::<f32>();
-        let now = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE).max(self.songs);
+        let songs = if songs { self.songs } else { 0.0 };
+        let now = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE).max(songs);
         self.confirmed = (REMAINS * self.confirmed + CONFIRMS * now).min(1.0);
         self.believed = now.max(self.confirmed);
         self.fades.iter_mut().for_each(|f| *f *= self.believed);
