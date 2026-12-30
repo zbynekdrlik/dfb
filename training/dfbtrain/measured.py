@@ -121,10 +121,11 @@ def lift(rng, irs):
     return signal.sosfilt(rooms.shelf(HIGH, min(np.arange(*TURNED_DB), key=misses)), irs)
 
 
-def make_room(rng, *places, front=False, colour=None):
+def make_room(rng, *places, front=False, colour=None, high=False):
     """The responses of a bank from measured ones, in the order a performer would pass them. The first
     place in `front` of a loudspeaker says how close it is for all of them. `colour` makes that of a PA that is known;
-    without it any PA and any channel are drawn."""
+    without it any PA and any channel are drawn. `high` draws how loud the high tones are as well: for the training,
+    for the halls that judge must stay as they were made."""
     pa = (colour or rooms.pa_colour)(rng)
     behind = 10 ** (-rng.uniform(0, 15) / 20)
     faster = np.exp(-np.arange(TAPS) / RATE * rng.uniform(0, 4))
@@ -148,7 +149,7 @@ def make_room(rng, *places, front=False, colour=None):
         x = signal.sosfilt(pa, x)
         at = max(1, late + (int(longer[k] * RATE) if len(places) == 2 else 0))
         irs[k, at:] = x[: TAPS - at]
-    return rooms.finish(irs if colour else lift(rng, irs))
+    return rooms.finish(lift(rng, irs) if high else irs)
 
 
 def bank(measured, part, path, count, seed, front=False):
@@ -161,15 +162,16 @@ def bank(measured, part, path, count, seed, front=False):
         raise FileNotFoundError(f"no measured halls for {part} in {measured}")
 
     weight = np.sqrt([len(h["x"]) for h in halls])
+    how = {"front": front, "high": part == "train"}
 
     def one():
         h = halls[rng.choice(len(halls), p=weight / weight.sum())]
         i = rng.integers(len(h["x"]))
         near = np.flatnonzero((h["speaker"] == h["speaker"][i]) & (np.arange(len(h["x"])) != i))
         if len(near) == 0:
-            return make_room(rng, h["x"][i], h["x"][i], front=front)
+            return make_room(rng, h["x"][i], h["x"][i], **how)
         near = near[np.argsort(np.abs(h["place"][near] - h["place"][i]), kind="stable")[:3]]
-        return make_room(rng, h["x"][i], h["x"][rng.choice(near)], front=front)
+        return make_room(rng, h["x"][i], h["x"][rng.choice(near)], **how)
 
     rooms.write_bank(path, (one() for _ in range(count)), count)
 
