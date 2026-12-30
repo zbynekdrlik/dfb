@@ -250,7 +250,10 @@ fn live(weights: &[u8], parts: Parts) -> Result<Live, LoadError> {
 
 /// A maker of processors and the delay they add, in samples.
 fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
-    if let Some((front, inner)) = name.split_once('+') {
+    // What stands behind the colon is a path or a program, whatever is in it.
+    if let Some((front, inner)) = name.split_once('+')
+        && !front.contains(':')
+    {
         // The kind of canceller, with `=<taps>,<stays>,<shift>` for experiments.
         let (kind, values) = front.split_once('=').unwrap_or((front, ""));
         let build: fn(&Make, Settings) -> Canceller<Box<dyn Processor>> = match kind {
@@ -276,14 +279,18 @@ fn processor(name: &str) -> Result<(Make, usize), Box<dyn Error>> {
             let hz = name["shift=".len()..].parse()?;
             Ok((Box::new(move || Box::new(PlainShift::new(hz))), 0))
         }
-        // An opponent in a program of its own.
-        Some(("pipe", line)) => {
+        // An opponent in a program of its own, `pipe=<samples>:` when its answer comes so much later.
+        Some((kind, line)) if kind == "pipe" || kind.starts_with("pipe=") => {
+            let delay = match kind.split_once('=') {
+                Some((_, samples)) => samples.parse()?,
+                None => 0,
+            };
             let line: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
             Pipe::new(line.clone()).ok_or("`pipe:` needs a program")?;
             let make = move || -> Box<dyn Processor> {
                 Box::new(Pipe::new(line.clone()).expect("looked at above"))
             };
-            Ok((Box::new(make), 0))
+            Ok((Box::new(make), delay))
         }
         Some(("net", path)) => {
             let weights = std::fs::read(path)?;
