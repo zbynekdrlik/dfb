@@ -1371,6 +1371,39 @@ mod tests {
         }
     }
 
+    /// All that goes out is moved by a few hertz, and nothing comes back. After a second it does not go along with what the
+    /// network kept any more, but it is no song of the PA for that.
+    #[test]
+    fn an_output_that_is_moved_is_no_song_of_the_pa() {
+        // A drum that is struck three times in a second and rings on.
+        let notes: Vec<f32> = (0..12 * 48_000)
+            .map(|n| {
+                let since = (n % 16_000) as f32 / 48_000.0;
+                let tones = [190.0f32, 430.0, 610.0, 790.0, 1_050.0]
+                    .map(|hz| (std::f32::consts::TAU * hz * since).sin() * (-6.0 * since).exp());
+                0.05 * tones.iter().sum::<f32>()
+            })
+            .collect();
+        let hiss = noise(notes.len(), 3);
+        for (hz, feed) in [(0.0, false), (3.0, false), (3.0, true)] {
+            // A network that keeps everything.
+            let sent = vec![vec![0.0; 513]; 1].into();
+            let mut c = Canceller::new(1024, 64, Knows { answer: 0.0, sent });
+            let mut search = c.search();
+            c.shift(hz);
+            let (mut pa, mut most) = ([0.0f32; 64], 0.0f32);
+            for (note, hiss) in notes.as_chunks::<64>().0.iter().zip(hiss.chunks(64)) {
+                let mut block: [f32; 64] = std::array::from_fn(|n| note[n] + 1e-4 * hiss[n]);
+                c.process_hop_with(&mut block, feed.then_some(&pa[..]));
+                pa = block.map(|b| 2.0 * b);
+                search.work();
+                most = most.max(c.believes_hall());
+            }
+            println!("moved by {hz} Hz, the PA heard: {feed}, the hall is believed up to {most}");
+            assert!(most < 0.1, "{hz} Hz, {feed}: {most}");
+        }
+    }
+
     /// The microphone is off during a song and longer, and the search goes on as if that time had not been. What the PA
     /// still plays into it when it is on again is no mistake. The same when nobody tells the canceller what the PA plays.
     #[test]
@@ -2032,6 +2065,27 @@ mod tests {
             assert!((-6.5..-2.0).contains(&at(10)), "{feed}: {} dB", at(10));
             assert!(at(17) > -0.3, "{feed}: {} dB afterwards", at(17));
         }
+    }
+
+    /// The PA was muted since the plug-in was loaded, and its sound is connected while somebody stands in front of a
+    /// loudspeaker.
+    #[test]
+    fn the_first_sound_of_the_pa_makes_nobody_louder_at_once() {
+        let sent = vec![vec![0.0; 513]; 1].into();
+        let mut c = Canceller::new(1024, 64, Knows { answer: 4.0, sent });
+        c.ride(Some(-1.0));
+        let voice = voice(4 * 48_000);
+        let mut before = 0.0;
+        for (k, v) in voice.as_chunks::<64>().0.iter().enumerate() {
+            let (mut block, there) = (*v, k >= 1_500);
+            c.process_hop_with(&mut block, there.then_some(&[0.0; 64]));
+            let now = c.down_db();
+            assert!(k != 1_500 || before < -6.0, "{before} dB");
+            assert!(now - before < 0.01, "from {before} to {now} dB in one step");
+            before = now;
+        }
+        c.reset();
+        assert_eq!(c.down_db(), 0.0, "another microphone begins anew");
     }
 
     /// A broken driver sends bits, and most of those that are no sound are

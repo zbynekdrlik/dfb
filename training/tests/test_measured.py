@@ -82,6 +82,23 @@ def test_a_hall_whistles_at_high_tones_often_enough_to_be_learned(tmp_path, fron
     assert 0.1 < high < 0.35, high
 
 
+@pytest.mark.parametrize("front", [False, True])
+def test_the_halls_that_judge_stay_as_they_were_made(tmp_path, monkeypatch, front):
+    """What the training needs must not change them, or no number is comparable with an earlier one."""
+    halls(tmp_path / "m", ["church", "aachen_chapel", "arvedi"])
+    x = np.stack([measured.trim(response(np.random.default_rng(k))) for k in range(6)])
+    line = np.array(["line01"] * 3 + ["line02"] * 3)
+    np.savez(tmp_path / "m" / "copenhagen_auditorium.npz", x=x, speaker=line, place=np.arange(6))
+    lifted = []
+    monkeypatch.setattr(measured, "lift", lambda rng, irs: lifted.append(len(irs)) or irs)
+    for part in ("valid", "test"):
+        measured.bank(tmp_path / "m", part, tmp_path / f"{part}.dfir", 3, seed=2, front=front)
+    measured.walks(tmp_path / "m", tmp_path / "walk.dfir", 2, seed=1, back=front)
+    assert not lifted
+    measured.bank(tmp_path / "m", "train", tmp_path / "train.dfir", 3, seed=2, front=front)
+    assert lifted == [2, 2, 2]
+
+
 def test_a_bank_that_is_made_again_leaves_the_one_in_use_alone(tmp_path):
     """A training reads from the file for as long as it runs."""
     path = tmp_path / "bank.dfir"

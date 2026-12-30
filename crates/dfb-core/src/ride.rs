@@ -358,6 +358,38 @@ mod tests {
         assert_eq!(run(LIMIT_DB - desk + 4.0, 16e-4), 0.0);
     }
 
+    /// The desk makes the voice 6 dB louder and needs a while for it. At the beginning of a word only the own output is
+    /// loud already, and that is no quiet desk.
+    #[test]
+    fn a_sound_of_the_pa_that_comes_later_is_no_quieter_one() {
+        let desk = 10.0 * 4f32.log10();
+        for late in [0, 1, 6, 20] {
+            for pause in [1, 6] {
+                let mut ride = riding();
+                let every = (2 + pause) * STEPS as usize;
+                let own = |k: Option<usize>| match k {
+                    Some(k) if k % every < 2 * STEPS as usize => 1e-4 * swings(k, 3.1),
+                    _ => 0.0,
+                };
+                let mut down = Vec::new();
+                for k in 0..60 * STEPS as usize {
+                    let pa = 4.0 * own(k.checked_sub(late));
+                    let taken = pa * 10f32.powf((LIMIT_DB - desk + 5.0) / 10.0);
+                    ride.hear(&[taken; BINS], &[pa; BINS], Some(&[own(Some(k)); BINS]));
+                    // While a word is said, from 10 s on.
+                    if k > 10 * STEPS as usize && k % every == 2 * STEPS as usize - 1 {
+                        down.push(ride.down_db());
+                    }
+                }
+                let least = down.iter().copied().fold(-MOST_DB, f32::max);
+                assert!(
+                    least < -3.5 && down.iter().all(|d| *d > -6.0),
+                    "{late} steps late, pauses of {pause} s: {down:?}"
+                );
+            }
+        }
+    }
+
     /// The band plays before the first word and between the songs, and a rest of it goes out here too. The first word
     /// afterwards must not be quieter for that.
     #[test]

@@ -926,6 +926,15 @@ mod tests {
     }
 
     #[test]
+    fn another_program_is_told_how_late_it_is() {
+        let delay = |name: &str| processor(name).map(|(_, delay)| delay).ok();
+        assert_eq!(delay("pipe:cat"), Some(0));
+        assert_eq!(delay("pipe=480:cat"), Some(480));
+        assert_eq!(delay("pipe=480:c++/cat -u"), Some(480));
+        assert_eq!(delay("pipe=x:cat"), None);
+    }
+
+    #[test]
     fn what_turns_down_is_all_that_ships_and_that() {
         let ride = live_kind("ride=-2.5").unwrap();
         assert!(ride.cut && ride.search);
