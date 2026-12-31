@@ -3,6 +3,7 @@
 mod canceller;
 mod fading;
 mod howl;
+mod nearer;
 mod network;
 mod ride;
 mod shift;

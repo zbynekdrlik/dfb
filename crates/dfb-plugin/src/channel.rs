@@ -115,6 +115,7 @@ impl Channel {
             watch.levels(mic, energy(canceller.back()), energy(step));
             watch.followed(canceller.follows_search(), canceller.believes_hall());
             watch.down(canceller.down_db());
+            watch.louder(canceller.nearer_db());
             if there {
                 watch.pa(played, canceller.first_heard().map(|n| n as f32 / ms));
             }

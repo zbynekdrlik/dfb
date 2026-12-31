@@ -1,0 +1,207 @@
+//! How much louder the hall answers now than its table says.
+//!
+//! The table of how the hall fades is learned from the last 12 s. Somebody who walks up to a loudspeaker is there long
+//! before it says so, and in the meantime the network is told 4 to 9 dB too little, just where the loop is loudest.
+//! What the network takes away against what is due by the table says it within half a second.
+//!
+//! A part of the voice is always taken with the return, below 1.5 kHz most of all. So only the higher tones are asked,
+//! in three regions, and the one that says the least decides: in front of a loudspeaker all of them come back louder.
+//! Once the table has learned the new place, what is due is as loud as what is taken, and nothing is added any more.
+
+use crate::fading::{DELAYS, EVERY, Fading, PLACES, by_place};
+
+/// Steps of 1.33 ms in a second.
+const STEPS: f32 = 750.0;
+/// What is taken and what is due are smoothed over so many seconds.
+const OVER: f32 = 0.4;
+/// 1.5 to 3, 3 to 6.4 and 6.4 to 12.4 kHz, in places of the table.
+const REGIONS: [std::ops::Range<usize>; 3] = [4..8, 8..17, 17..33];
+const FIRST: usize = REGIONS[0].start;
+const END: usize = REGIONS[2].end;
+/// Up to the first of these nothing is added, from the second on all of it, and never more than the third one, dB.
+const FROM_DB: f32 = 1.0;
+const ALL_DB: f32 = 3.0;
+const MOST_DB: f32 = 8.0;
+/// Where less than this is due nothing can be said.
+const AUDIBLE: f32 = 1e-10;
+/// The network is told again when it changes by so much, dB, or when nothing is added any more.
+const CHANGED_DB: f32 = 0.25;
+/// Numbers below this are nothing, see `canceller.rs`.
+const NOTHING: f32 = 1e-25;
+
+pub(crate) struct Nearer {
+    /// What is due by the table, at the places of the regions.
+    due_now: Fading,
+    /// The table as it was learned, and as it is told.
+    learned: Vec<f32>,
+    told: Vec<f32>,
+    taken: [f32; REGIONS.len()],
+    due: [f32; REGIONS.len()],
+    /// How much is added to the table that was told last, dB.
+    added: f32,
+}
+
+impl Nearer {
+    pub(crate) fn new() -> Self {
+        // Around each place.
+        let edges: Vec<usize> = (FIRST..=END).map(|p| p * EVERY - EVERY / 2).collect();
+        Self {
+            due_now: Fading::new(&edges),
+            learned: vec![0.0; DELAYS * PLACES],
+            told: vec![0.0; DELAYS * PLACES],
+            taken: [0.0; REGIONS.len()],
+            due: [0.0; REGIONS.len()],
+            added: 0.0,
+        }
+    }
+
+    /// How much is added now, dB.
+    pub(crate) fn added_db(&self) -> f32 {
+        self.added
+    }
+
+    /// The newest table of how the hall fades. Gives what is to be told.
+    pub(crate) fn learn(&mut self, table: &[f32]) -> &[f32] {
+        self.learned.copy_from_slice(table);
+        self.due_now.learn(table);
+        self.tell()
+    }
+
+    fn tell(&mut self) -> &[f32] {
+        let louder = 10f32.powf(self.added / 10.0);
+        for (t, l) in self.told.iter_mut().zip(&self.learned) {
+            *t = louder * l;
+        }
+        &self.told
+    }
+
+    /// The power of each frequency in the newest step, what was taken away and what was sent, and how far the hall is
+    /// believed, 0 to 1. Gives the table when it is to be told anew.
+    pub(crate) fn hear(&mut self, taken: &[f32], sent: &[f32], believed: f32) -> Option<&[f32]> {
+        let sent = by_place(sent, EVERY);
+        self.due_now.hear(sent[FIRST..END].iter().copied());
+        let taken = by_place(taken, EVERY);
+        for (k, places) in REGIONS.into_iter().enumerate() {
+            let due = &self.due_now.level[places.start - FIRST..places.end - FIRST];
+            let due = due.iter().map(|db| 10f32.powf(db / 10.0)).sum::<f32>();
+            let taken = taken[places].iter().sum::<f32>();
+            for (all, new) in [(&mut self.taken[k], taken), (&mut self.due[k], due)] {
+                *all += (new - *all) / (OVER * STEPS) + NOTHING;
+            }
+        }
+        if !(self.taken.iter().chain(&self.due).sum::<f32>()).is_finite() {
+            self.pause();
+        }
+        let added = self.louder_db(believed);
+        let little = added > 0.0 && (added - self.added).abs() < CHANGED_DB;
+        if little || added == self.added {
+            return None;
+        }
+        self.added = added;
+        Some(self.tell())
+    }
+
+    /// The table is as loud as the hall is believed. Without that a held note, in which nobody believes a hall, would
+    /// make one of itself.
+    fn louder_db(&self, believed: f32) -> f32 {
+        let of = |(taken, due): (&f32, &f32)| {
+            if *due < AUDIBLE {
+                0.0
+            } else {
+                10.0 * (believed * taken / due + 1e-9).log10()
+            }
+        };
+        let least = (self.taken.iter().zip(&self.due).map(of)).fold(MOST_DB, f32::min);
+        least.max(0.0) * ((least - FROM_DB) / (ALL_DB - FROM_DB)).clamp(0.0, 1.0)
+    }
+
+    /// After a break in the sound.
+    pub(crate) fn pause(&mut self) {
+        self.due_now.reset();
+        self.taken.fill(0.0);
+        self.due.fill(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BINS: usize = 513;
+    /// The hall answers 20 dB below what is sent, at once and at all tones.
+    const ANSWER: f32 = 0.01;
+
+    /// It knows the hall as far as it is `believed`, and was told of it.
+    fn knows(believed: f32) -> Nearer {
+        let mut nearer = Nearer::new();
+        let table: Vec<f32> = (0..DELAYS * PLACES)
+            .map(|k| f32::from(k < PLACES) * ANSWER * believed)
+            .collect();
+        nearer.learn(&table);
+        nearer
+    }
+
+    /// What is added after some seconds in which the hall answers so much louder (dB) at each frequency (Hz) than it did
+    /// when it was learned.
+    fn after(nearer: &mut Nearer, seconds: f32, believed: f32, louder: fn(f32) -> f32) -> f32 {
+        let taken: Vec<f32> = (0..BINS)
+            .map(|k| ANSWER * 10f32.powf(louder(k as f32 * 46.875) / 10.0))
+            .collect();
+        for _ in 0..(seconds * STEPS) as usize {
+            nearer.hear(&taken, &[1.0; BINS], believed);
+        }
+        nearer.added_db()
+    }
+
+    #[test]
+    fn a_louder_answer_is_told_within_a_second_and_taken_back() {
+        let mut nearer = knows(1.0);
+        assert_eq!(after(&mut nearer, 2.0, 1.0, |_| 0.0), 0.0);
+        let added = after(&mut nearer, 1.0, 1.0, |_| 6.0);
+        assert!((5.0..6.3).contains(&added), "{added} dB");
+        let told = nearer.told[10] / nearer.learned[10];
+        assert!(
+            (10.0 * told.log10() - added).abs() < 0.01,
+            "told {told} times"
+        );
+        // The table has learned the new place.
+        let louder: Vec<f32> = nearer.learned.iter().map(|l| 4.0 * l).collect();
+        nearer.learn(&louder);
+        let left = after(&mut nearer, 2.0, 1.0, |_| 6.0);
+        assert_eq!(left, 0.0);
+    }
+
+    #[test]
+    fn it_never_adds_more_than_eight_db() {
+        assert_eq!(after(&mut knows(1.0), 3.0, 1.0, |_| 20.0), MOST_DB);
+    }
+
+    /// A part of the voice that was taken with the return, or a howl.
+    #[test]
+    fn what_is_louder_at_some_tones_only_is_no_loudspeaker() {
+        for louder in [
+            |hz| if hz < 6_000.0 { 10.0 } else { 0.0 },
+            |hz| if hz > 3_500.0 { 10.0 } else { 0.0 },
+        ] {
+            assert_eq!(after(&mut knows(1.0), 2.0, 1.0, louder), 0.0);
+        }
+    }
+
+    /// Of a hall that is hardly believed only that part is due. What is taken beyond that says nothing.
+    #[test]
+    fn a_hall_that_nobody_believes_is_not_made_louder() {
+        assert_eq!(after(&mut knows(0.1), 2.0, 0.1, |_| 0.0), 0.0);
+        assert_eq!(after(&mut knows(0.0), 2.0, 0.0, |_| 20.0), 0.0);
+    }
+
+    #[test]
+    fn a_break_or_a_broken_number_leaves_nothing_behind() {
+        let mut nearer = knows(1.0);
+        after(&mut nearer, 1.0, 1.0, |_| 6.0);
+        nearer.pause();
+        assert_eq!(after(&mut nearer, 0.1, 1.0, |_| 0.0), 0.0);
+        nearer.hear(&[f32::NAN; BINS], &[1.0; BINS], 1.0);
+        let added = after(&mut nearer, 1.0, 1.0, |_| 6.0);
+        assert!((5.0..6.3).contains(&added), "{added} dB");
+    }
+}

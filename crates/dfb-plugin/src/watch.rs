@@ -48,6 +48,8 @@ pub struct Watch {
     believed: AtomicU32,
     /// How far everything was turned down at most, in thousandths of a dB.
     down: AtomicU32,
+    /// How much louder than it was learned the hall answered at most, in thousandths of a dB.
+    louder: AtomicU32,
     howls: Vec<AtomicU32>,
 }
 
@@ -70,6 +72,7 @@ impl Default for Watch {
             followed: AtomicU32::new(0),
             believed: AtomicU32::new(0),
             down: AtomicU32::new(0),
+            louder: AtomicU32::new(0),
             howls: zeros(HIGHEST / HERTZ + 1),
         }
     }
@@ -131,6 +134,11 @@ impl Watch {
         self.down.fetch_max((-1000.0 * db) as u32, Relaxed);
     }
 
+    /// How much louder the hall answers now than was learned of it, dB, never below 0.
+    pub fn louder(&self, db: f32) {
+        self.louder.fetch_max((1000.0 * db) as u32, Relaxed);
+    }
+
     pub fn howl(&self, hz: f32) {
         let class = (hz / HERTZ as f32).round() as usize;
         self.howls[class.min(HIGHEST / HERTZ)].fetch_add(1, Relaxed);
@@ -180,6 +188,7 @@ impl Watch {
                     believed: self.believed.load(Relaxed) as f32 / 1000.0,
                 }),
             down_db: Some(self.down.swap(0, Relaxed) as f32 / 1000.0).filter(|db| *db >= 0.1),
+            louder_db: Some(self.louder.swap(0, Relaxed) as f32 / 1000.0).filter(|db| *db >= 0.1),
             howls: (self.howls.iter().enumerate())
                 .map(|(class, c)| (class * HERTZ, c.swap(0, Relaxed)))
                 .filter(|(_, c)| *c > 0)
@@ -212,6 +221,8 @@ pub struct Report {
     pub search: Option<Searches>,
     /// How far everything was turned down at most, because the hall answered too loud.
     pub down_db: Option<f32>,
+    /// How much louder the hall answered at most than it had been learned: somebody walked up to a loudspeaker.
+    pub louder_db: Option<f32>,
     /// Frequency of a howl and how often it was cut.
     pub howls: Vec<(usize, u32)>,
 }
@@ -257,6 +268,7 @@ impl fmt::Display for Report {
                     100.0 * s.believed
                 )
             }),
+            (self.louder_db).map(|db| format!("hall up to {db:.1} dB louder than learned")),
             (self.down_db).map(|db| format!("turned down up to {db:.1} dB")),
             (!rang.is_empty()).then(|| format!("howls{rang}")),
         ]
@@ -391,6 +403,19 @@ mod tests {
         assert!(text.contains("; turned down up to 3.2 dB;"), "{text}");
         watch.down(-0.05);
         assert!(!watch.read().to_string().contains("turned"));
+    }
+
+    /// Somebody walked up to a loudspeaker.
+    #[test]
+    fn it_says_how_much_louder_the_hall_answered_than_it_was_learned() {
+        let watch = Watch::default();
+        for db in [0.0, 4.31, 2.0] {
+            watch.louder(db);
+        }
+        let text = watch.read().to_string();
+        let wanted = "; hall up to 4.3 dB louder than learned;";
+        assert!(text.contains(wanted), "{text}");
+        assert!(!watch.read().to_string().contains("louder"));
     }
 
     /// Songs while the microphone is off: against nothing no level can be said, but silent the PA is not.

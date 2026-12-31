@@ -20,6 +20,7 @@
 
 use crate::{
     Fault, HowlFilter, LoadError, Network, PairGain, Search, Shift, Stft,
+    nearer::Nearer,
     network::bad,
     ride::Ride,
     slow::{self, Found, Spectra},
@@ -578,6 +579,8 @@ pub struct Canceller<G> {
     wrong: f32,
     /// Turns everything down where the hall answers too loud.
     ride: Ride,
+    /// Tells the network of a louder hall before that is learned.
+    nearer: Nearer,
     /// Hears what goes out, when `sent` is all that the PA plays.
     own: Ear,
 }
@@ -602,6 +605,7 @@ impl<G: PairGain> Canceller<G> {
         let stft = Stft::new(n_fft, hop, gain);
         Self {
             ride: Ride::new(),
+            nearer: Nearer::new(),
             own: stft.ear(),
             stft,
             convolver: Convolver::new(hop),
@@ -671,6 +675,11 @@ impl<G: PairGain> Canceller<G> {
         self.ride.down_db()
     }
 
+    /// How much louder the hall answers now than was learned, dB, never below 0. The network is told so.
+    pub fn nearer_db(&self) -> f32 {
+        self.nearer.added_db()
+    }
+
     /// The frequency (Hz) of a howl that the last step has made sure of.
     pub fn caught(&self) -> Option<f32> {
         self.howls.as_ref().and_then(HowlFilter::caught)
@@ -736,6 +745,7 @@ impl<G: PairGain> Canceller<G> {
             shift.reset();
         }
         self.ride.pause();
+        self.nearer.pause();
         self.own.pause();
         // A look that is under way has lost its sound.
         self.learner.piece = PIECES;
@@ -826,10 +836,14 @@ impl<G: PairGain> Canceller<G> {
         // It learns from what the network and the cuts did, not from what is done to it afterwards.
         self.learn_from(block);
         if self.stft.gain().hears_all() {
+            let believed = self.believes_hall();
             let [taken, sent] = self.stft.taken_and_sent();
             let own = self.from_pa.then_some(&self.own.power[..]);
             self.ride.hear(taken, sent, own);
             self.ride.process(block);
+            if let Some(table) = self.nearer.hear(taken, sent, believed) {
+                self.stft.gain_mut().hall_fades(table);
+            }
         }
         self.mix(block, fault == Fault::Gain);
         if let Some(shift) = &mut self.shift {
@@ -900,6 +914,7 @@ impl<G: PairGain> Canceller<G> {
             // Without the PA's sound there is no song beside the own output, and a moved one would look like one.
             let songs = self.from_pa && self.shift.is_none();
             if let Some(table) = slow.fades(songs) {
+                let table = self.nearer.learn(table);
                 self.stft.gain_mut().hall_fades(table);
             }
         }
@@ -966,6 +981,7 @@ impl<G: PairGain> Canceller<G> {
         if let Some(slow) = &mut self.learner.slow {
             slow.forget();
             if let Some(nothing) = slow.fades(false) {
+                let nothing = self.nearer.learn(nothing);
                 self.stft.gain_mut().hall_fades(nothing);
             }
         }
@@ -2068,6 +2084,67 @@ mod tests {
             assert!((-6.5..-2.0).contains(&at(10)), "{feed}: {} dB", at(10));
             assert!(at(17) > -0.3, "{feed}: {} dB afterwards", at(17));
         }
+    }
+
+    /// Somebody stands for 10 s and then steps in front of a loudspeaker, where the hall answers 6 dB louder. The table
+    /// needs some 10 s to say so, the network is told within one.
+    #[test]
+    fn the_network_is_told_at_once_when_the_hall_answers_louder() {
+        /// Knows how loud the hall answers, and the loudest part of the table that it was told of.
+        struct Hears(Knows, f32);
+        impl FrameGain for Hears {
+            fn gains(&mut self, _: &[f32], _: &mut [f32]) {}
+            fn reset(&mut self) {}
+        }
+        impl PairGain for Hears {
+            fn hears_all(&self) -> bool {
+                true
+            }
+            fn gains_and_shares(&mut self, heard: &Heard, g: &mut [f32], s: &mut [f32]) {
+                self.0.gains_and_shares(heard, g, s);
+            }
+            fn hall_fades(&mut self, table: &[f32]) {
+                self.1 = table.iter().copied().fold(0.0, f32::max);
+            }
+        }
+        const S: usize = 48_000;
+        let words = whisper(12 * S);
+        let music = music(words.len());
+        // All that the PA plays comes back after 1000 samples, 12 dB below it and then 6.
+        let sent = vec![vec![0.0; 513]; 1_000 / 64].into();
+        let answer = 0.0;
+        let mut c = Canceller::new(1024, 64, Hears(Knows { answer, sent }, 0.0));
+        let mut search = c.search();
+        let mut hall = std::collections::VecDeque::from(vec![0.0f32; 1_000]);
+        let mut pa = [0.0f32; 64];
+        let mut told = Vec::new();
+        for (k, v) in words.as_chunks::<64>().0.iter().enumerate() {
+            let size = if k * 64 < 10 * S { 0.25 } else { 0.5 };
+            c.stft.gain_mut().0.answer = size * size;
+            let mut block = v.map(|v| v + size * hall.pop_front().unwrap());
+            c.process_hop_with(&mut block, Some(&pa));
+            // Five beats in a second.
+            let loud = if k / 75 % 2 == 0 { 1.0 } else { 0.01 };
+            pa = std::array::from_fn(|n| block[n] + loud * music[k * 64 + n]);
+            hall.extend(pa);
+            search.work();
+            told.push([c.nearer_db(), 10.0 * (c.stft.gain_mut().1 + 1e-9).log10()]);
+        }
+        let at = |tenths: usize| told[tenths * 75 - 1];
+        println!(
+            "added and told, dB: {:?}, {:?}, {:?}",
+            at(100),
+            at(105),
+            at(110)
+        );
+        assert!(at(100)[0] < 1.0, "{:?} while he stands", at(100));
+        assert!(at(110)[0] > 3.0, "{:?} a second later", at(110));
+        assert!(
+            at(110)[1] > at(100)[1] + 3.0,
+            "told {:?} and {:?}",
+            at(100),
+            at(110)
+        );
     }
 
     /// The PA was muted since the plug-in was loaded, and its sound is connected while somebody stands in front of a
