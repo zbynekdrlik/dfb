@@ -42,6 +42,11 @@ const TOP: f32 = 21_000.0;
 const FADES: f32 = 12.0;
 /// How strongly that is expected, against all that was heard.
 const EXPECTED: f64 = 1e-3;
+/// The power of a PA that is as good as silent, -80 dBFS. It is held against a way as if so much were always sent: the
+/// first samples of a PA that is just opened explain nothing of the voice before them, however loud a way is made.
+const SILENT_PA: f64 = 1e-8;
+/// A way before that leaves so many times the power that was heard is none. The next one begins from nothing.
+const ABSURD: f64 = 10.0;
 /// This part of what the network kept is taken out of the microphone first. All of it would be right if the network
 /// never kept a return; with real speech in our hall a half is already worse than a quarter.
 const VOICE: f32 = 0.25;
@@ -903,6 +908,19 @@ impl Solver {
         for (o, h) in one.iter_mut().zip(&heard) {
             *o = h - *o;
         }
+        // While the microphone was off, what arrives is left as a whole, by the right way too.
+        let power = |sound: &[f32]| -> f64 {
+            (sound.chunks_exact(self.hop).zip(&self.on))
+                .filter(|(_, on)| **on > 0.0)
+                .map(|(s, _)| exactly(s, s))
+                .sum()
+        };
+        // No number is not below it either.
+        let bearable = power(&one) <= ABSURD * power(&heard);
+        if !bearable {
+            way.fill(0.0);
+            one.copy_from_slice(&heard);
+        }
         self.find_weights(&one);
         // From here on the voice is not to be explained any more, as far as the network knows it.
         for (o, v) in one.iter_mut().zip(&self.kept) {
@@ -921,7 +939,9 @@ impl Solver {
             .collect();
         let sent = self.sent[taps..].to_vec();
         self.weigh(&sent, &mut other);
-        let counts = (EXPECTED * exactly(&other, &sent)) as f32;
+        // Four windows overlap, their squares add up to two, and half of the frequencies stand for all.
+        let silent = SILENT_PA * self.weights.iter().map(|w| f64::from(*w)).sum::<f64>() / 2.0;
+        let counts = (EXPECTED * (exactly(&other, &sent) + silent)) as f32;
 
         // Conjugate gradients on (what was sent, weighted, against itself + what is expected) * way = what was sent
         // against what was heard. The gradient at the way before is what it leaves, minus what is expected.
@@ -1067,6 +1087,28 @@ mod tests {
                 way[at]
             );
         }
+    }
+
+    /// The PA goes on while the microphone is off, for longer than the search looks back. What arrives then is no sign
+    /// of a wrong way.
+    #[test]
+    fn the_way_stays_while_the_microphone_is_off() {
+        let (taps, at) = (256, 40);
+        let mut solver = Solver::new(3_000.0, taps, 256, 20, 6, |_| 30.0);
+        let sent: Vec<f32> = noise(80 * 384).iter().map(|x| 0.1 * x).collect();
+        let mut before = 0.0;
+        for (k, piece) in sent.as_chunks::<384>().0.iter().enumerate() {
+            let on = k < 40;
+            let heard = |n: usize| 0.3 * n.checked_sub(at).map_or(0.0, |n| sent[n]);
+            let mic = (k * 384..(k + 1) * 384).map(|n| if on { heard(n) } else { 0.0 });
+            solver.hear(on, &[mic.collect(), piece.to_vec(), vec![0.0; 384]]);
+            solver.solve(at / 2);
+            if k == 39 {
+                before = solver.way[at];
+            }
+        }
+        assert!(before > 0.2, "{before}");
+        assert!(solver.way[at] > 0.2, "{} of {before}", solver.way[at]);
     }
 
     /// Whoever was away for longer than the ring goes on with what is there, and does not put a hole into the hall.
