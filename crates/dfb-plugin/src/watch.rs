@@ -51,6 +51,10 @@ pub struct Watch {
     /// How much louder than it was learned the hall answered at most, in thousandths of a dB.
     louder: AtomicU32,
     howls: Vec<AtomicU32>,
+    /// For whoever asks what is going on just now: energy of the microphone, of what goes out and of the PA, and how
+    /// many steps, howls and faults there were since the last time.
+    moment: [AtomicU64; 3],
+    moment_times: [AtomicU32; 3],
 }
 
 impl Default for Watch {
@@ -74,6 +78,8 @@ impl Default for Watch {
             down: AtomicU32::new(0),
             louder: AtomicU32::new(0),
             howls: zeros(HIGHEST / HERTZ + 1),
+            moment: Default::default(),
+            moment_times: Default::default(),
         }
     }
 }
@@ -88,15 +94,19 @@ impl Watch {
         self.times[class.min(CLASSES - 1)].fetch_add(1, Relaxed);
         self.longest_ns.fetch_max(took.as_nanos() as u64, Relaxed);
         self.over.fetch_add(u32::from(took > LIMIT), Relaxed);
+        self.moment_times[0].fetch_add(1, Relaxed);
     }
 
     pub fn fault(&self) {
         self.faults.fetch_add(1, Relaxed);
+        self.moment_times[2].fetch_add(1, Relaxed);
     }
 
     /// The energy of one step: at the microphone, expected to come back from the hall, going out.
     pub fn levels(&self, mic: f32, back: f32, out: f32) {
-        for (sum, energy) in self.levels.iter().zip([mic, back, out]) {
+        for (sum, energy) in
+            (self.levels.iter().chain(&self.moment[..2])).zip([mic, back, out, mic, out])
+        {
             if energy.is_finite() {
                 sum.fetch_add((energy.min(MOST) / UNIT) as u64, Relaxed);
             }
@@ -108,6 +118,7 @@ impl Watch {
         if energy.is_finite() {
             let parts = (energy.min(MOST) / UNIT) as u64;
             self.pa.fetch_add(parts, Relaxed);
+            self.moment[2].fetch_add(parts, Relaxed);
         }
         self.pa_steps.fetch_add(1, Relaxed);
         let first = first_ms.map_or(0, |ms| (ms * 1000.0) as u32);
@@ -142,6 +153,22 @@ impl Watch {
     pub fn howl(&self, hz: f32) {
         let class = (hz / HERTZ as f32).round() as usize;
         self.howls[class.min(HIGHEST / HERTZ)].fetch_add(1, Relaxed);
+        self.moment_times[1].fetch_add(1, Relaxed);
+    }
+
+    /// What went on since the last time this was asked for. It takes nothing from [`Watch::read`].
+    pub fn moment(&self) -> Moment {
+        let [mic, out, pa] = (self.moment.each_ref()).map(|sum| sum.swap(0, Relaxed) as f32);
+        let [steps, howls, faults] = self.moment_times.each_ref().map(|n| n.swap(0, Relaxed));
+        Moment {
+            steps,
+            mic,
+            out,
+            pa,
+            believed: self.believed.load(Relaxed) as f32 / 1000.0,
+            howls,
+            faults,
+        }
     }
 
     /// What has been counted since the last time this was asked for. Counted from the start, a dropout in the
@@ -195,6 +222,18 @@ impl Watch {
                 .collect(),
         }
     }
+}
+
+/// Energies in the same unit, whatever it is, and how far the hall is believed, 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moment {
+    pub steps: u32,
+    pub mic: f32,
+    pub out: f32,
+    pub pa: f32,
+    pub believed: f32,
+    pub howls: u32,
+    pub faults: u32,
 }
 
 /// Times in milliseconds; half of the steps are under the median, 99.9 % under `most_ms`.
@@ -289,6 +328,29 @@ impl fmt::Display for Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One is asked every second and the other every ten, and both hear of everything.
+    #[test]
+    fn a_moment_takes_nothing_from_the_log() {
+        let watch = Watch::default();
+        for _ in 0..3 {
+            watch.levels(2.0, 0.5, 1.0);
+            watch.pa(4.0, None);
+            watch.howl(1000.0);
+            watch.step(Duration::from_micros(200));
+        }
+        watch.fault();
+        watch.followed(0.1, 0.7);
+        let now = watch.moment();
+        assert_eq!((now.steps, now.howls, now.faults), (3, 3, 1));
+        assert_eq!((now.mic / now.out, now.pa / now.out), (2.0, 4.0));
+        assert_eq!(now.believed, 0.7);
+        assert_eq!(watch.moment().steps, 0);
+        let report = watch.read();
+        assert_eq!((report.steps, report.faults), (3, 1));
+        assert_eq!(report.howls, [(1000, 3)]);
+        assert!((report.out_db.unwrap() + 3.01).abs() < 0.01);
+    }
 
     #[test]
     fn it_tells_the_usual_time_from_the_rare_long_one() {

@@ -1,24 +1,19 @@
 //! Writes what the watch has counted into a file, from a thread of its own.
 
-use crate::{again::Again, watch::Watch};
+use crate::{again::Again, beat::Beat, unknown::Unknown, watch::Watch};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        mpsc::{self, RecvTimeoutError, Sender},
-    },
-    thread::JoinHandle,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const EVERY: Duration = Duration::from_secs(10);
 
-/// Ends the thread when it is dropped, after a last line.
+/// Ends when it is dropped, after a last line.
 pub struct Log {
-    end: Option<Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    _beat: Beat,
 }
 
 /// Where the files go: `DFB_LOG_DIR`, or the place for such files of the user who runs the host.
@@ -39,43 +34,22 @@ impl Log {
         fs::create_dir_all(folder)?;
         let mut file = new_file(folder)?;
         line(&mut file, about)?;
-        let (end, ended) = mpsc::channel();
-        let mut again = Again::default();
-        let thread = std::thread::Builder::new()
-            .name("dfb log".into())
-            .spawn(move || {
-                loop {
-                    let ending = ended.recv_timeout(time) != Err(RecvTimeoutError::Timeout);
-                    let now = watch.read();
-                    if !now.sizes.is_empty() {
-                        // A full disk must not end the sound; the next line tries again.
-                        let _ = line(&mut file, &now.to_string());
-                        if let Some(warning) = again.look(&now) {
-                            let _ = line(&mut file, &warning);
-                        }
-                    }
-                    if ending {
-                        return;
-                    }
+        let (mut again, mut unknown) = (Again::default(), Unknown::default());
+        let beat = Beat::start("dfb log", time, move || {
+            let now = watch.read();
+            if !now.sizes.is_empty() {
+                // A full disk must not end the sound; the next line tries again.
+                let _ = line(&mut file, &now.to_string());
+                for warning in [again.look(&now), unknown.look(&now)].iter().flatten() {
+                    let _ = line(&mut file, warning);
                 }
-            })?;
-        Ok(Self {
-            end: Some(end),
-            thread: Some(thread),
-        })
+            }
+        })?;
+        Ok(Self { _beat: beat })
     }
 }
 
-impl Drop for Log {
-    fn drop(&mut self) {
-        drop(self.end.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn seconds() -> f64 {
+pub(crate) fn seconds() -> f64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.unwrap_or_default().as_secs_f64()
 }

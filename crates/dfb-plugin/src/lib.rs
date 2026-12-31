@@ -2,10 +2,13 @@
 //! does with the sound stands in the modules.
 
 pub mod again;
+pub mod beat;
 pub mod beside;
 pub mod channel;
 pub mod log;
+pub mod now;
 pub mod steps;
+pub mod unknown;
 pub mod watch;
 pub mod weights;
 
@@ -14,6 +17,7 @@ use channel::{Channel, lower};
 use dfb_core::Search;
 use log::Log;
 use nice_plug::prelude::*;
+use now::Now;
 use std::{path::Path, sync::Arc};
 use watch::Watch;
 
@@ -21,10 +25,13 @@ use watch::Watch;
 pub struct Dfb {
     settings: Arc<Settings>,
     channel: Option<Channel>,
+    watch: Arc<Watch>,
     /// Both channels of a track as one, and both of what the PA plays.
     mono: Vec<f32>,
     pa: Vec<f32>,
     log: Option<Log>,
+    /// What it does just now, for others to show. Only in the host, not in every test.
+    now: Option<Now>,
     search: Option<Slow>,
 }
 
@@ -126,6 +133,7 @@ impl Dfb {
                 about += &format!("; NOTHING IS FILTERED, the microphone goes through lower: {e}")
             }
         }
+        self.watch = watch.clone();
         self.log = folder.and_then(|folder| {
             Log::start(folder, &about, watch)
                 .map_err(|e| nice_error!("dfb: no log in {}: {e}", folder.display()))
@@ -202,11 +210,18 @@ impl Plugin for Dfb {
         let most = config.max_buffer_size as usize;
         self.prepare(config.sample_rate, most, log::folder().as_deref());
         self.search(config.process_mode);
+        // A host that writes a file has nobody who looks at it.
+        let live = config.process_mode != ProcessMode::Offline && self.channel.is_some();
+        self.now = (live.then(now::folder).flatten()).and_then(|folder| {
+            Now::start(&folder, self.watch.clone())
+                .map_err(|e| nice_error!("dfb: nothing to show in {}: {e}", folder.display()))
+                .ok()
+        });
         true
     }
 
     fn deactivate(&mut self) {
-        (self.log, self.search) = (None, None);
+        (self.log, self.now, self.search) = (None, None, None);
     }
 
     fn reset(&mut self) {

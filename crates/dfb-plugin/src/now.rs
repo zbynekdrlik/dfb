@@ -1,0 +1,163 @@
+//! Says once a second in one small file what the module does just now, for a program that shows it to the engineer. A
+//! module that is switched on and does nothing looks like one that works.
+
+use crate::{
+    beat::Beat,
+    log::seconds,
+    watch::{Moment, Watch},
+};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+const EVERY: Duration = Duration::from_secs(1);
+const FILE: &str = "now.json";
+/// The hall is known when it is believed so far.
+const KNOWN: f32 = 0.5;
+
+/// Where the file goes: `DFB_LOG_DIR`, or the place that every user of the computer can read, or beside the log.
+pub fn folder() -> Option<PathBuf> {
+    let of = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    of("DFB_LOG_DIR")
+        .or_else(|| of("ProgramData").map(|p| p.join("dfb")))
+        .or_else(crate::log::folder)
+}
+
+/// Ends with the module. The file stays, and whoever reads it sees by its time that nothing runs.
+pub struct Now {
+    _beat: Beat,
+}
+
+impl Now {
+    pub fn start(folder: &Path, watch: Arc<Watch>) -> io::Result<Self> {
+        Self::every(EVERY, folder, watch)
+    }
+
+    fn every(time: Duration, folder: &Path, watch: Arc<Watch>) -> io::Result<Self> {
+        fs::create_dir_all(folder)?;
+        let (file, new) = (folder.join(FILE), folder.join(format!("{FILE}.new")));
+        let beat = Beat::start("dfb now", time, move || {
+            let moment = watch.moment();
+            if moment.steps > 0 {
+                // Under another name first, so that nobody reads half of it. When it fails the next one will do.
+                let _ = fs::write(&new, says(&moment, seconds()))
+                    .and_then(|()| fs::rename(&new, &file));
+            }
+        })?;
+        Ok(Self { _beat: beat })
+    }
+}
+
+/// `waits`: the PA is silent, or the microphone is off and the hall not known yet. `looks`: both are heard and the hall is
+/// not known yet. `knows`: it is, and what comes back from it is taken away.
+fn says(now: &Moment, at: f64) -> String {
+    let state = if now.pa <= 0.0 {
+        "waits"
+    } else if now.believed >= KNOWN {
+        "knows"
+    } else if now.mic > 0.0 {
+        "looks"
+    } else {
+        "waits"
+    };
+    let takes = if now.mic > 0.0 && now.out > 0.0 {
+        (10.0 * (now.mic / now.out).log10()).max(0.0)
+    } else {
+        0.0
+    };
+    format!(
+        "{{\"at\": {at:.1}, \"state\": \"{state}\", \"takes_db\": {takes:.1}, \"howls\": {}, \"fault\": {}}}\n",
+        now.howls,
+        now.faults > 0
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MOMENT: Moment = Moment {
+        steps: 750,
+        mic: 2.0,
+        out: 1.0,
+        pa: 1.0,
+        believed: 1.0,
+        howls: 0,
+        faults: 0,
+    };
+
+    fn state(now: Moment) -> String {
+        let text = says(&now, 0.0);
+        text.split('"').nth(5).unwrap().to_string()
+    }
+
+    #[test]
+    fn it_tells_waiting_and_looking_from_working() {
+        assert_eq!(state(MOMENT), "knows");
+        assert_eq!(
+            state(Moment {
+                believed: 0.2,
+                ..MOMENT
+            }),
+            "looks"
+        );
+        let silent = Moment { pa: 0.0, ..MOMENT };
+        assert_eq!(state(silent), "waits", "whatever it made of its own output");
+        let off = Moment {
+            mic: 0.0,
+            out: 0.0,
+            ..MOMENT
+        };
+        assert_eq!(
+            state(off),
+            "knows",
+            "the hall is not forgotten when a microphone is muted"
+        );
+        assert_eq!(
+            state(Moment {
+                believed: 0.0,
+                ..off
+            }),
+            "waits"
+        );
+    }
+
+    #[test]
+    fn the_whole_line() {
+        let now = Moment {
+            howls: 2,
+            faults: 1,
+            ..MOMENT
+        };
+        let line =
+            r#"{"at": 1798711200.1, "state": "knows", "takes_db": 3.0, "howls": 2, "fault": true}"#;
+        assert_eq!(says(&now, 1_798_711_200.12), format!("{line}\n"));
+        let louder = Moment { out: 4.0, ..MOMENT };
+        assert!(says(&louder, 0.0).contains("\"takes_db\": 0.0,"));
+    }
+
+    #[test]
+    fn the_file_follows_the_sound_and_stays_as_it_is_without_any() {
+        let folder = std::env::temp_dir().join(format!("dfb-now-{}", std::process::id()));
+        let watch = Arc::new(Watch::default());
+        let now = Now::every(Duration::from_millis(5), &folder, watch.clone()).unwrap();
+        let read = || fs::read_to_string(folder.join(FILE)).unwrap_or_default();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(read(), "", "nothing was heard yet");
+        let began = std::time::Instant::now();
+        while !read().contains("\"looks\"") {
+            assert!(began.elapsed() < Duration::from_secs(20), "{}", read());
+            watch.levels(1.0, 0.0, 1.0);
+            watch.pa(1.0, None);
+            watch.step(Duration::from_micros(200));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(now);
+        assert!(read().ends_with("}\n"));
+        assert!(!folder.join("now.json.new").exists());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}
