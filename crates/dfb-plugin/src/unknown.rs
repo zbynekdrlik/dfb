@@ -86,4 +86,17 @@ mod tests {
         let all = said((0..14).map(|k| look((k % 2 == 0).then_some(-14.0), 0.0)));
         assert_eq!(all, [10]);
     }
+
+    /// Its thread could not be started, or has ended. Then the hall stays unknown for sure.
+    #[test]
+    fn a_search_that_does_not_run_is_said_too() {
+        let mut unknown = Unknown::default();
+        let said = (0..6).find_map(|_| {
+            let watch = Watch::default();
+            watch.levels(1.0, 0.0, 1.0);
+            watch.pa(0.1, None);
+            unknown.look(&watch.read())
+        });
+        assert!(said.unwrap_or_default().contains("no search runs"));
+    }
 }

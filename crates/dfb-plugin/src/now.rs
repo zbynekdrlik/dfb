@@ -78,6 +78,8 @@ fn says(now: &Moment, at: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::Channel;
+    use dfb_core::Network;
 
     const MOMENT: Moment = Moment {
         steps: 750,
@@ -137,6 +139,52 @@ mod tests {
         assert_eq!(says(&now, 1_798_711_200.12), format!("{line}\n"));
         let louder = Moment { out: 4.0, ..MOMENT };
         assert!(says(&louder, 0.0).contains("\"takes_db\": 0.0,"));
+    }
+
+    /// The hiss of a converter is no PA that plays, and none of a microphone that is open.
+    #[test]
+    fn a_hiss_is_nothing_that_is_heard() {
+        let watch = Watch::default();
+        let hiss = 1e-10 * 48_000.0;
+        let now = |mic: f32, pa: f32| {
+            watch.block(48_000);
+            watch.levels(mic, 0.0, mic);
+            watch.pa(pa, None);
+            watch.step(Duration::from_micros(200));
+            state(watch.moment())
+        };
+        assert_eq!(now(10.0, 10.0), "looks");
+        assert_eq!(now(10.0, hiss), "waits", "the PA is muted");
+        assert_eq!(now(hiss, 10.0), "waits", "the microphone is off");
+    }
+
+    /// Switched off the microphone goes out lower. That is nothing that the module takes away.
+    #[test]
+    fn switched_off_it_says_so() {
+        let net = Network::load(include_bytes!("../../../models/voice.dfnn")).unwrap();
+        let watch = Arc::new(Watch::default());
+        let mut channel = Channel::new(48_000.0, net, watch.clone()).unwrap();
+        let mut now = |amount: f32, off: bool| {
+            channel.set(amount, off, 12.0);
+            for k in 0..200 {
+                let mut sound: Vec<f32> = (0..64)
+                    .map(|n| 0.1 * (0.07 * (64 * k + n) as f32).sin())
+                    .collect();
+                let pa = sound.clone();
+                channel.run(&mut sound, &pa);
+            }
+            says(&watch.moment(), 0.0)
+        };
+        assert!(!now(1.0, false).contains("\"off\""));
+        for (amount, off) in [(1.0, true), (0.0, false)] {
+            now(amount, off);
+            let text = now(amount, off);
+            assert!(
+                text.contains("\"state\": \"off\", \"takes_db\": 0.0"),
+                "{text}"
+            );
+        }
+        assert!(!now(1.0, false).contains("\"off\""));
     }
 
     #[test]
