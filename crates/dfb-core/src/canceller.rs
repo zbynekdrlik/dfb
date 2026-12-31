@@ -395,7 +395,9 @@ impl Learner {
             *v = h * (4.0 * at * (1.0 - at)).powi(2);
         }
         whole.there(mic);
-        let power = mic[slow::TRUSTED].iter().map(|c| c.norm_sqr()).sum();
+        // Half of the frequencies stand for all, and the soft ends leave 0.41 of the power.
+        let whole_power = 0.5 * 0.41 * (2 * block * block) as f32;
+        let power = mic[slow::TRUSTED].iter().map(|c| c.norm_sqr()).sum::<f32>() / whole_power;
         for (sound, out) in [(&self.heard, mic), (&self.taken, taken)] {
             whole.time[..block].fill(0.0);
             for (k, v) in whole.time[block..].iter_mut().enumerate() {

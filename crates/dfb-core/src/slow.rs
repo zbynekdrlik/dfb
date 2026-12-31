@@ -80,6 +80,8 @@ pub(crate) const TRUSTED: std::ops::RangeInclusive<usize> = 4..=12;
 /// But only while the microphone hears so many times (10 dB) more there than when it was quietest lately. The noise of
 /// a room can be foretold from its own beginning, and a network takes some of every noise.
 const SOUNDS: f32 = 10.0;
+/// And never when it is quieter there than -70 dBFS: steps and doors in a quiet room stand out of it as well.
+const NOBODY: f32 = 1e-7;
 /// Lately are the last one or two times so many looks, 2 to 4 s, in which every speaker is quiet for a moment.
 const LATELY: usize = 375;
 /// How loud it is now follows with this share, about 50 ms.
@@ -169,7 +171,7 @@ impl Evidence {
         now: 0.0,
     };
 
-    /// One look: the power of the microphone, how much of what is expected the network took, and all of that.
+    /// One look: the mean power of the microphone, how much of what is expected the network took, and all of that.
     fn look(&mut self, mic: f32, agreed: f32, expected: f32) {
         if mic <= 0.0 {
             // It is off.
@@ -184,7 +186,7 @@ impl Evidence {
         }
         let [before, last] = &mut self.quietest;
         *last = last.min(self.level);
-        if self.level > SOUNDS * before.min(*last) {
+        if self.level > (SOUNDS * before.min(*last)).max(NOBODY) {
             self.agreed = HOLD * self.agreed + agreed;
             self.expected = HOLD * self.expected + expected;
             self.new = true;
