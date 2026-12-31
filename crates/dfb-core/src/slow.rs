@@ -68,6 +68,12 @@ const HALL_THERE: [f32; 2] = [0.25, 0.45];
 /// that is quiet, for it comes soon and sounds like the voice. Against the own output as much is also taken of our own
 /// recordings, which know no PA.
 const HALL_HEARD: [f32; 2] = [0.08, 0.25];
+/// Without the PA's sound the room around whoever speaks looks like a hall as well. In our own recordings it answers 16 to
+/// 22 dB below the voice between 750 and 1125 Hz, a PA that comes near to ringing 14 dB below it and louder. Below the
+/// first number nothing of it is believed, from the second one on all.
+const ROOM_DB: [f32; 2] = [-19.0, -16.0];
+/// The places of the table that make these frequencies.
+const ROOM_AT: std::ops::Range<usize> = 2..4;
 /// What it said last falls with this share after each search in which nobody is heard, about 1 s: the end of a held note may
 /// be wrong.
 const FALLS: f32 = 0.9;
@@ -141,6 +147,18 @@ pub(crate) fn pair(hop: usize) -> (Found, Search) {
 /// How far to believe in a return of which the network took so much, 0 to 1.
 fn agrees(taken: f32, expected: f32, [least, enough]: [f32; 2]) -> f32 {
     ((taken / (expected + 1e-3) - least) / (enough - least)).clamp(0.0, 1.0)
+}
+
+/// Whether a hall that fades like this answers louder than the room around a voice does, 0 to 1.
+fn louder_than_a_room(fades: &[f32]) -> f32 {
+    let places = fades
+        .as_chunks::<PLACES>()
+        .0
+        .iter()
+        .flat_map(|at| &at[ROOM_AT]);
+    let db = 10.0 * (places.sum::<f32>() / ROOM_AT.len() as f32 + 1e-9).log10();
+    let [least, enough] = ROOM_DB;
+    ((db - least) / (enough - least)).clamp(0.0, 1.0)
 }
 
 /// Of the microphone, of what the network took, and of what the quick and the slow way expect.
@@ -353,6 +371,8 @@ impl Found {
     /// know the hall yet, and so keeps the songs, would never be told of it. That can only be when the PA's sound is there,
     /// `from_pa`, and what goes out is what the network kept, not `moved`.
     ///
+    /// Without the PA's sound the answer must be louder than that of a room in which somebody speaks, [`ROOM_DB`].
+    ///
     /// Only while the microphone stands still, though. When somebody walks with it no wave fits any more, and the hall
     /// answers as loud as before. Then what was confirmed stays, and a table that is too loud mends itself.
     pub(crate) fn fades(&mut self, from_pa: bool, moved: bool) -> Option<(&[f32], f32)> {
@@ -360,7 +380,13 @@ impl Found {
             return None;
         }
         let songs = if from_pa && !moved { self.songs } else { 0.0 };
-        let [now, confirmed] = self.evidence.answer(from_pa).map(|e| e.max(songs));
+        let loud = if from_pa {
+            1.0
+        } else {
+            louder_than_a_room(&self.fades)
+        };
+        let answer = self.evidence.answer(from_pa);
+        let [now, confirmed] = answer.map(|e| (loud * e).max(songs));
         self.confirmed = (REMAINS * self.confirmed + CONFIRMS * confirmed).min(1.0);
         self.believed = now.max(self.confirmed);
         Some((&self.fades, self.believed))
