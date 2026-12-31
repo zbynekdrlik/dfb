@@ -1,7 +1,7 @@
 """Recordings of an own microphone and hall, for `dfbtrain.train --own <folder>`.
 
 They stay in one folder that nobody else can read, apart from the public ones, on our own computers: see the
-rules in `AGENTS.md`. Neither the folder nor the weights that learned from it go into this repository.
+rules in `AGENTS.md`. The weights that learned from it may be published, the folder may not.
 """
 
 import argparse
