@@ -70,6 +70,13 @@ const CONFIRMS: f32 = 0.032;
 const REMAINS: f32 = 0.9993;
 /// Between these frequencies of a look, 0.4 to 1.1 kHz, the network says whether there is a hall to fade at all.
 const TRUSTED: std::ops::RangeInclusive<usize> = 4..=12;
+/// But only while the microphone hears so many times (10 dB) more there than when it was quietest lately. The noise of
+/// a room can be foretold from its own beginning, and a network takes some of every noise.
+const SOUNDS: f32 = 10.0;
+/// Lately are the last one or two times so many looks, 2 to 4 s, in which every speaker is quiet for a moment.
+const LATELY: usize = 375;
+/// How loud it is now follows with this share, about 50 ms.
+const LEVEL: f32 = 0.1;
 /// A song of the PA says so as well. The own output comes out of the PA within so many samples at the low rate, 40 ms;
 /// what is remembered of both counts with this share after each search, about 2 s; and it is a song when more than the
 /// first part of the PA's sound is not the own output, surely from the second part on.
@@ -130,6 +137,65 @@ fn agrees(taken: f32, expected: f32, [least, enough]: [f32; 2]) -> f32 {
 /// Of the microphone, of what the network took, and of what the quick and the slow way expect.
 pub(crate) type Spectra = [Vec<Complex32>; 4];
 
+/// Whether the network takes for a return what the slow way expects, between the frequencies in [`TRUSTED`] and while
+/// somebody is heard.
+struct Evidence {
+    agreed: f32,
+    expected: f32,
+    /// How loud the microphone is, and how quiet it was in the looks before the last ones and in the last ones.
+    level: f32,
+    quietest: [f32; 2],
+    looks: usize,
+    /// Whether anything counted since the last answer, and that answer.
+    new: bool,
+    now: f32,
+}
+
+impl Evidence {
+    const NONE: Self = Self {
+        agreed: 0.0,
+        expected: 0.0,
+        level: 0.0,
+        quietest: [f32::INFINITY; 2],
+        looks: 0,
+        new: false,
+        now: 0.0,
+    };
+
+    /// One look: the power of the microphone, how much of what is expected the network took, and all of that.
+    fn look(&mut self, mic: f32, agreed: f32, expected: f32) {
+        if mic <= 0.0 {
+            // It is off.
+            return;
+        }
+        let share = if self.level > 0.0 { LEVEL } else { 1.0 };
+        self.level += share * (mic - self.level);
+        self.looks += 1;
+        if self.looks == LATELY {
+            self.looks = 0;
+            self.quietest = [self.quietest[1], f32::INFINITY];
+        }
+        let [before, last] = &mut self.quietest;
+        *last = last.min(self.level);
+        if self.level > SOUNDS * before.min(*last) {
+            self.agreed = HOLD * self.agreed + agreed;
+            self.expected = HOLD * self.expected + expected;
+            self.new = true;
+        }
+    }
+
+    /// How far that speaks for a hall, 0 to 1, and how far it was confirmed since the last time.
+    fn answer(&mut self) -> [f32; 2] {
+        if std::mem::take(&mut self.new) {
+            self.now = agrees(self.agreed, self.expected, HALL_THERE);
+            [self.now; 2]
+        } else {
+            self.now *= REMAINS;
+            [self.now, 0.0]
+        }
+    }
+}
+
 /// The canceller's end: takes the sound, gives the way, and knows how far to trust it.
 pub(crate) struct Found {
     link: Arc<Link>,
@@ -163,6 +229,7 @@ pub(crate) struct Found {
     fades: Vec<f32>,
     songs: f32,
     new: bool,
+    evidence: Evidence,
     pub(crate) believed: f32,
     /// What of that remains when nothing confirms it any more.
     confirmed: f32,
@@ -195,6 +262,7 @@ impl Found {
             fades: vec![0.0; DELAYS * PLACES],
             songs: 0.0,
             new: false,
+            evidence: Evidence::NONE,
             believed: 0.0,
             confirmed: 0.0,
         }
@@ -281,10 +349,9 @@ impl Found {
         if !std::mem::take(&mut self.new) {
             return None;
         }
-        let sum = |of: &[f32]| of[TRUSTED].iter().sum::<f32>();
         let songs = if songs { self.songs } else { 0.0 };
-        let now = agrees(sum(&self.agreed), sum(&self.expected), HALL_THERE).max(songs);
-        self.confirmed = (REMAINS * self.confirmed + CONFIRMS * now).min(1.0);
+        let [now, confirmed] = self.evidence.answer().map(|e| e.max(songs));
+        self.confirmed = (REMAINS * self.confirmed + CONFIRMS * confirmed).min(1.0);
         self.believed = now.max(self.confirmed);
         Some((&self.fades, self.believed))
     }
@@ -297,6 +364,7 @@ impl Found {
     /// what the quick and the slow way expect there.
     pub(crate) fn judge(&mut self, spectra: &Spectra) {
         let bins = self.share.len();
+        let mut heard = [0.0; 3];
         for k in 0..bins {
             let [mic, taken, quick, slow] = spectra.each_ref().map(|s| s[k]);
             let (left, apart) = (mic - quick, slow - quick);
@@ -311,7 +379,14 @@ impl Found {
             ] {
                 *sum = HOLD * *sum + part * loud;
             }
+            if TRUSTED.contains(&k) {
+                heard[0] += mic.norm_sqr();
+                heard[1] += (taken * slow.conj()).re * loud;
+                heard[2] += slow.norm_sqr() * loud;
+            }
         }
+        let [mic, agreed, expected] = heard;
+        self.evidence.look(mic, agreed, expected);
         for k in 0..bins {
             let near = k.saturating_sub(WIDE)..=(k + WIDE).min(bins - 1);
             let sum = |of: &[f32]| of[near.clone()].iter().sum::<f32>();
@@ -356,6 +431,7 @@ impl Found {
         self.fades.fill(0.0);
         self.songs = 0.0;
         (self.known, self.new) = (false, true);
+        self.evidence = Evidence::NONE;
         (self.believed, self.confirmed) = (0.0, 0.0);
         self.taken = self.pushed / self.every + 1;
         self.link.begins.store(self.taken, Release);
