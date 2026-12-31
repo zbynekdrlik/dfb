@@ -11,6 +11,7 @@ use crate::{
     HOP,
     chain::Chain,
     closed_loop::{ClosedLoop, Nothing, Processor, Run},
+    dents::dented,
     from_db,
     hand::Moves,
     hang::hangs_db,
@@ -265,6 +266,9 @@ impl<'a> Trial<'a> {
         let measured = !silence && matches!(event, Event::Nothing);
         let before: &[f32] = if measured { &self.before } else { &[] };
         let played = self.played.filter(|_| measured);
+        if measured {
+            self.p.follow(&[before, &self.voice].concat());
+        }
         let mut source = [before, if silence { &self.longer } else { &self.voice }].concat();
         for (s, d) in source.iter_mut().zip(played.iter().flat_map(|p| &p.direct)) {
             *s += d;
@@ -431,7 +435,10 @@ impl<'a> Trial<'a> {
     fn beside(&mut self, gain_db: f32, delay: usize) -> Beside {
         let (run, clean) = self.pass(gain_db, false, &Event::Nothing);
         let beside = self.stands_out(&clean, delay);
+        let kept = (self.p.followed()).and_then(|f| f.get(self.before.len()..));
         Beside {
+            // The gains need one step, whatever the processing waits for beside them.
+            dented: kept.map(|kept| dented(&self.voice, kept, HOP)),
             hall_db: self.voice_in(&run.speaker, delay),
             swell_db: beside.swell_db(),
             whistle: beside.whistle(),
@@ -524,6 +531,9 @@ pub struct Beside {
     /// voice whistles less at the same gain, so two of them are compared at the same of this.
     pub hall_db: f32,
     pub swell_db: f32,
+    /// The part of the voice that is missing for a moment, see [`dented`]. `None` for a processing that cannot say what it
+    /// does to the voice alone.
+    pub dented: Option<f32>,
     /// The loudest tone that stands beside the voice for a quarter of a second, see [`StandsOut::whistle`].
     pub whistle: Whistle,
     pub hangs_db: Option<f32>,

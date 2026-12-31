@@ -256,6 +256,11 @@ impl<G: FrameGain> Stft<G> {
         self.gain.reset();
     }
 
+    /// What it gave each frequency in the last step.
+    pub fn gains(&self) -> &[f32] {
+        &self.gains
+    }
+
     pub fn gain(&self) -> &G {
         &self.gain
     }

@@ -1,7 +1,8 @@
 //! The code that will ship, as one processor in the loop.
 
 use crate::{HOP, closed_loop::Processor};
-use dfb_core::{Canceller, LoadError, Network, Search, Shift, Stft};
+use dfb_core::{Canceller, FrameGain, LoadError, Network, Search, Shift, Stft};
+use std::sync::{Arc, Mutex};
 
 pub struct VoiceFilter(Stft<Network>);
 
@@ -33,6 +34,51 @@ impl Processor for VoiceFilter {
     }
 }
 
+/// The gains somebody else gave.
+struct Given(Arc<Mutex<Vec<f32>>>);
+
+impl FrameGain for Given {
+    fn gains(&mut self, _: &[f32], out: &mut [f32]) {
+        out.copy_from_slice(&self.0.lock().expect("nobody panics with it"));
+    }
+    fn reset(&mut self) {}
+}
+
+/// A voice alone that goes through the same gains as all that is heard.
+struct Followed {
+    /// The steps to come are untouched, those before are what became of them.
+    voice: Vec<f32>,
+    done: usize,
+    gains: Arc<Mutex<Vec<f32>>>,
+    stft: Stft<Given>,
+}
+
+impl Followed {
+    fn new(voice: &[f32], bins: usize) -> Self {
+        let gains = Arc::new(Mutex::new(vec![1.0; bins]));
+        let stft = Stft::new(2 * (bins - 1), HOP, Given(gains.clone()));
+        Self {
+            voice: voice.to_vec(),
+            done: 0,
+            gains,
+            stft,
+        }
+    }
+
+    fn step(&mut self, gains: Option<&[f32]>) {
+        let mut now = self.gains.lock().expect("nobody panics with it");
+        match gains {
+            Some(gains) => now.copy_from_slice(gains),
+            None => now.fill(1.0),
+        }
+        drop(now);
+        if let Some(block) = self.voice.get_mut(self.done..self.done + HOP) {
+            self.stft.process_hop(block);
+            self.done += HOP;
+        }
+    }
+}
+
 /// The network with its canceller and the cuts, as it will ship.
 pub struct Live {
     canceller: Canceller<Network>,
@@ -44,6 +90,7 @@ pub struct Live {
     feed: bool,
     /// What the PA played one step ago. `None` outside of a loop, where nothing comes back.
     pa: Option<[f32; HOP]>,
+    voice: Option<Followed>,
 }
 
 impl Live {
@@ -59,6 +106,7 @@ impl Live {
             shift_hz,
             feed: false,
             pa: None,
+            voice: None,
         })
     }
 
@@ -83,6 +131,15 @@ impl Processor for Live {
         if let Some(search) = &mut self.search {
             search.work();
         }
+        if let Some(voice) = &mut self.voice {
+            voice.step((!self.canceller.asleep()).then(|| self.canceller.gains()));
+        }
+    }
+    fn follow(&mut self, voice: &[f32]) {
+        self.voice = Some(Followed::new(voice, self.canceller.gains().len()));
+    }
+    fn followed(&self) -> Option<&[f32]> {
+        self.voice.as_ref().map(|v| &v.voice[..v.done])
     }
     fn with_feed(&mut self, after: usize) -> bool {
         self.feed = true;
@@ -100,6 +157,7 @@ impl Processor for Live {
     fn reset(&mut self) {
         self.canceller.reset();
         self.pa = None;
+        self.voice = None;
     }
 }
 
@@ -192,6 +250,47 @@ mod tests {
             live.reset();
             assert_eq!(far(&run(&mut live).mic, &first), 0.0);
         }
+    }
+
+    /// Where nothing comes back the output is what becomes of the voice, asleep or awake. In a loop it is not: what comes back
+    /// is no voice.
+    #[test]
+    fn what_becomes_of_the_voice_alone_is_known() {
+        let weights = include_bytes!("../../dfb-core/tests/data/pair.dfnn");
+        let mut voice: Vec<f32> = noise(6 * 48_000, 9).iter().map(|v| v * 0.02).collect();
+        voice[48_000..5 * 48_000].fill(0.0);
+        let mut live = Live::new(weights, 0.0, false).unwrap();
+        let run = |live: &mut Live, gain: f32| {
+            live.reset();
+            assert!(live.followed().is_none());
+            live.follow(&voice);
+            let room = test_room(3);
+            let gain = critical_gain_db(room.start(), 500) + gain;
+            let mut heard = Heard(live, Vec::new());
+            ClosedLoop::new(&room, 500, gain, false).run(&voice, &mut heard);
+            let out = heard.1;
+            let followed = live.followed().unwrap();
+            assert_eq!(followed.len(), voice.len());
+            let apart: Vec<f32> = followed.iter().zip(&out).map(|(a, b)| a - b).collect();
+            db(rms(&apart) / rms(&out))
+        };
+        let (alone, back) = (run(&mut live, -120.0), run(&mut live, -3.0));
+        // The canceller expects a little even where nothing comes back.
+        assert!(
+            alone < -30.0 && back > alone + 10.0,
+            "{alone} and {back} dB"
+        );
+    }
+
+    /// Keeps what the other one gives out.
+    struct Heard<'a>(&'a mut Live, Vec<f32>);
+
+    impl Processor for Heard<'_> {
+        fn process(&mut self, block: &mut [f32]) {
+            self.0.process(block);
+            self.1.extend_from_slice(block);
+        }
+        fn reset(&mut self) {}
     }
 
     /// A PA that plays nothing else plays the own output. With music in it the two are not the same.

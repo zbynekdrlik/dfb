@@ -4,6 +4,7 @@
 pub mod canceller;
 pub mod chain;
 pub mod closed_loop;
+pub mod dents;
 pub mod filter;
 pub mod fir;
 pub mod hand;

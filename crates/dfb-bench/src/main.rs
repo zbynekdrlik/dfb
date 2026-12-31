@@ -681,6 +681,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             let with: Vec<f32> = (0..LOUDER_DB.len())
                 .map(|k| middle(&|c| louder(c, &c.with[k])))
                 .collect();
+            let missing = |b: &Beside| b.dented.map_or(f32::NAN, |d| 100.0 * d);
+            println!(
+                "parts of the voice more than 3 dB quieter for a moment, %: with it at {}",
+                curve(&curves(&missing))
+            );
             println!(
                 "voice in the hall against today: with it at {}",
                 curve(&with)

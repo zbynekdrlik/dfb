@@ -28,6 +28,13 @@ pub trait Processor: Send {
     /// Before each step of a loop: all that the loudspeaker got one step ago, the own sound in it as loud as it
     /// came out of the channel.
     fn hear_pa(&mut self, _pa: &[f32]) {}
+    /// From the next step on it also notes what becomes of this voice alone, by the gains it gives for all that is
+    /// heard. A reset ends that.
+    fn follow(&mut self, _voice: &[f32]) {}
+    /// What became of it so far, as late as the output. `None` for one that cannot say it.
+    fn followed(&self) -> Option<&[f32]> {
+        None
+    }
     /// How far the output is moved, hertz.
     fn shift_hz(&self) -> f32 {
         0.0
@@ -47,6 +54,12 @@ impl<P: Processor + ?Sized> Processor for Box<P> {
     }
     fn hear_pa(&mut self, pa: &[f32]) {
         (**self).hear_pa(pa);
+    }
+    fn follow(&mut self, voice: &[f32]) {
+        (**self).follow(voice);
+    }
+    fn followed(&self) -> Option<&[f32]> {
+        (**self).followed()
     }
     fn shift_hz(&self) -> f32 {
         (**self).shift_hz()

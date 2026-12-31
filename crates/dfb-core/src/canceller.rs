@@ -714,6 +714,11 @@ impl<G: PairGain> Canceller<G> {
         self.may_sleep = on;
     }
 
+    /// The gain of each frequency in the last step that was not slept through, without the cuts.
+    pub fn gains(&self) -> &[f32] {
+        self.stft.gains()
+    }
+
     /// Whether the last step was slept through.
     pub fn asleep(&self) -> bool {
         self.asleep
