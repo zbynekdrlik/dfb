@@ -134,11 +134,15 @@ mod tests {
     /// It knows the hall as far as it is `believed`, and was told of it.
     fn knows(believed: f32) -> Nearer {
         let mut nearer = Nearer::new();
+        believes(&mut nearer, believed);
+        nearer
+    }
+
+    fn believes(nearer: &mut Nearer, believed: f32) {
         let table: Vec<f32> = (0..DELAYS * PLACES)
             .map(|k| f32::from(k < PLACES) * ANSWER * believed)
             .collect();
         nearer.learn(&table);
-        nearer
     }
 
     /// What is added after some seconds in which the hall answers so much louder (dB) at each frequency (Hz) than it did
@@ -192,6 +196,48 @@ mod tests {
     fn a_hall_that_nobody_believes_is_not_made_louder() {
         assert_eq!(after(&mut knows(0.1), 2.0, 0.1, |_| 0.0), 0.0);
         assert_eq!(after(&mut knows(0.0), 2.0, 0.0, |_| 20.0), 0.0);
+    }
+
+    /// The most that is added within a second in which the hall answers as it was learned.
+    fn most_within_a_second(nearer: &mut Nearer, believed: f32) -> f32 {
+        (0..STEPS as usize).fold(0.0, |most: f32, _| {
+            nearer.hear(&[ANSWER; BINS], &[1.0; BINS], believed);
+            most.max(nearer.added_db())
+        })
+    }
+
+    #[test]
+    fn a_hall_that_is_believed_more_than_before_does_not_answer_louder() {
+        for (before, now) in [(0.0, 1.0), (0.3, 1.0), (0.0, 0.1)] {
+            let mut nearer = knows(before);
+            after(&mut nearer, 2.0, before, |_| 0.0);
+            believes(&mut nearer, now);
+            let most = most_within_a_second(&mut nearer, now);
+            assert!(
+                most < 0.5,
+                "believed {before}, then {now}: {most} dB are added"
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_table_has_learned_meanwhile_is_not_added_once_more() {
+        let mut nearer = knows(1.0);
+        after(&mut nearer, 2.0, 1.0, |_| 6.0);
+        let louder: Vec<f32> = nearer.learned.iter().map(|l| 4.0 * l).collect();
+        nearer.learn(&louder);
+        let told = 10.0 * (nearer.told[10] / louder[10]).log10();
+        assert!(told < 1.0, "told {told} dB more than there is");
+    }
+
+    /// What was sent before the break still comes back after it.
+    #[test]
+    fn a_broken_number_does_not_make_the_hall_louder() {
+        let mut nearer = knows(1.0);
+        after(&mut nearer, 2.0, 1.0, |_| 0.0);
+        nearer.hear(&[f32::NAN; BINS], &[1.0; BINS], 1.0);
+        let most = most_within_a_second(&mut nearer, 1.0);
+        assert!(most < 0.5, "{most} dB are added");
     }
 
     #[test]
