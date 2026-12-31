@@ -64,6 +64,12 @@ const OFF: f32 = 1e-10;
 /// the PA plays: in a hall the two are about as loud.
 const DEAF: f32 = 1e-5;
 const FAR_BELOW: f32 = 0.01;
+/// Quieter than this, -80 dBFS, there is nothing on a microphone that has to be worked on. After so many steps of it, 2 s,
+/// a canceller that may falls asleep. One step in `TURNS_OVER` is a whole one all the same: what is not used for hours is
+/// moved out of the memory, and comes back too late.
+const NOBODY: f32 = 1e-8;
+const SLEEPS_AFTER: usize = 1_500;
+const TURNS_OVER: usize = 256;
 /// The first sound of the PA is the first sample of the way that is not more than 14 dB below the loudest one.
 /// What was learned by chance before it is quieter.
 const FIRST: f32 = 0.2;
@@ -152,15 +158,21 @@ impl Convolver {
         }
     }
 
-    fn push(&mut self, sent: &[f32], out: &mut [f32]) {
+    /// Only remembers what was sent.
+    fn hear(&mut self, sent: &[f32]) {
         let (hop, bins, count) = (self.hop, self.hop + 1, PARTS * STEPS);
-        debug_assert_eq!(out.len(), hop);
         self.input.copy_within(hop.., 0);
         self.input[hop..].copy_from_slice(sent);
         self.fourier.time.copy_from_slice(&self.input);
         self.newest = (self.newest + count - 1) % count;
         self.fourier
             .there(&mut self.past[self.newest * bins..(self.newest + 1) * bins]);
+    }
+
+    fn push(&mut self, sent: &[f32], out: &mut [f32]) {
+        let hop = self.hop;
+        debug_assert_eq!(out.len(), hop);
+        self.hear(sent);
         self.arrives(false);
         out.copy_from_slice(&self.fourier.time[hop..]);
         if std::mem::take(&mut self.fades) {
@@ -567,6 +579,10 @@ pub struct Canceller<G> {
     off: usize,
     /// The same for the slow search, which is told of nothing below -100 dBFS.
     silent: usize,
+    /// Whether it may sleep, since how many steps nobody is heard, and whether it sleeps now.
+    may_sleep: bool,
+    quiet: usize,
+    asleep: bool,
     /// The prediction of the step before.
     back_before: Vec<f32>,
     /// Cuts out a howl that the network takes for a held note.
@@ -632,6 +648,9 @@ impl<G: PairGain> Canceller<G> {
             fresh: 0,
             off: 0,
             silent: 0,
+            may_sleep: false,
+            quiet: 0,
+            asleep: false,
             back_before: vec![0.0; hop],
             howls: None,
             blend: [1.0; 2],
@@ -687,6 +706,17 @@ impl<G: PairGain> Canceller<G> {
     /// How far everything is turned down for that now, dB, never above 0.
     pub fn down_db(&self) -> f32 {
         self.ride.down_db()
+    }
+
+    /// Whether it may sleep while nobody is heard. It then costs next to nothing and lets the hiss through as it is. What
+    /// the PA plays is remembered meanwhile, and the first step with somebody in it is a whole one again.
+    pub fn may_sleep(&mut self, on: bool) {
+        self.may_sleep = on;
+    }
+
+    /// Whether the last step was slept through.
+    pub fn asleep(&self) -> bool {
+        self.asleep
     }
 
     /// How much louder the hall answers now than was learned, dB, never below 0. The network is told so.
@@ -777,6 +807,7 @@ impl<G: PairGain> Canceller<G> {
             h.fill(0.0);
         }
         (self.fresh, self.off, self.silent) = (0, 0, 0);
+        (self.quiet, self.asleep) = (0, false);
         (self.played, self.heard, self.taken, self.wrong) = (0.0, 0.0, 0.0, 0.0);
         (self.begun, self.late) = (false, false);
     }
@@ -828,6 +859,11 @@ impl<G: PairGain> Canceller<G> {
             }
         }
         self.begun = true;
+        self.asleep = self.falls_asleep(block);
+        if self.asleep {
+            self.sleep(block);
+            return Fault::None;
+        }
         let good = block.iter().all(|v| is_sound(*v));
         if !good {
             // One bad sample must not reach what is learned.
@@ -873,6 +909,53 @@ impl<G: PairGain> Canceller<G> {
         if good { fault } else { Fault::Input }
     }
 
+    /// Whether this step has nothing on it and is not one that is worked on all the same.
+    fn falls_asleep(&mut self, block: &[f32]) -> bool {
+        // What is no number is not quiet either, and gets its fault.
+        self.quiet = if dot(block, block) < NOBODY * block.len() as f32 {
+            self.quiet + 1
+        } else {
+            0
+        };
+        // Moved sound has a past of its own.
+        self.may_sleep
+            && self.shift.is_none()
+            && self.quiet >= SLEEPS_AFTER
+            && !self.quiet.is_multiple_of(TURNS_OVER)
+    }
+
+    /// One step of a microphone that nobody hears: only what the PA plays is remembered, for that is still on its way
+    /// when somebody is heard again.
+    fn sleep(&mut self, block: &mut [f32]) {
+        let hop = block.len();
+        let newest = self.sent.len() - hop;
+        push(&mut self.mic, block);
+        self.plays(newest);
+        self.convolver.hear(&self.sent[newest..]);
+        self.back.fill(0.0);
+        self.back_before.fill(0.0);
+        push(&mut self.clean, block);
+        let looks = self.quiet.is_multiple_of(STEPS);
+        self.stft.sleep(block, &self.sent[newest..], looks);
+        // It goes out one step late, as always.
+        self.blend = self.wanted;
+        let late = &self.mic[self.mic.len() - 2 * hop..];
+        (block.iter_mut().zip(late)).for_each(|(b, m)| *b = self.blend[1] * m);
+        push(&mut self.kept, block);
+        if let Some(slow) = &mut self.learner.slow {
+            slow.hear(None, &self.sent[..newest], hop);
+        }
+        // As if it were switched off: no look goes back into this.
+        (self.off, self.silent) = (STEPS + 2, 2);
+        self.goes_out(block);
+    }
+
+    /// The energy of the loudest step that was sent. As long as the way is, the PA is still heard.
+    fn plays(&mut self, newest: usize) {
+        self.played = dot(&self.sent[newest..], &self.sent[newest..])
+            .max(self.played * (1.0 - 1.0 / (PARTS * STEPS) as f32));
+    }
+
     fn goes_out(&mut self, block: &[f32]) {
         if self.late {
             push(&mut self.sent, &self.waits);
@@ -889,9 +972,7 @@ impl<G: PairGain> Canceller<G> {
         let newest = self.sent.len() - block.len();
         self.convolver.push(&self.sent[newest..], &mut self.back);
         let heard = dot(block, block);
-        // As long as the way is, the PA is still heard.
-        self.played = dot(&self.sent[newest..], &self.sent[newest..])
-            .max(self.played * (1.0 - 1.0 / (PARTS * STEPS) as f32));
+        self.plays(newest);
         let below_back = heard < FAR_BELOW * dot(&self.back, &self.back);
         let silent = heard < OFF * block.len() as f32;
         // The own output is silent when the microphone is, the PA is not.

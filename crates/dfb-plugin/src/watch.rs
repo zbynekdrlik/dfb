@@ -31,6 +31,8 @@ pub struct Watch {
     times: Vec<AtomicU32>,
     longest_ns: AtomicU64,
     over: AtomicU32,
+    /// Steps without anybody, which cost nothing.
+    slept: AtomicU32,
     sizes: Vec<AtomicU32>,
     faults: AtomicU32,
     /// Energy of the microphone, of what is expected to come back, and of what goes out.
@@ -69,6 +71,7 @@ impl Default for Watch {
             times: zeros(CLASSES),
             longest_ns: AtomicU64::new(0),
             over: AtomicU32::new(0),
+            slept: AtomicU32::new(0),
             sizes: zeros(SIZES),
             faults: AtomicU32::new(0),
             levels: Default::default(),
@@ -114,6 +117,11 @@ impl Watch {
         self.longest_ns.fetch_max(took.as_nanos() as u64, Relaxed);
         self.over.fetch_add(u32::from(took > LIMIT), Relaxed);
         self.moment_times[0].fetch_add(1, Relaxed);
+    }
+
+    /// The last step was slept through.
+    pub fn slept(&self) {
+        self.slept.fetch_add(1, Relaxed);
     }
 
     pub fn fault(&self) {
@@ -219,6 +227,8 @@ impl Watch {
             most_ms: under(0.999),
             longest_ms: self.longest_ns.swap(0, Relaxed) as f32 / 1e6,
             over: self.over.swap(0, Relaxed),
+            slept: Some(self.slept.swap(0, Relaxed) as f32 / steps.max(1) as f32)
+                .filter(|share| *share > 0.0),
             sizes: (self.sizes.iter().enumerate())
                 .map(|(size, c)| (size, c.swap(0, Relaxed)))
                 .filter(|(_, c)| *c > 0)
@@ -273,6 +283,8 @@ pub struct Report {
     pub longest_ms: f32,
     /// Steps that took longer than half of what a step lasts.
     pub over: u32,
+    /// The share of the steps that were slept through because nobody was heard.
+    pub slept: Option<f32>,
     /// Size of a block and how often it came.
     pub sizes: Vec<(usize, u32)>,
     pub faults: u32,
@@ -338,6 +350,7 @@ impl fmt::Display for Report {
                     100.0 * s.believed
                 )
             }),
+            (self.slept).map(|share| format!("asleep {:.0} %", 100.0 * share)),
             (self.louder_db).map(|db| format!("hall up to {db:.1} dB louder than learned")),
             (self.down_db).map(|db| format!("turned down up to {db:.1} dB")),
             (!rang.is_empty()).then(|| format!("howls{rang}")),

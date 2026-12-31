@@ -36,6 +36,8 @@ pub(crate) struct Fading {
     newest: usize,
     sum: Vec<f32>,
     steps: usize,
+    /// Something was remembered since `level` was worked out.
+    old: bool,
     /// Of each band, dB.
     pub(crate) level: Vec<f32>,
 }
@@ -59,6 +61,7 @@ impl Fading {
             newest: 0,
             sum: vec![0.0; bands],
             steps: 0,
+            old: false,
             level: vec![NOTHING_DB; bands],
         }
     }
@@ -69,6 +72,7 @@ impl Fading {
         self.sum.fill(0.0);
         self.level.fill(NOTHING_DB);
         self.steps = 0;
+        self.old = false;
     }
 
     /// `table` has one row of `PLACES` for each group of delays.
@@ -95,6 +99,9 @@ impl Fading {
     /// Takes the power of each band in the newest step that was sent. After that `level` is what must come back in this
     /// step.
     pub(crate) fn hear(&mut self, sent: impl Iterator<Item = f32>) {
+        if std::mem::take(&mut self.old) {
+            self.expect();
+        }
         if self.steps == BLOCK {
             self.steps = 0;
             self.newest = (self.newest + BLOCKS - 1) % BLOCKS;
@@ -108,6 +115,18 @@ impl Fading {
             *s += p;
         }
         self.steps += 1;
+    }
+
+    /// One whole block of what was sent, while nobody asks what comes back.
+    pub(crate) fn remember(&mut self, sent: impl Iterator<Item = f32>) {
+        self.sum.fill(0.0);
+        self.steps = 0;
+        self.newest = (self.newest + BLOCKS - 1) % BLOCKS;
+        let row = self.newest * self.bands..(self.newest + 1) * self.bands;
+        for (p, s) in self.past[row].iter_mut().zip(sent) {
+            *p = s;
+        }
+        self.old = true;
     }
 
     fn expect(&mut self) {

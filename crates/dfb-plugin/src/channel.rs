@@ -30,6 +30,8 @@ pub struct Channel {
     canceller: Canceller<Network>,
     /// Steps in which the PA was heard, up to [`IS_THERE`]. From then on a PA that is silent sends nothing back.
     pa: u32,
+    /// Whether nobody is to hear this microphone.
+    muted: bool,
     /// Samples in a millisecond.
     ms: f32,
     watch: Arc<Watch>,
@@ -45,10 +47,13 @@ impl Channel {
         let (window, hop) = net.window();
         let mut canceller = Canceller::new(times * window, times * hop, net);
         canceller.cut_howls(true);
+        // Most microphones on a stage are silent most of the time.
+        canceller.may_sleep(true);
         Ok(Self {
             steps: Steps::new(times * hop),
             canceller,
             pa: 0,
+            muted: false,
             ms: rate / 1000.0,
             watch,
         })
@@ -92,6 +97,12 @@ impl Channel {
         self.canceller.ride(on.then_some(TOO_LOUD_DB));
     }
 
+    /// A microphone that is muted behind the module still hears the hall, and it would be worked on for nobody. Muted here
+    /// as well it is silent, and the module falls asleep.
+    pub fn mute(&mut self, on: bool) {
+        self.muted = on;
+    }
+
     /// `pa` is all that the loudspeakers play, as long as `sound`, and zeros where nobody hands it over. Once it was
     /// heard for a tenth of a second it takes the place of what goes out here, for good: between services the PA is
     /// muted, and nothing that was learned of the hall may be lost by that.
@@ -100,10 +111,18 @@ impl Channel {
         if let Some(meanwhile) = self.steps.next(sound.len()) {
             self.canceller.late(meanwhile);
         }
-        let (canceller, watch, heard, ms) =
-            (&mut self.canceller, &self.watch, &mut self.pa, self.ms);
+        let (canceller, watch, heard, ms, muted) = (
+            &mut self.canceller,
+            &self.watch,
+            &mut self.pa,
+            self.ms,
+            self.muted,
+        );
         self.steps.run(sound, pa, |step, pa| {
             let start = Instant::now();
+            if muted {
+                step.fill(0.0);
+            }
             let mic = energy(step);
             let played = energy(pa);
             if *heard < IS_THERE && played > SOUND * pa.len() as f32 {
@@ -119,6 +138,9 @@ impl Channel {
             watch.louder(canceller.nearer_db());
             if there {
                 watch.pa(played, canceller.first_heard().map(|n| n as f32 / ms));
+            }
+            if canceller.asleep() {
+                watch.slept();
             }
             if let Some(hz) = canceller.caught() {
                 watch.howl(hz);
@@ -187,6 +209,32 @@ mod tests {
             same([hop, 4 * hop], hop);
             same([100, 37], 2 * hop);
         }
+    }
+
+    /// A channel that is muted behind the module costs as little as a silent one, and is there at once when it is not.
+    #[test]
+    fn muted_it_sleeps_and_nothing_goes_out() {
+        const RATE: f32 = 48_000.0;
+        let (mut channel, watch) = channel(RATE);
+        let sound = sound(RATE, 4.0);
+        let slept = |channel: &mut Channel, sound: &[f32]| {
+            let mut out = sound.to_vec();
+            for block in out.chunks_mut(128) {
+                alone(channel, block);
+            }
+            let report = watch.read();
+            assert_eq!(report.steps as usize, sound.len() / 64);
+            (report.slept.unwrap_or(0.0), energy(&out))
+        };
+        assert_eq!(slept(&mut channel, &sound[..64 * 256]).0, 0.0);
+        channel.mute(true);
+        // Until the last word is out and for 2 s after it, then no more but for one step in 256.
+        slept(&mut channel, &sound[..64 * 1_600]);
+        let (share, out) = slept(&mut channel, &sound);
+        assert!(share > 0.99 && out == 0.0, "{share} and {out}");
+        channel.mute(false);
+        let (share, out) = slept(&mut channel, &sound[..64 * 256]);
+        assert!(share == 0.0 && out > 0.01, "{share} and {out}");
     }
 
     /// What the canceller has to be told of the host: that everything goes out later from an odd block on, and

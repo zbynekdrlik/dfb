@@ -51,6 +51,7 @@ impl Live {
     pub fn new(weights: &[u8], shift_hz: f32, cut: bool) -> Result<Self, LoadError> {
         let mut canceller = Canceller::load(weights)?;
         canceller.cut_howls(cut);
+        canceller.may_sleep(true);
         canceller.shift(shift_hz);
         Ok(Self {
             canceller,

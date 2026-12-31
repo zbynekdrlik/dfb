@@ -632,6 +632,10 @@ impl PairGain for Network {
         self.fades = true;
     }
 
+    fn slept(&mut self, sent: &[f32]) {
+        self.fading.remember(means(&self.edges, sent));
+    }
+
     /// A network with one input trusts no prediction.
     fn gains_and_shares(&mut self, heard: &Heard, gains: &mut [f32], shares: &mut [f32]) {
         if !self.hears_return() {

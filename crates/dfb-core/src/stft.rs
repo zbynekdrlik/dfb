@@ -34,6 +34,8 @@ pub trait PairGain: FrameGain {
     /// How the hall fades: the part of the power sent to the PA that comes back, one row of [`crate::PLACES`]
     /// frequencies for each of [`crate::DELAYS`] delays. Until somebody says so nothing is expected by it.
     fn hall_fades(&mut self, _table: &[f32]) {}
+    /// Four steps in which nothing else was asked: only what was `sent` meanwhile is to be remembered.
+    fn slept(&mut self, _sent: &[f32]) {}
     /// `share` (0 to 1) is the part of the prediction that is subtracted.
     fn gains_and_shares(&mut self, heard: &Heard, gains: &mut [f32], shares: &mut [f32]);
 }
@@ -87,6 +89,13 @@ impl Ear {
     /// Takes the newest step. Says no when it held something that is no sound;
     /// that counts as zero.
     pub(crate) fn hear(&mut self, block: &[f32]) -> bool {
+        let good = self.keep(block);
+        self.look();
+        good
+    }
+
+    /// Only remembers the newest step.
+    fn keep(&mut self, block: &[f32]) -> bool {
         let (n, hop) = (self.input.len(), block.len());
         self.input.copy_within(hop.., 0);
         let mut good = true;
@@ -94,6 +103,11 @@ impl Ear {
             good &= is_sound(*b);
             *i = if is_sound(*b) { *b } else { 0.0 };
         }
+        good
+    }
+
+    /// The spectrum of all that is remembered.
+    fn look(&mut self) {
         for ((t, i), w) in self.time.iter_mut().zip(&self.input).zip(&self.analysis) {
             *t = i * w;
         }
@@ -103,7 +117,6 @@ impl Ear {
         for (p, s) in self.power.iter_mut().zip(&self.spectrum) {
             *p = s.norm_sqr() * self.level * self.level;
         }
-        good
     }
 
     /// What was heard before a break is gone.
@@ -264,6 +277,23 @@ impl<G: FrameGain> Stft<G> {
 }
 
 impl<G: PairGain> Stft<G> {
+    /// A step of a microphone that nobody hears. It only remembers what will be needed when it is heard again: what
+    /// came in, that nothing was to come back, and what was `sent`. That is looked at when `looks`, once in four steps.
+    pub(crate) fn sleep(&mut self, block: &[f32], sent: &[f32], looks: bool) {
+        self.mic.keep(block);
+        self.back.input.copy_within(self.hop.., 0);
+        let newest = self.back.input.len() - self.hop;
+        self.back.input[newest..].fill(0.0);
+        self.tail.fill(0.0);
+        if self.gain.hears_all() {
+            self.sent.keep(sent);
+            if looks {
+                self.sent.look();
+                self.gain.slept(&self.sent.power);
+            }
+        }
+    }
+
     /// Like `process_hop`, with the return a canceller expects in this step, and the newest step it knows of what
     /// was `sent` to the PA.
     pub fn process_hop_with(&mut self, block: &mut [f32], back: &[f32], sent: &[f32]) -> Fault {

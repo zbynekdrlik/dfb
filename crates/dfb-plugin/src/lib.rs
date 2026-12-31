@@ -57,6 +57,9 @@ struct Settings {
     /// Whether the microphone is turned down in front of a loudspeaker.
     #[id = "near"]
     near: BoolParam,
+    /// The mixer says so when it mutes the channel behind the module.
+    #[id = "muted"]
+    muted: BoolParam,
     /// Which microphone it is, for the log and for whoever shows what it does. The sound knows nothing of it.
     #[id = "mic"]
     microphone: IntParam,
@@ -87,6 +90,7 @@ impl Default for Settings {
                 .with_unit(" ms")
                 .with_step_size(0.5),
             near: BoolParam::new("Quieter near the PA", false),
+            muted: BoolParam::new("Muted", false),
             microphone: IntParam::new("Microphone", 0, IntRange::Linear { min: 0, max: 16 }),
         }
     }
@@ -174,6 +178,7 @@ impl Dfb {
         channel.set(s.amount.value(), s.off.value(), s.drop.value());
         channel.heard_after(s.after.value());
         channel.quieter_there(s.near.value());
+        channel.mute(s.muted.value());
         // A host that hands over more than it said still gets all of it back.
         for from in (0..sides.first().map_or(0, |s| s.len())).step_by(self.mono.len().max(1)) {
             let n = (sides[0].len() - from).min(self.mono.len());
