@@ -1140,6 +1140,8 @@ mod tests {
         feed: bool,
         /// So much of the voice the network takes away too, by mistake.
         mistake: f32,
+        /// So much of the return it leaves.
+        misses: f32,
         /// The network takes nothing away at all.
         keeps: bool,
     }
@@ -1211,7 +1213,9 @@ mod tests {
                 let kept = unheard || off || self.keeps;
                 late.copy_from_slice(if kept { &mic } else { v });
                 if !kept {
-                    late.iter_mut().for_each(|l| *l *= 1.0 - self.mistake);
+                    for (l, r) in late.iter_mut().zip(&ret) {
+                        *l = (*l + self.misses * r) * (1.0 - self.mistake);
+                    }
                 }
                 beside();
             }
@@ -1318,6 +1322,31 @@ mod tests {
             (0.0, 0.0),
             "nor is a hall that fades"
         );
+    }
+
+    /// In front of a loudspeaker the return comes soon and sounds like the voice, and a network takes only a fifth of it. When
+    /// the canceller hears what the PA plays, that is enough: a PA that sends something is foretold by nothing but its
+    /// return. The own output says as much of a held note, so there it is not.
+    #[test]
+    fn a_hall_of_which_the_network_takes_little_is_believed_with_the_sound_of_the_pa() {
+        let voice = whisper(8 * 48_000);
+        let room: Vec<f32> = room().iter().map(|r| 0.5 * r).collect();
+        for (feed, least, most) in [(true, 0.6, 1.0), (false, 0.0, 0.1)] {
+            let hall = Hall {
+                rooms: &[&room],
+                misses: 0.8,
+                feed,
+                ..Hall::default()
+            };
+            let mut c = Canceller::new(1024, 64, Told(0.0));
+            let mut search = c.search();
+            hall.learned_beside_db(&mut c, &voice, || {
+                search.work();
+            });
+            let believed = c.believes_hall();
+            println!("the PA heard: {feed}, a fifth of the return taken: believed to {believed}");
+            assert!((least..=most).contains(&believed), "{feed}: {believed}");
+        }
     }
 
     /// A room in which nobody speaks and no PA plays hums and hisses. That can be foretold from its own beginning too, and
