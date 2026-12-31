@@ -1349,6 +1349,39 @@ mod tests {
         }
     }
 
+    /// What is left of vowels when all that can be foretold of them is gone is hardly louder than what is left of the hiss
+    /// in the room. It is the sound itself that says whether somebody speaks.
+    #[test]
+    fn vowels_in_a_room_that_hisses_say_that_there_is_a_hall() {
+        let mut phase = 0.0f32;
+        let voice: Vec<f32> = (noise(10 * 48_000, 5).iter().enumerate())
+            .map(|(n, hiss)| {
+                let at = n as f32 / 48_000.0;
+                phase = (phase + (130.0 + 20.0 * (2.1 * at).sin()) / 48_000.0).fract();
+                let tones =
+                    (1..25).map(|k| (std::f32::consts::TAU * phase * k as f32).sin() / k as f32);
+                let open = (std::f32::consts::PI * 3.0 * at).sin().max(0.0);
+                0.05 * open * tones.sum::<f32>() + 5e-3 * hiss
+            })
+            .collect();
+        let room: Vec<f32> = room().iter().map(|r| 0.5 * r).collect();
+        for feed in [true, false] {
+            let hall = Hall {
+                rooms: &[&room],
+                feed,
+                ..Hall::default()
+            };
+            let mut c = Canceller::new(1024, 64, Told(0.0));
+            let mut search = c.search();
+            hall.learned_beside_db(&mut c, &voice, || {
+                search.work();
+            });
+            let believed = c.believes_hall();
+            println!("vowels, the PA heard: {feed}: believed to {believed}");
+            assert!(believed > 0.9, "{feed}: {believed}");
+        }
+    }
+
     /// A room in which nobody speaks and no PA plays hums and hisses. That can be foretold from its own beginning too, and
     /// a network takes some of every noise. Each would confirm the other until half of the noise is gone.
     #[test]

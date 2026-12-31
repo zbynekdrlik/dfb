@@ -1192,6 +1192,52 @@ mod tests {
         assert!(solver.way[at] > 0.2, "{} of {before}", solver.way[at]);
     }
 
+    /// Speech at -60 dBFS is what a PA has in the feed of our hall, and in a pause the little that is left counts a thousand
+    /// times as much as a word. The way must not become quieter for that.
+    #[test]
+    fn a_quiet_pa_teaches_as_much_as_a_loud_one() {
+        let (taps, at) = (256, 150);
+        let words = |k: usize| k % 8 < 5;
+        let learned = |level: f32| {
+            let mut solver = Solver::new(3_000.0, taps, 256, 20, 6, |_| 30.0);
+            let sent: Vec<f32> = (noise(80 * 384).iter().enumerate())
+                .map(|(n, x)| if words(n / 384) { level * x } else { 0.0 })
+                .collect();
+            let voice = noise(81 * 384 + 77)[77..].to_vec();
+            for k in 0..80 {
+                let own = if words(k) { level } else { 1e-3 * level };
+                let mic = (k * 384..(k + 1) * 384)
+                    .map(|n| own * voice[n] + 0.1 * n.checked_sub(at).map_or(0.0, |n| sent[n]));
+                let sent = sent[k * 384..(k + 1) * 384].to_vec();
+                solver.hear(true, &[mic.collect(), sent, vec![0.0; 384]]);
+                solver.solve(20);
+            }
+            solver.way[at]
+        };
+        let [loud, quiet] = [0.05, 1e-3].map(learned);
+        println!("the way is {loud} from a loud PA and {quiet} from a quiet one");
+        assert!(quiet > 0.9 * loud, "{loud} and {quiet}");
+    }
+
+    /// The end of a held note may look like a hall for a moment. When nobody is heard after it, that is not believed for
+    /// minutes: only what was confirmed for some time remains.
+    #[test]
+    fn a_wrong_moment_before_a_pause_is_soon_forgotten() {
+        let mut evidence = Evidence::NONE;
+        (0..400).for_each(|_| evidence.look(1e-6, 0.0, 0.0));
+        (0..24).for_each(|_| evidence.look(1e-2, 1.0, 1.0));
+        assert!(evidence.answer(false)[0] > 0.9);
+        let mut last = [1.0; 2];
+        for _ in 0..2_000 / 128 {
+            (0..24).for_each(|_| evidence.look(1e-6, 0.0, 0.0));
+            last = evidence.answer(false);
+        }
+        assert!(
+            last[0] < 0.4 && last[1] == 0.0,
+            "after 2 s of silence {last:?}"
+        );
+    }
+
     /// Whoever was away for longer than the ring goes on with what is there, and does not put a hole into the hall.
     #[test]
     fn a_search_that_was_away_starts_again() {
