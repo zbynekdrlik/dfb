@@ -1320,6 +1320,39 @@ mod tests {
         );
     }
 
+    /// A room in which nobody speaks and no PA plays hums and hisses. That can be foretold from its own beginning too, and
+    /// a network takes some of every noise. Each would confirm the other until half of the noise is gone.
+    #[test]
+    fn a_noise_that_stays_as_it_is_says_nothing_of_a_hall() {
+        let words = whisper(5 * 48_000);
+        let hiss = noise(20 * 48_000, 5);
+        let room = |n: usize| {
+            let hum = (4..12)
+                .map(|k| (std::f32::consts::TAU * (100 * k * n % 48_000) as f32 / 48_000.0).sin());
+            1e-3 * hum.sum::<f32>() + 1e-3 * hiss[n]
+        };
+        let mut c = Canceller::new(1024, 64, Told(0.0));
+        let mut search = c.search();
+        let mut late = [0.0; 64];
+        let mut most = 0.0f32;
+        for k in 0..hiss.len() / 64 {
+            let mic: [f32; 64] = std::array::from_fn(|n| {
+                let n = k * 64 + n;
+                room(n) + words.get(n).unwrap_or(&0.0)
+            });
+            c.expect(&mic);
+            c.learn_from(&late);
+            push(&mut c.sent, &late);
+            // Of words nothing is taken, of the noise behind them a half.
+            let part = if k * 64 < words.len() { 1.0 } else { 0.5 };
+            late = mic.map(|m| part * m);
+            search.work();
+            most = most.max(c.believes_hall());
+        }
+        println!("a noise alone is believed to be a hall up to {most}");
+        assert!(most < 0.1, "{most}");
+    }
+
     /// Songs from the PA alone. A network that does not know the hall yet takes them for the stage and keeps them, and
     /// so nothing of the hall was ever learned from them, nor from what was said after them.
     #[test]
