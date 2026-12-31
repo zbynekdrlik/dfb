@@ -68,12 +68,15 @@ const HALL_THERE: [f32; 2] = [0.25, 0.45];
 /// that is quiet, for it comes soon and sounds like the voice. Against the own output as much is also taken of our own
 /// recordings, which know no PA.
 const HALL_HEARD: [f32; 2] = [0.08, 0.25];
+/// What it said last falls with this share after each search in which nobody is heard, about 1 s: the end of a held note may
+/// be wrong.
+const FALLS: f32 = 0.9;
 /// Once that was so for 4 s there is a hall, and it stays there: of the trust in it, half is left after two minutes in
 /// which nothing confirms it. How much each search adds, and how much of it remains until the next.
 const CONFIRMS: f32 = 0.032;
 const REMAINS: f32 = 0.9993;
 /// Between these frequencies of a look, 0.4 to 1.1 kHz, the network says whether there is a hall to fade at all.
-const TRUSTED: std::ops::RangeInclusive<usize> = 4..=12;
+pub(crate) const TRUSTED: std::ops::RangeInclusive<usize> = 4..=12;
 /// But only while the microphone hears so many times (10 dB) more there than when it was quietest lately. The noise of
 /// a room can be foretold from its own beginning, and a network takes some of every noise.
 const SOUNDS: f32 = 10.0;
@@ -195,7 +198,7 @@ impl Evidence {
             self.now = agrees(self.agreed, self.expected, there);
             [self.now; 2]
         } else {
-            self.now *= REMAINS;
+            self.now *= FALLS;
             [self.now, 0.0]
         }
     }
@@ -366,10 +369,12 @@ impl Found {
     }
 
     /// Which of the two ways to follow, by one look at all of them: the microphone and what the network took of it, and
-    /// what the quick and the slow way expect there.
-    pub(crate) fn judge(&mut self, spectra: &Spectra) {
+    /// what the quick and the slow way expect there. `power` is that of the microphone as it is, between the
+    /// frequencies in [`TRUSTED`]: what is left of a vowel when all that can be foretold is gone is hardly louder than
+    /// the hiss of a room.
+    pub(crate) fn judge(&mut self, spectra: &Spectra, power: f32) {
         let bins = self.share.len();
-        let mut heard = [0.0; 3];
+        let mut heard = [0.0; 2];
         for k in 0..bins {
             let [mic, taken, quick, slow] = spectra.each_ref().map(|s| s[k]);
             let (left, apart) = (mic - quick, slow - quick);
@@ -385,13 +390,12 @@ impl Found {
                 *sum = HOLD * *sum + part * loud;
             }
             if TRUSTED.contains(&k) {
-                heard[0] += mic.norm_sqr();
-                heard[1] += (taken * slow.conj()).re * loud;
-                heard[2] += slow.norm_sqr() * loud;
+                heard[0] += (taken * slow.conj()).re * loud;
+                heard[1] += slow.norm_sqr() * loud;
             }
         }
-        let [mic, agreed, expected] = heard;
-        self.evidence.look(mic, agreed, expected);
+        let [agreed, expected] = heard;
+        self.evidence.look(power, agreed, expected);
         for k in 0..bins {
             let near = k.saturating_sub(WIDE)..=(k + WIDE).min(bins - 1);
             let sum = |of: &[f32]| of[near.clone()].iter().sum::<f32>();

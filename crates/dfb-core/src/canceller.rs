@@ -384,6 +384,18 @@ impl Learner {
         slow.glide();
         let (block, bins, whole) = (self.block, self.block + 1, &mut self.whole);
         let [mic, taken, quick, other] = &mut self.spectra;
+        // The microphone as it is, with soft ends, so that a hum does not reach into the band.
+        whole.time[..block].fill(0.0);
+        for ((v, h), n) in whole.time[block..]
+            .iter_mut()
+            .zip(&self.heard[ORDER..])
+            .zip(0..)
+        {
+            let at = (n as f32 + 0.5) / block as f32;
+            *v = h * (4.0 * at * (1.0 - at)).powi(2);
+        }
+        whole.there(mic);
+        let power = mic[slow::TRUSTED].iter().map(|c| c.norm_sqr()).sum();
         for (sound, out) in [(&self.heard, mic), (&self.taken, taken)] {
             whole.time[..block].fill(0.0);
             for (k, v) in whole.time[block..].iter_mut().enumerate() {
@@ -404,7 +416,7 @@ impl Learner {
             whole.time[block..].iter_mut().for_each(|v| *v *= scale);
             whole.there(out);
         }
-        slow.judge(&self.spectra);
+        slow.judge(&self.spectra, power);
         self.slow = Some(slow);
     }
 
