@@ -68,7 +68,8 @@ cargo run --release -p dfb-bench -- harm --processor live:<weights> ~/data/dfb/b
 
 ## Rules
 
-- **This repository and its tickets are public.** Keep out of both: recordings and names of our people, paths and names of machines in the venue, and weights trained on our people's voices, unless the owner says yes to that.
+- **This repository and its tickets are public.** Keep out of both: our recordings and what is said in them, names of our people, and paths and names of machines in the venue.
+- **A network that learned from our recordings may be published, the recordings themselves may not** (owner, 31.12.2026). So there is one network, the one for our hall, and it ships. No training of a second one from public recordings only.
 - Voices never go into git and never leave our machines, dev2 is one of them. Data lives in `~/data/dfb`, at most 30 GB.
 - Training data: only licences that allow any use. No EARS, GTSinger, OpenSinger or Vocal92, and no URSing (artificial reverb). No code from No-Feed, it has no licence.
 - Tune on the **valid** rooms and voices. The **test** ones are for the final number of a stage.

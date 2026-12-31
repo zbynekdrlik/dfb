@@ -15,7 +15,7 @@ from dfbtrain import measured, rooms
 from dfbtrain.mix import SAMPLES
 
 #: Stands in weights that learned from such recordings.
-MARK = "recordings of an own microphone and hall, NOT TO BE PUBLISHED"
+MARK = "recordings of an own microphone and hall"
 
 
 def prepare(clips, hall, folder, count, seed, channel=None):

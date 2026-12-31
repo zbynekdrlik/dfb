@@ -1,12 +1,11 @@
 //! Which network the plug-in works with: the one in its folder, else the one built in.
 //!
-//! The one in the folder may have learned from our people's voices, which must not stand in the repository, or
-//! be another one to try in the hall.
+//! The one in the folder is another one to try in the hall.
 
 use dfb_core::Network;
 use std::{fs, io, path::Path};
 
-/// Trained on public voices only, see `models/README.md`.
+/// What it learned from stands in `models/README.md`.
 const BUILT_IN: &[u8] = include_bytes!("../../../models/voice.dfnn");
 const FILE: &str = "voice.dfnn";
 

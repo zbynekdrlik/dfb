@@ -25,7 +25,7 @@ The owner wants our own solution, not a purchased plug-in. It may stand on exist
 
 ## Anti-goals
 
-- A voice from our recordings leaves our machines: no cloud training, no public upload link, no audio in git. The repository is public since 22.12.2026, so weights trained on our people's voices stay out of it too, unless the owner says yes to that. Weights trained only on the public CC BY voices may be in it.
+- A voice from our recordings leaves our machines: no cloud training, no public upload link, no audio in git. A network that learned from them may be published (owner, 31.12.2026).
 - Code copied from No-Feed. It has no licence. Only its published method and results are used.
 - A result that is good only in simulation and is called done.
 
@@ -101,7 +101,7 @@ training/           simulation of the loop, dataset, training, export (Python, P
 - Start: a causal recurrent network (two GRU layers, about 1 million weights) that gives one gain per band. No-Feed shows that this size works in simulation, with a coarser step.
 - Removing voice costs twice as much in training as leaving residue.
 - **Trained inside the loop.** After the first round the network runs inside simulated loops, and it is trained further on what it hears there. Without this, a canceller becomes unstable at high gain (arXiv 2606.03832, 2309.16048).
-- Weights from public voices live in the repository, weights from our own voices only on our machines. Every weights file names the code version, the dataset list and its benchmark result.
+- The weights live in the repository, also those that learned from our own voices (owner, 31.12.2026). Every weights file names the code version, the dataset list and its benchmark result.
 
 ### Plug-in
 
