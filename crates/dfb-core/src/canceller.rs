@@ -1427,6 +1427,33 @@ mod tests {
         assert!(most < 0.1, "{most}");
     }
 
+    /// Steps and a door far away, at -82 dBFS in a room at -100, are nobody who speaks into the microphone.
+    #[test]
+    fn steps_in_a_quiet_room_say_nothing_of_a_hall() {
+        let hiss = noise(12 * 48_000, 5);
+        let room = |n: usize| {
+            let step = n % 33_600 > 24_000;
+            let hum = (4..12)
+                .map(|k| (std::f32::consts::TAU * (100 * k * n % 48_000) as f32 / 48_000.0).sin());
+            (if step { 4e-5 } else { 5e-6 }) * (hum.sum::<f32>() + hiss[n])
+        };
+        let mut c = Canceller::new(1024, 64, Told(0.0));
+        let mut search = c.search();
+        let mut late = [0.0; 64];
+        let mut most = 0.0f32;
+        for k in 0..hiss.len() / 64 {
+            let mic: [f32; 64] = std::array::from_fn(|n| room(k * 64 + n));
+            c.expect(&mic);
+            c.learn_from(&late);
+            push(&mut c.sent, &late);
+            late = mic.map(|m| 0.5 * m);
+            search.work();
+            most = most.max(c.believes_hall());
+        }
+        println!("steps in a quiet room are believed to be a hall up to {most}");
+        assert!(most < 0.1, "{most}");
+    }
+
     /// Songs from the PA alone. A network that does not know the hall yet takes them for the stage and keeps them, and
     /// so nothing of the hall was ever learned from them, nor from what was said after them.
     #[test]
