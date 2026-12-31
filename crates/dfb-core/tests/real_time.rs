@@ -129,6 +129,26 @@ fn no_allocation_while_processing() {
     assert_eq!(CALLS.with(Cell::get), before);
 }
 
+/// Nor while it falls asleep, sleeps and wakes.
+#[test]
+fn no_allocation_while_asleep() {
+    let mut c = whole();
+    c.shift(0.0);
+    c.may_sleep(true);
+    let mut block = [0.0; 64];
+    let before = CALLS.with(Cell::get);
+    let mut slept = 0;
+    for k in 0..2_400 {
+        let heard = !(100..2_300).contains(&k);
+        block.fill(if heard { 0.01 } else { 0.0 });
+        c.process_hop_with(&mut block, Some(&[0.02; 64]));
+        slept += usize::from(c.asleep());
+        assert!(!(heard && c.asleep()), "step {k}");
+    }
+    assert_eq!(CALLS.with(Cell::get), before);
+    assert!(slept > 600, "{slept}");
+}
+
 /// Takes nearly all of the microphone for a return.
 struct Strict;
 

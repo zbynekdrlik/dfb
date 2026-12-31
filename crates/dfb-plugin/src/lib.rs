@@ -251,7 +251,8 @@ impl Plugin for Dfb {
         if let Some(Slow::Here(search)) = &mut self.search {
             while search.work() {}
         }
-        // It keeps working in silence: Windows would move its memory out to the disk.
+        // The host must go on calling it in silence: it sleeps by itself, remembers what the PA plays, and uses its memory now
+        // and then. Windows would move that out to the disk.
         ProcessStatus::KeepAlive
     }
 }
