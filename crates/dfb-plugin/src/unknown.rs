@@ -19,8 +19,9 @@ pub struct Unknown {
 impl Unknown {
     /// What there is to say after this look. One in which the hall could not be learned changes nothing.
     pub fn look(&mut self, now: &Report) -> Option<String> {
-        let search = now.search.as_ref()?;
-        if search.believed >= KNOWN {
+        // There is one several times in a second as long as its thread lives.
+        let runs = now.search.is_some();
+        if now.search.as_ref().is_some_and(|s| s.believed >= KNOWN) {
             self.looks = 0;
             return None;
         }
@@ -29,8 +30,9 @@ impl Unknown {
         (self.looks >= LOOKS && (self.looks - LOOKS).is_multiple_of(AGAIN)).then(|| {
             format!(
                 "THE HALL IS NOT KNOWN after {} looks with an open microphone and a PA that plays, now at {pa_db:.0} dB: \
-                 nothing is taken away",
-                self.looks
+                 nothing is taken away{}",
+                self.looks,
+                if runs { "" } else { ", for no search runs" }
             )
         })
     }

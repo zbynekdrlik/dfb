@@ -20,7 +20,7 @@ fn energy(sound: &[f32]) -> f32 {
 /// click of a wrong route may take the place of the own output for good. In our hall speech had -60 dBFS there, and
 /// music beside it is quieter.
 const IS_THERE: u32 = 75;
-const SOUND: f32 = 1e-8;
+pub(crate) const SOUND: f32 = 1e-8;
 
 /// The hall answers louder than this only near a loudspeaker, as long as it does not ring elsewhere too.
 const TOO_LOUD_DB: f32 = -3.0;
@@ -72,6 +72,7 @@ impl Channel {
     /// `amount` from 0 to 1. Switched off, the microphone goes out `drop_db` lower: at full level it could
     /// howl, because the gain was raised with the network on.
     pub fn set(&mut self, amount: f32, off: bool, drop_db: f32) {
+        self.watch.off(off || amount <= 0.0);
         self.canceller.fallback(lower(drop_db));
         if off {
             self.canceller.blend(0.0, lower(drop_db));

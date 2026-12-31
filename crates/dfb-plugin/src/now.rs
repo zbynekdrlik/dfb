@@ -3,6 +3,7 @@
 
 use crate::{
     beat::Beat,
+    channel::SOUND,
     log::seconds,
     watch::{Moment, Watch},
 };
@@ -51,19 +52,22 @@ impl Now {
     }
 }
 
-/// `waits`: the PA is silent, or the microphone is off and the hall not known yet. `looks`: both are heard and the hall is
+/// `off`: it is switched off. `waits`: the PA is silent, or the microphone is and the hall is not known yet. `looks`: both are heard and the hall is
 /// not known yet. `knows`: it is, and what comes back from it is taken away.
 fn says(now: &Moment, at: f64) -> String {
-    let state = if now.pa <= 0.0 {
+    let state = if now.off {
+        "off"
+    } else if now.pa <= SOUND {
         "waits"
     } else if now.believed >= KNOWN {
         "knows"
-    } else if now.mic > 0.0 {
+    } else if now.mic > SOUND {
         "looks"
     } else {
         "waits"
     };
-    let takes = if now.mic > 0.0 && now.out > 0.0 {
+    // Switched off it goes out lower, and that is nothing that was taken away.
+    let takes = if !now.off && now.mic > SOUND && now.out > 0.0 {
         (10.0 * (now.mic / now.out).log10()).max(0.0)
     } else {
         0.0
@@ -89,6 +93,7 @@ mod tests {
         believed: 1.0,
         howls: 0,
         faults: 0,
+        off: false,
     };
 
     fn state(now: Moment) -> String {

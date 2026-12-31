@@ -3,7 +3,7 @@
 
 use std::{
     fmt,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     time::Duration,
 };
 
@@ -55,6 +55,9 @@ pub struct Watch {
     /// many steps, howls and faults there were since the last time.
     moment: [AtomicU64; 3],
     moment_times: [AtomicU32; 3],
+    moment_samples: AtomicU32,
+    /// Whether it is switched off just now.
+    off: AtomicBool,
 }
 
 impl Default for Watch {
@@ -80,6 +83,8 @@ impl Default for Watch {
             howls: zeros(HIGHEST / HERTZ + 1),
             moment: Default::default(),
             moment_times: Default::default(),
+            moment_samples: AtomicU32::new(0),
+            off: AtomicBool::new(false),
         }
     }
 }
@@ -87,6 +92,12 @@ impl Default for Watch {
 impl Watch {
     pub fn block(&self, samples: usize) {
         self.sizes[samples.min(SIZES - 1)].fetch_add(1, Relaxed);
+        self.moment_samples.fetch_add(samples as u32, Relaxed);
+    }
+
+    /// Whether the microphone goes through as it is, or only lower.
+    pub fn off(&self, off: bool) {
+        self.off.store(off, Relaxed);
     }
 
     pub fn step(&self, took: Duration) {
@@ -158,7 +169,9 @@ impl Watch {
 
     /// What went on since the last time this was asked for. It takes nothing from [`Watch::read`].
     pub fn moment(&self) -> Moment {
-        let [mic, out, pa] = (self.moment.each_ref()).map(|sum| sum.swap(0, Relaxed) as f32);
+        let samples = self.moment_samples.swap(0, Relaxed).max(1) as f32;
+        let [mic, out, pa] =
+            (self.moment.each_ref()).map(|sum| sum.swap(0, Relaxed) as f32 * UNIT / samples);
         let [steps, howls, faults] = self.moment_times.each_ref().map(|n| n.swap(0, Relaxed));
         Moment {
             steps,
@@ -168,6 +181,7 @@ impl Watch {
             believed: self.believed.load(Relaxed) as f32 / 1000.0,
             howls,
             faults,
+            off: self.off.load(Relaxed),
         }
     }
 
@@ -224,7 +238,7 @@ impl Watch {
     }
 }
 
-/// Energies in the same unit, whatever it is, and how far the hall is believed, 0 to 1.
+/// The mean power of the microphone, of what goes out and of the PA, and how far the hall is believed, 0 to 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Moment {
     pub steps: u32,
@@ -234,6 +248,7 @@ pub struct Moment {
     pub believed: f32,
     pub howls: u32,
     pub faults: u32,
+    pub off: bool,
 }
 
 /// Times in milliseconds; half of the steps are under the median, 99.9 % under `most_ms`.
