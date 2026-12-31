@@ -1029,6 +1029,46 @@ mod tests {
         }
     }
 
+    /// Every service begins like this: somebody speaks into the open microphone while the PA is still closed, and then
+    /// it is opened, at any moment. The first few samples of it explain nothing of what was heard before, and a way that
+    /// is made of them nevertheless is louder than anything, and nothing leads back from there.
+    #[test]
+    fn a_pa_that_is_opened_while_somebody_speaks_is_found() {
+        let (hop, at) = (64, 900);
+        let voice = noise(16 * EVERY);
+        let pa: Vec<f32> = noise(voice.len() + 77)[77..].to_vec();
+        for opened in [8 * EVERY - 6_000, 8 * EVERY - 700, 8 * EVERY - 40] {
+            let (mut canceller, mut search) = pair(hop);
+            canceller.begin_at(at / 2);
+            let sent = |n: usize| {
+                let open = n.saturating_sub(opened) as f32 / 480.0;
+                0.1 * pa[n] * open.min(1.0)
+            };
+            let mut history = vec![0.0; TAPS + 2 * hop];
+            for k in 0..voice.len() / hop {
+                let now = k * hop..(k + 1) * hop;
+                let heard = |n: usize| 0.3 * n.checked_sub(at).map_or(0.0, sent);
+                let kept: Vec<f32> = now.clone().map(|n| 0.05 * voice[n]).collect();
+                let mic: Vec<f32> = now.clone().zip(&kept).map(|(n, v)| v + heard(n)).collect();
+                push(&mut history, &now.map(sent).collect::<Vec<f32>>());
+                canceller.hear(Some([&mic, &kept]), &history, hop);
+                search.work();
+                let way = found(&canceller, hop);
+                let loud = way.iter().map(|w| w * w).sum::<f32>();
+                assert!(
+                    loud < 100.0,
+                    "a way of {loud:e} in step {k}, opened at {opened}"
+                );
+            }
+            let way = found(&canceller, hop);
+            assert!(
+                (way[at] - 0.3).abs() < 0.1,
+                "{}, opened at {opened}",
+                way[at]
+            );
+        }
+    }
+
     /// Whoever was away for longer than the ring goes on with what is there, and does not put a hole into the hall.
     #[test]
     fn a_search_that_was_away_starts_again() {
