@@ -1444,6 +1444,30 @@ mod tests {
         }
     }
 
+    /// Whoever speaks in a quiet room is answered by the room itself, about 20 dB below the voice, and a network takes some of
+    /// that as well. A PA that answers so quietly is far from ringing. So without the sound of the PA nothing of it is
+    /// believed, and the room stays around the voice.
+    #[test]
+    fn the_room_around_the_voice_is_no_hall() {
+        let voice = whisper(8 * 48_000);
+        for (loud, least, most) in [(0.1, 0.0, 0.1), (0.5, 0.9, 1.0)] {
+            let room: Vec<f32> = room().iter().map(|r| loud * r).collect();
+            let hall = Hall {
+                rooms: &[&room],
+                ..Hall::default()
+            };
+            let mut c = Canceller::new(1024, 64, Told(0.0));
+            let mut search = c.search();
+            hall.learned_beside_db(&mut c, &voice, || {
+                search.work();
+            });
+            let believed = c.believes_hall();
+            let db = 10.0 * power(&room).log10();
+            println!("an answer of {db:.1} dB is believed to {believed}");
+            assert!((least..=most).contains(&believed), "{db} dB: {believed}");
+        }
+    }
+
     /// What is left of vowels when all that can be foretold of them is gone is hardly louder than what is left of the hiss
     /// in the room. It is the sound itself that says whether somebody speaks.
     #[test]
