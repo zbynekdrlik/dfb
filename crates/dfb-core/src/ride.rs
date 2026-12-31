@@ -229,8 +229,8 @@ impl Ride {
         self.own_before.fill([0.0; PLACES]);
     }
 
-    /// Another way through the desk. How far it is turned down stays, for a voice that jumps up is what nobody wants in
-    /// front of a loudspeaker.
+    /// Another way through the desk. How far it is turned down stays for now, for a voice that jumps up is what nobody
+    /// wants in front of a loudspeaker. With a PA that plays it goes up slowly until enough speech was heard again.
     pub(crate) fn forget(&mut self) {
         self.pause();
         self.forget_the_desk();

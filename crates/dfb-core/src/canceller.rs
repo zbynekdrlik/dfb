@@ -836,12 +836,11 @@ impl<G: PairGain> Canceller<G> {
         // It learns from what the network and the cuts did, not from what is done to it afterwards.
         self.learn_from(block);
         if self.stft.gain().hears_all() {
-            let believed = self.believes_hall();
             let [taken, sent] = self.stft.taken_and_sent();
             let own = self.from_pa.then_some(&self.own.power[..]);
             self.ride.hear(taken, sent, own);
             self.ride.process(block);
-            if let Some(table) = self.nearer.hear(taken, sent, believed) {
+            if let Some(table) = self.nearer.hear(taken, sent) {
                 self.stft.gain_mut().hall_fades(table);
             }
         }
@@ -913,8 +912,8 @@ impl<G: PairGain> Canceller<G> {
             slow.hear(live.then_some(heard), sent, kept.len());
             // Without the PA's sound there is no song beside the own output, and a moved one would look like one.
             let songs = self.from_pa && self.shift.is_none();
-            if let Some(table) = slow.fades(songs) {
-                let table = self.nearer.learn(table);
+            if let Some((table, believed)) = slow.fades(songs) {
+                let table = self.nearer.learn(table, believed);
                 self.stft.gain_mut().hall_fades(table);
             }
         }
@@ -980,8 +979,8 @@ impl<G: PairGain> Canceller<G> {
         self.ride.forget();
         if let Some(slow) = &mut self.learner.slow {
             slow.forget();
-            if let Some(nothing) = slow.fades(false) {
-                let nothing = self.nearer.learn(nothing);
+            if let Some((nothing, believed)) = slow.fades(false) {
+                let nothing = self.nearer.learn(nothing, believed);
                 self.stft.gain_mut().hall_fades(nothing);
             }
         }
