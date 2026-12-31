@@ -15,7 +15,6 @@ use std::{
 };
 
 const EVERY: Duration = Duration::from_secs(1);
-const FILE: &str = "now.json";
 /// The hall is known when it is believed so far.
 const KNOWN: f32 = 0.5;
 
@@ -25,6 +24,15 @@ pub fn folder() -> Option<PathBuf> {
     of("DFB_LOG_DIR")
         .or_else(|| of("ProgramData").map(|p| p.join("dfb")))
         .or_else(crate::log::folder)
+}
+
+/// One file for each microphone, or they would write over each other: `now-2.json` for the second one, `now.json` as
+/// long as nobody said which one it is.
+fn file(microphone: u32) -> String {
+    match microphone {
+        0 => "now.json".to_string(),
+        number => format!("now-{number}.json"),
+    }
 }
 
 /// Ends with the module. The file stays, and whoever reads it sees by its time that nothing runs.
@@ -39,13 +47,15 @@ impl Now {
 
     fn every(time: Duration, folder: &Path, watch: Arc<Watch>) -> io::Result<Self> {
         fs::create_dir_all(folder)?;
-        let (file, new) = (folder.join(FILE), folder.join(format!("{FILE}.new")));
+        let folder = folder.to_path_buf();
         let beat = Beat::start("dfb now", time, move || {
             let moment = watch.moment();
             if moment.steps > 0 {
+                let name = file(moment.microphone);
+                let new = folder.join(format!("{name}.new"));
                 // Under another name first, so that nobody reads half of it. When it fails the next one will do.
                 let _ = fs::write(&new, says(&moment, seconds()))
-                    .and_then(|()| fs::rename(&new, &file));
+                    .and_then(|()| fs::rename(&new, folder.join(name)));
             }
         })?;
         Ok(Self { _beat: beat })
@@ -94,6 +104,7 @@ mod tests {
         howls: 0,
         faults: 0,
         off: false,
+        microphone: 0,
     };
 
     fn state(now: Moment) -> String {
@@ -197,7 +208,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("dfb-now-{}", std::process::id()));
         let watch = Arc::new(Watch::default());
         let now = Now::every(Duration::from_millis(5), &folder, watch.clone()).unwrap();
-        let read = || fs::read_to_string(folder.join(FILE)).unwrap_or_default();
+        let read = || fs::read_to_string(folder.join("now.json")).unwrap_or_default();
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(read(), "", "nothing was heard yet");
         let began = std::time::Instant::now();
@@ -211,6 +222,35 @@ mod tests {
         drop(now);
         assert!(read().ends_with("}\n"));
         assert!(!folder.join("now.json.new").exists());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Four microphones in one hall, and the mixer shows each by itself.
+    #[test]
+    fn every_microphone_has_a_file_of_its_own() {
+        let folder = std::env::temp_dir().join(format!("dfb-now-four-{}", std::process::id()));
+        let watches = [(); 4].map(|_| Arc::new(Watch::default()));
+        let every = Duration::from_millis(5);
+        let all: Vec<Now> = (watches.iter())
+            .map(|w| Now::every(every, &folder, w.clone()).unwrap())
+            .collect();
+        let read = |n: usize| fs::read_to_string(folder.join(file(n as u32))).unwrap_or_default();
+        let began = std::time::Instant::now();
+        // The second one is switched off, the third one waits for the PA.
+        let wanted = ["looks", "off", "waits", "looks"];
+        while (1..=4).any(|n| !read(n).contains(&format!("\"{}\"", wanted[n - 1]))) {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            for (n, watch) in (1..).zip(&watches) {
+                watch.microphone(n);
+                watch.off(n == 2);
+                watch.levels(1.0, 0.0, 1.0);
+                watch.pa(if n == 3 { 0.0 } else { 1.0 }, None);
+                watch.step(Duration::from_micros(200));
+            }
+            std::thread::sleep(every);
+        }
+        drop(all);
+        assert!(!folder.join("now.json").exists());
         fs::remove_dir_all(&folder).unwrap();
     }
 }

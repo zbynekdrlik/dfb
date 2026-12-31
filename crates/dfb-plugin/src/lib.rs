@@ -57,6 +57,9 @@ struct Settings {
     /// Whether the microphone is turned down in front of a loudspeaker.
     #[id = "near"]
     near: BoolParam,
+    /// Which microphone it is, for the log and for whoever shows what it does. The sound knows nothing of it.
+    #[id = "mic"]
+    microphone: IntParam,
 }
 
 impl Default for Settings {
@@ -84,6 +87,7 @@ impl Default for Settings {
                 .with_unit(" ms")
                 .with_step_size(0.5),
             near: BoolParam::new("Quieter near the PA", false),
+            microphone: IntParam::new("Microphone", 0, IntRange::Linear { min: 0, max: 16 }),
         }
     }
 }
@@ -158,6 +162,7 @@ impl Dfb {
     /// loudspeakers play, none when the host does not hand it over.
     fn run(&mut self, sides: &mut [&mut [f32]], pa: &[&mut [f32]]) {
         let s = &self.settings;
+        self.watch.microphone(s.microphone.value() as u32);
         let Some(channel) = &mut self.channel else {
             let level = lower(s.drop.value());
             sides
@@ -337,6 +342,31 @@ mod tests {
         let told = std::fs::read_to_string(log.path()).unwrap();
         assert!(told.contains(" dB, PA "), "{told}");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Four logs lie beside each other, and the lines of each say whose it is.
+    #[test]
+    fn the_log_says_which_microphone_it_is() {
+        for rate in [48_000.0, 44_100.0] {
+            let folder = silent_folder(&format!("mic-{rate}"));
+            let settings = Settings {
+                microphone: IntParam::new("Microphone", 3, IntRange::Linear { min: 0, max: 16 }),
+                ..Settings::default()
+            };
+            let mut dfb = Dfb {
+                settings: Arc::new(settings),
+                ..Dfb::default()
+            };
+            dfb.prepare(rate, 512, Some(&folder));
+            through(&mut dfb, &mut [sound(4_096, 300.0)]);
+            assert_eq!(dfb.watch.moment().microphone, 3, "{rate} Hz");
+            dfb.log = None;
+            let log = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
+            let told = std::fs::read_to_string(log.path()).unwrap();
+            std::fs::remove_dir_all(&folder).unwrap();
+            // Where nothing is filtered there are no blocks to tell of, only the first line.
+            assert_eq!(told.contains(" microphone 3: "), rate == 48_000.0, "{told}");
+        }
     }
 
     /// The host asks for sound also after a plug-in has said no, and nice-plug then ends the whole host.

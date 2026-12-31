@@ -58,6 +58,8 @@ pub struct Watch {
     moment_samples: AtomicU32,
     /// Whether it is switched off just now.
     off: AtomicBool,
+    /// Which microphone it is, 0 when nobody said.
+    microphone: AtomicU32,
 }
 
 impl Default for Watch {
@@ -85,6 +87,7 @@ impl Default for Watch {
             moment_times: Default::default(),
             moment_samples: AtomicU32::new(0),
             off: AtomicBool::new(false),
+            microphone: AtomicU32::new(0),
         }
     }
 }
@@ -98,6 +101,11 @@ impl Watch {
     /// Whether the microphone goes through as it is, or only lower.
     pub fn off(&self, off: bool) {
         self.off.store(off, Relaxed);
+    }
+
+    /// Which microphone goes through here, 0 when nobody said.
+    pub fn microphone(&self, number: u32) {
+        self.microphone.store(number, Relaxed);
     }
 
     pub fn step(&self, took: Duration) {
@@ -182,6 +190,7 @@ impl Watch {
             howls,
             faults,
             off: self.off.load(Relaxed),
+            microphone: self.microphone.load(Relaxed),
         }
     }
 
@@ -204,6 +213,7 @@ impl Watch {
         let pa = self.pa.swap(0, Relaxed) as f32;
         let against = |part: f32| (mic > 0.0 && part > 0.0).then(|| 10.0 * (part / mic).log10());
         Report {
+            microphone: Some(self.microphone.load(Relaxed)).filter(|n| *n > 0),
             steps,
             median_ms: under(0.5),
             most_ms: under(0.999),
@@ -249,11 +259,14 @@ pub struct Moment {
     pub howls: u32,
     pub faults: u32,
     pub off: bool,
+    pub microphone: u32,
 }
 
 /// Times in milliseconds; half of the steps are under the median, 99.9 % under `most_ms`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
+    /// Which one it is, when somebody said.
+    pub microphone: Option<u32>,
     pub steps: u64,
     pub median_ms: f32,
     pub most_ms: f32,
@@ -296,6 +309,9 @@ pub struct Searches {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(number) = self.microphone {
+            write!(f, "microphone {number}: ")?;
+        }
         write!(
             f,
             "{} steps: median {:.3} ms, 99.9 % under {:.3} ms, longest {:.3} ms, {} over the limit; faults {}; ",
