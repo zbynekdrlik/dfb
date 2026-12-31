@@ -55,6 +55,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -qy libasound2t64 libfontconfig1 libfreetype6
           test "$(cargo llvm-cov --version 2>/dev/null)" = "cargo-llvm-cov 0.9.3" || cargo install --locked --force cargo-llvm-cov@0.9.3
+          cargo nextest --version 2>/dev/null | grep -q "cargo-nextest 0.9.155" || cargo install --locked --force cargo-nextest@0.9.155
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The processor is another one from run to run, and a test compares times.
@@ -67,20 +68,24 @@ jobs:
       #  - the tests that run the whole shipped network are left to the step above,
       #    and so is the one that compares two times, for the counters change both.
       # RUSTFLAGS takes the place of `.cargo/config.toml`, so the processor is named here again.
-      # Not with nextest: it gives every test a process of its own, and the scores that several tests look at would be
-      # made again for each of them.
+      # The tests of `dfb-core` get a process each, with nextest: in one they waited for each other so long that the same
+      # tests took 4.5 minutes on one computer and 16.5 on another (31.12.2026). Not those of the benchmark: the scores
+      # that several of them look at would be made again for each.
       - name: Coverage
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3 -C llvm-args=-do-counter-promotion
-        run: >
-          cargo llvm-cov --workspace --locked --lib --test parity
-          --ignore-filename-regex 'main\.rs|/vendor/' --fail-under-lines 90 --
-          --skip two_weights_are_multiplied_at_once
-          --skip any_blocks_give_the_same_sound --skip switched_off_it_passes_the_microphone_lower
-          --skip the_levels_are_counted --skip the_canceller_knows_of_an_odd_block_and_of_a_break
-          --skip both_sides_of_a_track_get --skip the_second_input_is_the_sound_of_the_pa
-          --skip it_learns_the_hall_from_what_the_pa_plays --skip a_silent_pa_is_no_missing_one
-          --skip noise_and_clicks_are_no_pa --skip what_comes_sooner_than_the_setting_is_not_learned
+        run: |
+          set -euo pipefail
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov nextest --no-report --locked -p dfb-core --lib --test parity \
+            -E 'not test(two_weights_are_multiplied_at_once)'
+          cargo llvm-cov --no-report --locked --workspace --exclude dfb-core --lib -- \
+            --skip any_blocks_give_the_same_sound --skip switched_off_it_passes_the_microphone_lower \
+            --skip the_levels_are_counted --skip the_canceller_knows_of_an_odd_block_and_of_a_break \
+            --skip both_sides_of_a_track_get --skip the_second_input_is_the_sound_of_the_pa \
+            --skip it_learns_the_hall_from_what_the_pa_plays --skip a_silent_pa_is_no_missing_one \
+            --skip noise_and_clicks_are_no_pa --skip what_comes_sooner_than_the_setting_is_not_learned
+          cargo llvm-cov report --ignore-filename-regex 'main\.rs|/vendor/' --fail-under-lines 90
       - name: The plug-in in a host
         run: crates/dfb-plugin/check.sh
 
