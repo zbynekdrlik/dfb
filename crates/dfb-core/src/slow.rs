@@ -64,6 +64,10 @@ const WIDE: usize = 6;
 const AGREES: [f32; 2] = [0.1, 0.5];
 /// The same for the table of how the hall fades, which nothing else holds back.
 const HALL_THERE: [f32; 2] = [0.25, 0.45];
+/// Less is enough when the canceller hears what the PA plays. In front of a loudspeaker a network takes little of a return
+/// that is quiet, for it comes soon and sounds like the voice. Against the own output as much is also taken of our own
+/// recordings, which know no PA.
+const HALL_HEARD: [f32; 2] = [0.08, 0.25];
 /// Once that was so for 4 s there is a hall, and it stays there: of the trust in it, half is left after two minutes in
 /// which nothing confirms it. How much each search adds, and how much of it remains until the next.
 const CONFIRMS: f32 = 0.032;
@@ -185,9 +189,10 @@ impl Evidence {
     }
 
     /// How far that speaks for a hall, 0 to 1, and how far it was confirmed since the last time.
-    fn answer(&mut self) -> [f32; 2] {
+    fn answer(&mut self, from_pa: bool) -> [f32; 2] {
         if std::mem::take(&mut self.new) {
-            self.now = agrees(self.agreed, self.expected, HALL_THERE);
+            let there = if from_pa { HALL_HEARD } else { HALL_THERE };
+            self.now = agrees(self.agreed, self.expected, there);
             [self.now; 2]
         } else {
             self.now *= REMAINS;
@@ -340,17 +345,17 @@ impl Found {
     /// expects for a return.
     ///
     /// Or a song of the PA was heard by that way, for that is no note of our own. Without this a network that does not
-    /// know the hall yet, and so keeps the songs, would never be told of it. `songs` says whether that can be: whether
-    /// the PA's sound is there, and what goes out is what the network kept.
+    /// know the hall yet, and so keeps the songs, would never be told of it. That can only be when the PA's sound is there,
+    /// `from_pa`, and what goes out is what the network kept, not `moved`.
     ///
     /// Only while the microphone stands still, though. When somebody walks with it no wave fits any more, and the hall
     /// answers as loud as before. Then what was confirmed stays, and a table that is too loud mends itself.
-    pub(crate) fn fades(&mut self, songs: bool) -> Option<(&[f32], f32)> {
+    pub(crate) fn fades(&mut self, from_pa: bool, moved: bool) -> Option<(&[f32], f32)> {
         if !std::mem::take(&mut self.new) {
             return None;
         }
-        let songs = if songs { self.songs } else { 0.0 };
-        let [now, confirmed] = self.evidence.answer().map(|e| e.max(songs));
+        let songs = if from_pa && !moved { self.songs } else { 0.0 };
+        let [now, confirmed] = self.evidence.answer(from_pa).map(|e| e.max(songs));
         self.confirmed = (REMAINS * self.confirmed + CONFIRMS * confirmed).min(1.0);
         self.believed = now.max(self.confirmed);
         Some((&self.fades, self.believed))

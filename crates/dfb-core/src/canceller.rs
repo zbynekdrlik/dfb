@@ -911,8 +911,8 @@ impl<G: PairGain> Canceller<G> {
             let live = self.off == 0 && self.silent == 0;
             slow.hear(live.then_some(heard), sent, kept.len());
             // Without the PA's sound there is no song beside the own output, and a moved one would look like one.
-            let songs = self.from_pa && self.shift.is_none();
-            if let Some((table, believed)) = slow.fades(songs) {
+            let moved = self.shift.is_some();
+            if let Some((table, believed)) = slow.fades(self.from_pa, moved) {
                 let table = self.nearer.learn(table, believed);
                 self.stft.gain_mut().hall_fades(table);
             }
@@ -979,7 +979,7 @@ impl<G: PairGain> Canceller<G> {
         self.ride.forget();
         if let Some(slow) = &mut self.learner.slow {
             slow.forget();
-            if let Some((nothing, believed)) = slow.fades(false) {
+            if let Some((nothing, believed)) = slow.fades(false, false) {
                 let nothing = self.nearer.learn(nothing, believed);
                 self.stft.gain_mut().hall_fades(nothing);
             }
