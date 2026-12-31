@@ -13,9 +13,10 @@ SECONDS = 4
 SAMPLES = SECONDS * F.RATE // F.HOP * F.HOP
 #: Share of examples without any voice, and with a steady sung note instead of a recorded one.
 SILENT, STEADY = 0.05, 0.06
-#: Share of examples whose voice ends early. The prepared voices have no long pauses, and a howl that
-#: rings on in silence would be a sound the network never met.
-ENDS = 0.25
+#: Share of examples whose voice ends early, and where, of the whole length. The prepared voices have no long pauses,
+#: and a howl that rings on in silence would be a sound the network never met. Nor would it know a pause of 4 s with
+#: quiet notes in it, which are no howl: with ends from 0.3 on it took them away, from the third second on.
+ENDS, ENDS_AT = 0.3, (0.05, 0.75)
 #: How often a recorded voice comes from each collection; those that are missing are left out.
 SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadito": 0.06, "emvd": 0.06}
 #: The same for our own voice, when the training is given one.
@@ -346,7 +347,7 @@ class Material:
 
     def until(self, n):
         """One while the voice is there, zero after it, with a fade of 20 ms."""
-        end = self.behind.uniform(n, 0.3, 0.75) * SAMPLES
+        end = self.behind.uniform(n, *ENDS_AT) * SAMPLES
         end = torch.where(self.behind.uniform(n, 0, 1) < ENDS, end, float("inf"))[:, None]
         return ((end - torch.arange(SAMPLES, device=self.device)) / (0.02 * F.RATE)).clamp(0, 1)
 

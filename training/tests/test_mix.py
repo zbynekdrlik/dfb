@@ -494,6 +494,15 @@ def test_a_voice_often_ends_and_the_loop_goes_on(material):
     assert (b.source[:, -F.RATE :].std(1)[ended] > 0).all()
 
 
+def test_some_voices_are_followed_by_a_long_pause(material):
+    """Quiet notes that go on for seconds after the last word are no howl. A network that never met more than 2.8 s
+    of that took them away, the longer the more."""
+    left = material.until(4000)
+    pause = (left == 0).sum(1) / F.RATE
+    assert 0.05 < (pause > 3).float().mean() < 0.2
+    assert (left[:, : F.RATE // 10] > 0).all(), "some begin without a voice"
+
+
 def test_levels_and_distances_of_the_material(material):
     b = material.batch(48, (-8, 8))
     assert b.source.shape == (48, mix.SAMPLES)
