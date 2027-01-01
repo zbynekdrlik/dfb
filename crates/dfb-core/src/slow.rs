@@ -1133,6 +1133,12 @@ mod tests {
         way
     }
 
+    /// How much comes back at one moment of the way. A single sample holds all tones, and only those below the top are
+    /// searched for, so it is found wider and lower.
+    fn comes_back(way: &[f32], at: usize, hop: usize) -> f32 {
+        way[at] * (24_000.0 * hop as f32 / 64.0) / (TOP + 750.0)
+    }
+
     /// Stage sound that also goes to the PA is in the microphone sooner than any loudspeaker can be. It is not taken for
     /// a hall, and what comes later is found all the same.
     #[test]
@@ -1158,7 +1164,8 @@ mod tests {
             assert!(way[..at[1] / 2].iter().all(|w| w.abs() < 1e-6));
             let loudest = (0..way.len()).max_by(|a, b| way[*a].abs().total_cmp(&way[*b].abs()));
             assert_eq!(loudest, Some(at[1]), "in steps of {hop}");
-            assert!(way[at[1]] > 0.1, "{}", way[at[1]]);
+            let size = comes_back(&way, at[1], hop);
+            assert!((size - 0.3).abs() < 0.1, "{size} in steps of {hop}");
         }
     }
 
@@ -1193,12 +1200,8 @@ mod tests {
                     "a way of {loud:e} in step {k}, opened at {opened}"
                 );
             }
-            let way = found(&canceller, hop);
-            assert!(
-                (way[at] - 0.3).abs() < 0.1,
-                "{}, opened at {opened}",
-                way[at]
-            );
+            let size = comes_back(&found(&canceller, hop), at, hop);
+            assert!((size - 0.3).abs() < 0.1, "{size}, opened at {opened}");
         }
     }
 
