@@ -36,8 +36,10 @@ const RING: usize = 8;
 const LOW: usize = 16;
 const CROSS: f32 = 1_200.0;
 const SOFT: f32 = 200.0;
-/// With 96 kHz nothing is searched for above this.
-const TOP: f32 = 21_000.0;
+/// The other one runs at this part of 48 kHz. Nothing is searched for above `TOP`: no wave of so high a tone can be foretold
+/// from a hand, and the work is half as much.
+const HIGH: usize = 2;
+const TOP: f32 = 11_000.0;
 /// A hall fades: a sample of the way is expected to be quieter by this rate (1/s) the later it comes.
 const FADES: f32 = 12.0;
 /// How strongly that is expected, against all that was heard.
@@ -607,9 +609,10 @@ pub struct Search {
     /// The next piece of sound, and the first one that counts.
     piece: usize,
     begins: usize,
-    /// From 96 kHz to 48, and from there to the low rate, each of the three sounds.
+    /// From 96 kHz to 48, and from there to the rates of the two searches, each of the three sounds.
     half: Option<[Lower; 3]>,
-    down: [Lower; 3],
+    to_high: [Lower; 3],
+    to_low: [Lower; 3],
     high: Solver,
     low: Solver,
     songs: Songs,
@@ -634,11 +637,17 @@ impl Search {
             piece: 0,
             begins: 0,
             half: (times > 1).then(|| [(); 3].map(|()| Lower::new(times, 80 * times + 1))),
-            down: [(); 3].map(|()| Lower::new(LOW, 20 * LOW + 1)),
+            to_high: [(); 3].map(|()| Lower::new(HIGH, 80 * HIGH + 1)),
+            to_low: [(); 3].map(|()| Lower::new(LOW, 20 * LOW + 1)),
             // High tones change with every movement: 4 s, and from 1 kHz on the shorter the higher they are.
-            high: Solver::new(48_000.0, TAPS, 2_048, 461, 4, |hz| {
-                4.0 * (1_000.0 / hz).min(1.0)
-            }),
+            high: Solver::new(
+                48_000.0 / HIGH as f32,
+                TAPS / HIGH,
+                2_048 / HIGH,
+                461,
+                4,
+                |hz| 4.0 * (1_000.0 / hz).min(1.0),
+            ),
             low: Solver::new(48_000.0 / LOW as f32, TAPS / LOW, 256, 745, 6, |_| 30.0),
             songs: Songs::new(),
             listener: Listener::new(),
@@ -690,9 +699,10 @@ impl Search {
             }
         }
         let empty = self.link.empty.load(Relaxed);
-        self.high.hear(on, &sound);
-        self.high.solve(empty / self.times);
-        let low = [0, 1, 2].map(|k| self.down[k].run(&sound[k]));
+        let high = [0, 1, 2].map(|k| self.to_high[k].run(&sound[k]));
+        self.high.hear(on, &high);
+        self.high.solve((empty / self.times).div_ceil(HIGH));
+        let low = [0, 1, 2].map(|k| self.to_low[k].run(&sound[k]));
         // A microphone that is off follows nothing.
         let songs = if on {
             self.songs.hear(&low, &self.low.way)
@@ -721,7 +731,7 @@ impl Search {
     fn join(&mut self) {
         for (solver, (step, out)) in [&self.high, &self.low]
             .into_iter()
-            .zip([1, LOW].into_iter().zip(&mut self.spectra))
+            .zip([HIGH, LOW].into_iter().zip(&mut self.spectra))
         {
             self.whole.time.fill(0.0);
             for (k, w) in solver.way.iter().enumerate() {
