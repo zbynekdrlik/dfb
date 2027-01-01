@@ -266,6 +266,33 @@ mod tests {
         assert!(share == 0.0 && out > 0.01, "{share} and {out}");
     }
 
+    /// Four modules stand in a set and two are switched on: only those may cost anything, whoever speaks into the others.
+    #[test]
+    fn switched_off_it_rests_whoever_speaks() {
+        const RATE: f32 = 48_000.0;
+        let sound = sound(RATE, 3.0);
+        for (what, amount, off) in [("amount 0", 0.0, false), ("bypass", 1.0, true)] {
+            let (mut channel, watch) = channel(RATE);
+            let share = |channel: &mut Channel| {
+                for block in sound.clone().chunks_mut(128) {
+                    alone(channel, block);
+                }
+                let report = watch.read();
+                (report.slept.unwrap_or(0.0), report.to_string())
+            };
+            channel.set(amount, off, 12.0);
+            let (rested, log) = share(&mut channel);
+            assert!(rested > 0.99, "{what}: {rested}");
+            assert!(
+                log.contains("; off, asleep 100 %") || log.contains(", off, asleep 100 %"),
+                "{log}"
+            );
+            channel.set(1.0, false, 12.0);
+            let (rested, log) = share(&mut channel);
+            assert!(rested == 0.0 && !log.contains("off"), "{what}: {log}");
+        }
+    }
+
     /// The mixer mutes and opens in the middle of a word, and the channel behind the module may be open at that moment.
     #[test]
     fn muting_and_opening_make_no_click() {

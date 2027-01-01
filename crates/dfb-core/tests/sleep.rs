@@ -142,6 +142,131 @@ fn it_wakes_for_whatever_comes() {
     assert!(!c.asleep(), "after a break it begins anew");
 }
 
+/// Switched off it takes nothing away, so there is nothing to work out, however loud the voice is. The microphone goes
+/// out one step late and as loud as before, and every sample is the one that came in.
+#[test]
+fn switched_off_it_rests_beside_a_voice() {
+    let (mut c, mut search) = canceller(true);
+    c.blend(0.0, 0.25);
+    let (mut before, mut rested, steps) = ([0.0; HOP], 0, 4 * SECOND);
+    let start = own_time();
+    for k in 0..steps {
+        let now = heard(k, false);
+        let mut block = now;
+        assert_eq!(
+            c.process_hop_with(&mut block, Some(&played(k))),
+            Fault::None
+        );
+        search.work();
+        assert_eq!(block, before.map(|v| 0.25 * v), "step {k}");
+        rested += usize::from(c.asleep());
+        before = now;
+    }
+    println!("{rested} of {steps} steps in {:?}", own_time() - start);
+    // All but the one in 256 that keeps its memory at hand.
+    assert!(rested >= steps - steps / 200, "{rested} of {steps}");
+}
+
+/// Somebody speaks while it is switched off and on again. What it knew of the hall is still there, and soon nobody hears
+/// any more that it rested.
+#[test]
+fn switched_on_again_it_works_as_if_it_had_not_rested() {
+    let (from, to, end) = (10 * SECOND, 17 * SECOND + 225, 21 * SECOND + 225);
+    let [mut sleeper, mut other] = [true, false].map(canceller);
+    let (mut apart, mut all, mut believed) = (0.0f32, 0.0f32, 0.0);
+    for k in 0..end {
+        let amount = f32::from(u8::from(!(from..to).contains(&k)));
+        let [mut out, mut wanted] = [heard(k, false); 2];
+        for ((c, search), block) in [(&mut sleeper, &mut out), (&mut other, &mut wanted)] {
+            c.blend(amount, 1.0);
+            assert_eq!(c.process_hop_with(block, Some(&played(k))), Fault::None);
+            search.work();
+        }
+        if k == from {
+            believed = sleeper.0.believes_hall();
+        } else if k + 1 == to {
+            assert_eq!(sleeper.0.believes_hall(), believed);
+        }
+        if k >= to {
+            // At once, in the middle of a word.
+            assert!(!sleeper.0.asleep(), "step {k}");
+        }
+        if k >= to + SECOND {
+            apart += (out.iter().zip(&wanted))
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>();
+            all += wanted.iter().map(|w| w * w).sum::<f32>();
+        } else if k < from {
+            assert_eq!(out, wanted, "step {k}, before it ever rested");
+        }
+    }
+    let db = 10.0 * (apart / all).log10();
+    println!("a second later {db:.1} dB apart");
+    assert!(
+        db < -25.0,
+        "{db} dB apart a second after it was switched on"
+    );
+}
+
+/// Neither on the way into the rest nor out of it, nor when it is to go out lower while it rests.
+#[test]
+fn resting_makes_no_click() {
+    let (mut c, _search) = canceller(true);
+    let tone = |n: usize| 0.1 * (std::f32::consts::TAU * 200.0 * n as f32 / 48_000.0).cos();
+    let settings = [
+        (0, 1.0, 1.0),
+        (750, 0.0, 1.0),
+        (1_500, 0.0, 0.25),
+        (2_250, 1.0, 1.0),
+    ];
+    let (mut out, mut rested) = (Vec::new(), 0);
+    for k in 0..3_000 {
+        if let Some((_, amount, level)) = settings.iter().find(|s| s.0 == k) {
+            c.blend(*amount, *level);
+        }
+        let mut block: [f32; HOP] = std::array::from_fn(|n| tone(k * HOP + n));
+        c.process_hop_with(&mut block, Some(&[0.0; HOP]));
+        rested += usize::from(c.asleep());
+        out.extend(block);
+    }
+    assert!(rested > 1_400, "{rested}");
+    let steepest = |steps: std::ops::Range<usize>| {
+        let pairs = out[steps.start * HOP..steps.end * HOP].windows(2);
+        pairs.map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+    };
+    let usual = steepest(900..1_400);
+    for (at, ..) in &settings[1..] {
+        let most = steepest(at - 5..at + 40);
+        assert!(most < 1.5 * usual, "at {at}: {most}, usually {usual}");
+    }
+}
+
+/// A bad sample gets no further than awake.
+#[test]
+fn a_bad_sample_goes_no_further_while_it_rests() {
+    let (mut c, _search) = canceller(true);
+    c.blend(0.0, 1.0);
+    for k in 0..SECOND {
+        c.process_hop_with(&mut heard(k, false), Some(&played(k)));
+    }
+    assert!(c.asleep());
+    let mut bad = heard(SECOND, false);
+    bad[7] = f32::NAN;
+    assert_eq!(
+        c.process_hop_with(&mut bad, Some(&played(SECOND))),
+        Fault::Input
+    );
+    assert_eq!(bad, [0.0; HOP]);
+    for k in SECOND + 1..2 * SECOND {
+        let mut block = heard(k, false);
+        assert_eq!(
+            c.process_hop_with(&mut block, Some(&played(k))),
+            Fault::None
+        );
+        assert!(block.iter().all(|v| v.abs() < 1.0), "step {k}: {block:?}");
+    }
+}
+
 /// Processor time of this thread, so that other programs count for nothing.
 fn own_time() -> Duration {
     let mut t = libc::timespec {
