@@ -22,6 +22,8 @@ SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadit
 #: The same for our own voices, when the training is given some. It was half of that while there were only 7 minutes of
 #: them; with an hour each of them is still heard less often.
 OWN = 0.3
+#: And for our own singers, where the folder holds some.
+OWN_SUNG = 0.1
 #: The collections that are speech and not singing.
 SPOKEN = ("vctk", "own")
 #: What stands behind the voice, and how often. `played` are recorded instruments.
@@ -307,9 +309,11 @@ class Material:
         self.share = share / share.sum()
         banks = [bank] if isinstance(bank, str | Path) else bank
         if own is not None:
-            self.people["own"] = [np.load(p, mmap_mode="r") for p in sorted(Path(own).glob("voice_*.npy"))]
-            self.kinds.append("own")
-            self.share = np.append(self.share * (1 - OWN), OWN)
+            for kind, files, part in (("own", "voice_*.npy", OWN), ("own sung", "sung_*.npy", OWN_SUNG)):
+                if takes := [np.load(p, mmap_mode="r") for p in sorted(Path(own).glob(files))]:
+                    self.people[kind] = takes
+                    self.kinds.append(kind)
+                    self.share = np.append(self.share * (1 - part), part)
             banks = [*banks, Path(own) / "rooms.dfir"]
         self.rooms = [room for b in banks for room in rooms.read_bank(b)]
 

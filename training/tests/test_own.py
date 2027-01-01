@@ -11,8 +11,23 @@ from test_mix import make_stage
 from dfbtrain import features as F
 from dfbtrain import mix, own, rooms
 
-#: No other voice of these tests has this value.
-OURS = 12_345
+#: No other voice of these tests has one of these values.
+OURS, SINGS = 12_345, 23_456
+
+
+def material(folder, ours):
+    """The mixture of a training with a public speaker and a public singer, and with the folder `ours`."""
+    rng = np.random.default_rng(0)
+    for name in ("vctk_p1", "vocalset_male1"):
+        np.save(folder / f"{name}.npy", (rng.standard_normal(6 * F.RATE) * 1000).astype(np.int16))
+    rooms.make_bank(folder / "bank.dfir", 3, seed=1)
+    stage = make_stage(folder / "stage")
+    return mix.Material(folder, folder / "bank.dfir", stage, torch.device("cpu"), 5, own=ours)
+
+
+def shares_of(mixture):
+    """How often the voice with a value is drawn, by what share of singing was asked for."""
+    return lambda value, sung: np.mean([np.allclose(mixture._voice(sung), value / 32767) for _ in range(600)])
 
 
 @pytest.fixture(scope="module")
@@ -54,6 +69,21 @@ def test_a_take_is_as_loud_as_it_was_whatever_its_file_is_made_of(recorded, tmp_
     np.testing.assert_allclose(np.load(tmp_path / "own" / "voice_000.npy") / 32768, tone, atol=1e-4)
 
 
+def test_our_singers_are_singing_and_not_speech(recorded, tmp_path):
+    (tmp_path / "songs").mkdir()
+    sf.write(tmp_path / "songs" / "0.wav", np.full(5 * F.RATE, SINGS, np.int16), F.RATE, subtype="PCM_16")
+    own.prepare(recorded / "clips", recorded / "hall.dfir", tmp_path / "own", 6, 1, sung=tmp_path / "songs")
+    assert (np.load(tmp_path / "own" / "sung_000.npy") == SINGS).all()
+    assert len(list((tmp_path / "own").glob("voice_*.npy"))) == 2
+    share = shares_of(material(tmp_path, tmp_path / "own"))
+    recorded_voices = 1 - mix.SILENT - mix.STEADY
+    assert share(SINGS, None) == pytest.approx(mix.OWN_SUNG * recorded_voices, abs=0.03)
+    assert share(OURS, None) == pytest.approx(mix.OWN * (1 - mix.OWN_SUNG) * recorded_voices, abs=0.04)
+    # Where only one of the two is asked for, the other stays away.
+    assert share(SINGS, 0.0) == 0 < share(SINGS, 1.0)
+    assert share(OURS, 1.0) == 0 < share(OURS, 0.0)
+
+
 def test_takes_of_an_earlier_time_do_not_stay_among_the_new_ones(recorded):
     # Somebody may have taken a voice out because it must not be learned from.
     with pytest.raises(FileExistsError):
@@ -85,25 +115,15 @@ def test_git_does_not_see_own_recordings_and_weights(name):
 
 
 def test_own_voice_and_hall_are_a_part_of_the_mixture(recorded, tmp_path):
-    rng = np.random.default_rng(0)
-    for name in ("vctk_p1", "vocalset_male1"):
-        np.save(tmp_path / f"{name}.npy", (rng.standard_normal(6 * F.RATE) * 1000).astype(np.int16))
-    rooms.make_bank(tmp_path / "bank.dfir", 3, seed=1)
-    stage = make_stage(tmp_path / "stage")
-
-    def material(folder):
-        return mix.Material(tmp_path, tmp_path / "bank.dfir", stage, torch.device("cpu"), 5, own=folder)
-
-    def share(of, sung):
-        voices = [of._voice(sung) for _ in range(600)]
-        return np.mean([np.allclose(x, OURS / 32767) for x in voices])
-
-    with_ours, without = material(recorded / "own"), material(None)
+    (tmp_path / "with").mkdir()
+    (tmp_path / "without").mkdir()
+    with_ours, without = material(tmp_path / "with", recorded / "own"), material(tmp_path / "without", None)
+    share = shares_of(with_ours)
     recorded_voices = 1 - mix.SILENT - mix.STEADY
-    assert share(with_ours, None) == pytest.approx(mix.OWN * recorded_voices, abs=0.04)
+    assert share(OURS, None) == pytest.approx(mix.OWN * recorded_voices, abs=0.04)
     # Our voice is speech: where only singing is asked for, it stays away.
-    assert share(with_ours, 1.0) == 0 < share(with_ours, 0.0)
-    assert share(without, None) == 0
+    assert share(OURS, 1.0) == 0 < share(OURS, 0.0)
+    assert shares_of(without)(OURS, None) == 0
     assert (len(with_ours.rooms), len(without.rooms)) == (9, 3)
     ours = np.array(rooms.read_bank(recorded / "own" / "rooms.dfir"))
     np.testing.assert_array_equal(np.stack(with_ours.rooms[3:]), ours)
