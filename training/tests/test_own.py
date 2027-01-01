@@ -89,8 +89,10 @@ def test_our_singers_sing_beside_the_band_that_the_pa_plays(recorded, tmp_path, 
     (tmp_path / "songs").mkdir()
     sf.write(tmp_path / "songs" / "0.wav", np.full(5 * F.RATE, SINGS, np.int16), F.RATE, subtype="PCM_16")
     own.prepare(recorded / "clips", recorded / "hall.dfir", tmp_path / "own", 6, 1, sung=tmp_path / "songs")
-    mixture = material(tmp_path, tmp_path / "own")
+    # Our speaker stands as still as our singer in this material, and so stays away.
+    monkeypatch.setattr(mix, "OWN", 0.0)
     monkeypatch.setattr(mix, "OWN_SUNG", 0.0)
+    mixture = material(tmp_path, tmp_path / "own")
     monkeypatch.setattr(mix, "WITH_BAND", 0.5)
     monkeypatch.setattr(mix, "ENDS", 0.0)
     instruments = []
