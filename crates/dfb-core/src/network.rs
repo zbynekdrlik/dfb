@@ -9,6 +9,7 @@ use std::{
         _mm256_set1_epi32, _mm256_setzero_si256, _mm256_storeu_si256,
     },
     fmt,
+    sync::Arc,
 };
 
 const MAGIC: &[u8; 5] = b"DFNN1";
@@ -110,11 +111,18 @@ const _: () = assert!(
 /// A large network spends its time on fetching weights that do not fit the fast memory of the processor. So each is one
 /// byte, a share of the largest one in its column, and they lie in the order in which they are needed. The sound
 /// differs by less than -80 dB from that of the whole weights.
-struct Matrix {
+///
+/// Several microphones in one program read the same ones, or they would push each other's out of that memory.
+struct Weights {
     /// 32 outputs after 32 outputs, and for these all inputs, two at a time. What is missing at the end is zero.
     pairs: Vec<Pair>,
     /// What one step of a column is worth.
     unit: Vec<f32>,
+}
+
+#[derive(Clone)]
+struct Matrix {
+    weights: Arc<Weights>,
     /// The inputs of one product as whole numbers.
     whole: Vec<[i16; 2]>,
 }
@@ -139,15 +147,17 @@ impl Matrix {
         // SAFETY: 16 bytes are read from 16 bytes.
         let load = |bytes: [i8; 16]| unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) };
         Self {
-            pairs: pairs.into_iter().map(|pair| pair.map(load)).collect(),
-            unit,
+            weights: Arc::new(Weights {
+                pairs: pairs.into_iter().map(|pair| pair.map(load)).collect(),
+                unit,
+            }),
             whole: vec![[0; 2]; twos],
         }
     }
 
     /// `y += self * x`, in whole numbers: two products and their sum are one instruction then.
     fn add(&mut self, x: &[f32], y: &mut [f32]) {
-        let inputs = x.iter().zip(&self.unit).map(|(x, u)| x * u);
+        let inputs = x.iter().zip(&self.weights.unit).map(|(x, u)| x * u);
         let (most, all) = inputs
             .clone()
             .fold((0.0f32, 0.0), |(most, all), v| (most.max(v.abs()), all + v));
@@ -163,7 +173,7 @@ impl Matrix {
             // Silence gives no number here, and that becomes 0.
             *w = (v / step).round_ties_even() as i16;
         }
-        let blocks = self.pairs.chunks_exact(self.whole.len());
+        let blocks = self.weights.pairs.chunks_exact(self.whole.len());
         for (y, pairs) in y.chunks_mut(ROWS).zip(blocks) {
             // SAFETY: nothing is built without AVX2, see above.
             let sums = unsafe { products(pairs, &self.whole) };
@@ -193,6 +203,7 @@ fn products(pairs: &[Pair], inputs: &[[i16; 2]]) -> [i32; ROWS] {
     out
 }
 
+#[derive(Clone)]
 struct Dense {
     w: Matrix,
     b: Vec<f32>,
@@ -205,6 +216,7 @@ impl Dense {
     }
 }
 
+#[derive(Clone)]
 struct Gru {
     input: Matrix,
     state: Matrix,
@@ -268,6 +280,8 @@ impl Gru {
     }
 }
 
+/// A copy has a past of its own, the large weights are the same ones.
+#[derive(Clone)]
 pub struct Network {
     about: serde_json::Value,
     setup: Setup,
@@ -413,6 +427,11 @@ impl Network {
     /// Where the weights come from: code version, data, score.
     pub fn about(&self) -> &serde_json::Value {
         &self.about
+    }
+
+    /// Whether the other one reads the same weights in the same place.
+    pub fn shares_weights(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.first.state.weights, &other.first.state.weights)
     }
 
     /// Whether it also hears the return a canceller expects.
@@ -702,6 +721,25 @@ mod tests {
             net.gains_and_shares(&heard, &mut gains, &mut shares);
         }
         net.bands[..net.setup.bands].to_vec()
+    }
+
+    #[test]
+    fn a_copy_shares_the_weights_and_nothing_else() {
+        let mut first = with_in_head("").unwrap();
+        let mut copy = first.clone();
+        let mut alone = with_in_head("").unwrap();
+        assert!(first.shares_weights(&copy) && !first.shares_weights(&alone));
+        let [mut a, mut b, mut other] = [(); 3].map(|()| vec![0.0; 513]);
+        for step in 0..300 {
+            let power = (0..513).map(|bin| 1e-3 * ((step * 7 + bin) % 11) as f32);
+            let power: Vec<f32> = power.collect();
+            let louder: Vec<f32> = power.iter().map(|p| 30.0 * p).collect();
+            first.gains(&power, &mut a);
+            copy.gains(&louder, &mut other);
+            alone.gains(&power, &mut b);
+            assert_eq!(a, b);
+        }
+        assert_ne!(a, other);
     }
 
     #[test]

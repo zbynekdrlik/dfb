@@ -25,6 +25,7 @@ pub(crate) fn groups() -> impl Iterator<Item = usize> {
         .flat_map(|(count, blocks)| std::iter::repeat_n(*blocks, *count))
 }
 
+#[derive(Clone)]
 pub(crate) struct Fading {
     bands: usize,
     /// The place of each band in the table, and the share of the next place.
