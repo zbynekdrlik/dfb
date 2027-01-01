@@ -84,6 +84,33 @@ def test_our_singers_are_singing_and_not_speech(recorded, tmp_path):
     assert share(OURS, 1.0) == 0 < share(OURS, 0.0)
 
 
+def test_our_singers_sing_beside_the_band_that_the_pa_plays(recorded, tmp_path, monkeypatch):
+    """As in every service, and by chance alone that came together in one loop of a hundred."""
+    (tmp_path / "songs").mkdir()
+    sf.write(tmp_path / "songs" / "0.wav", np.full(5 * F.RATE, SINGS, np.int16), F.RATE, subtype="PCM_16")
+    own.prepare(recorded / "clips", recorded / "hall.dfir", tmp_path / "own", 6, 1, sung=tmp_path / "songs")
+    mixture = material(tmp_path, tmp_path / "own")
+    monkeypatch.setattr(mix, "OWN_SUNG", 0.0)
+    monkeypatch.setattr(mix, "WITH_BAND", 0.5)
+    monkeypatch.setattr(mix, "ENDS", 0.0)
+    instruments = []
+    played = mixture.behind.played
+    monkeypatch.setattr(mixture.behind, "played", lambda n: instruments.append(n) or played(n))
+    b = mixture.batch(64, (-14.0, -14.0), fed=0.1)
+    # Only the voice of our singer stands still in this material.
+    sings = b.voice.any(1) & (b.voice.std(1) < 1e-6)
+    assert 20 <= sings.sum() <= 44
+    assert (b.setting.feed > 0)[sings].all() and b.played.any(1)[sings].all()
+    assert (b.setting.feed > 0)[~sings].float().mean() < 0.4
+    assert sum(instruments) >= sings.sum()
+    # A loop that goes on without the feed gets none from a singer.
+    b = mixture.batch(16, (-14.0, -14.0), fed=0.1, feed=torch.zeros(16))
+    assert not b.setting.feed.any()
+    # And a training whose canceller never hears the PA has no such loops at all.
+    b = mixture.batch(64, (-14.0, -14.0))
+    assert not (b.voice.any(1) & (b.voice.std(1) < 1e-6)).any()
+
+
 def test_takes_of_an_earlier_time_do_not_stay_among_the_new_ones(recorded):
     # Somebody may have taken a voice out because it must not be learned from.
     with pytest.raises(FileExistsError):
