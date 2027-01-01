@@ -19,6 +19,9 @@ const SEARCH_LIMIT: Duration = Duration::from_millis(128);
 /// Sizes of blocks that are told apart. The last place holds everything larger.
 const SIZES: usize = 4097;
 
+/// The hall is known when it is believed so far.
+pub const KNOWN: f32 = 0.5;
+
 /// Howls within so many hertz are told apart no more, up to the highest frequency there is.
 const HERTZ: usize = 10;
 const HIGHEST: usize = 24_000;
@@ -60,6 +63,8 @@ pub struct Watch {
     moment_samples: AtomicU32,
     /// Whether it is switched off just now.
     off: AtomicBool,
+    /// Whether the mixer has muted it just now.
+    muted: AtomicBool,
     /// Which microphone it is, 0 when nobody said.
     microphone: AtomicU32,
 }
@@ -90,6 +95,7 @@ impl Default for Watch {
             moment_times: Default::default(),
             moment_samples: AtomicU32::new(0),
             off: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
             microphone: AtomicU32::new(0),
         }
     }
@@ -104,6 +110,11 @@ impl Watch {
     /// Whether the microphone goes through as it is, or only lower.
     pub fn off(&self, off: bool) {
         self.off.store(off, Relaxed);
+    }
+
+    /// Whether nobody is to hear the microphone, whatever else is set.
+    pub fn muted(&self, on: bool) {
+        self.muted.store(on, Relaxed);
     }
 
     /// Which microphone goes through here, 0 when nobody said.
@@ -198,6 +209,7 @@ impl Watch {
             howls,
             faults,
             off: self.off.load(Relaxed),
+            muted: self.muted.load(Relaxed),
             microphone: self.microphone.load(Relaxed),
         }
     }
@@ -222,6 +234,7 @@ impl Watch {
         let against = |part: f32| (mic > 0.0 && part > 0.0).then(|| 10.0 * (part / mic).log10());
         Report {
             microphone: Some(self.microphone.load(Relaxed)).filter(|n| *n > 0),
+            muted: self.muted.load(Relaxed),
             steps,
             median_ms: under(0.5),
             most_ms: under(0.999),
@@ -246,8 +259,8 @@ impl Watch {
                     late: self.searches_late.swap(0, Relaxed),
                     longest_ms: self.search_longest_us.swap(0, Relaxed) as f32 / 1000.0,
                     followed: self.followed.load(Relaxed) as f32 / 1000.0,
-                    believed: self.believed.load(Relaxed) as f32 / 1000.0,
                 }),
+            believed: self.believed.load(Relaxed) as f32 / 1000.0,
             down_db: Some(self.down.swap(0, Relaxed) as f32 / 1000.0).filter(|db| *db >= 0.1),
             louder_db: Some(self.louder.swap(0, Relaxed) as f32 / 1000.0).filter(|db| *db >= 0.1),
             howls: (self.howls.iter().enumerate())
@@ -269,6 +282,7 @@ pub struct Moment {
     pub howls: u32,
     pub faults: u32,
     pub off: bool,
+    pub muted: bool,
     pub microphone: u32,
 }
 
@@ -277,6 +291,8 @@ pub struct Moment {
 pub struct Report {
     /// Which one it is, when somebody said.
     pub microphone: Option<u32>,
+    /// Whether the mixer has muted it.
+    pub muted: bool,
     pub steps: u64,
     pub median_ms: f32,
     pub most_ms: f32,
@@ -298,6 +314,8 @@ pub struct Report {
     pub pa_db: Option<f32>,
     pub first_ms: Option<f32>,
     pub search: Option<Searches>,
+    /// How far what the search learned of how the hall fades is believed, 0 to 1. It stays while nothing is searched for.
+    pub believed: f32,
     /// How far everything was turned down at most, because the hall answered too loud.
     pub down_db: Option<f32>,
     /// How much louder the hall answered at most than it had been learned: somebody walked up to a loudspeaker.
@@ -315,8 +333,6 @@ pub struct Searches {
     pub longest_ms: f32,
     /// The share of the last result that the canceller follows.
     pub followed: f32,
-    /// How far what the search learned of how the hall fades is believed.
-    pub believed: f32,
 }
 
 impl fmt::Display for Report {
@@ -347,9 +363,10 @@ impl fmt::Display for Report {
                     s.longest_ms,
                     s.late,
                     100.0 * s.followed,
-                    100.0 * s.believed
+                    100.0 * self.believed
                 )
             }),
+            self.muted.then(|| "muted".to_string()),
             (self.slept).map(|share| format!("asleep {:.0} %", 100.0 * share)),
             (self.louder_db).map(|db| format!("hall up to {db:.1} dB louder than learned")),
             (self.down_db).map(|db| format!("turned down up to {db:.1} dB")),

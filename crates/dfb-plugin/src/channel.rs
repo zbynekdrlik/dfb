@@ -2,7 +2,14 @@
 
 use crate::{beside::Beside, steps::Steps, watch::Watch};
 use dfb_core::{Canceller, Fault, Network, Search};
-use std::{io, sync::Arc, time::Instant};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    time::Instant,
+};
 
 /// The rate the network was trained at. At twice that rate its window and its step have twice the samples.
 const RATE: u32 = 48_000;
@@ -25,13 +32,22 @@ pub(crate) const SOUND: f32 = 1e-8;
 /// The hall answers louder than this only near a loudspeaker, as long as it does not ring elsewhere too.
 const TOO_LOUD_DB: f32 = -3.0;
 
+/// A microphone is muted and opened within so many milliseconds. At once it would click.
+const OPENS_MS: f32 = 10.0;
+
+/// How many there were before this one, for those in one host sleep in turns.
+static BEFORE: AtomicUsize = AtomicUsize::new(0);
+/// So many steps lie between the turns of two that follow each other, as far apart as it goes for any number of them.
+const APART: usize = 159;
+
 pub struct Channel {
     steps: Steps,
     canceller: Canceller<Network>,
     /// Steps in which the PA was heard, up to [`IS_THERE`]. From then on a PA that is silent sends nothing back.
     pa: u32,
-    /// Whether nobody is to hear this microphone.
+    /// Whether nobody is to hear this microphone, and how far it is open just now, 0 to 1.
     muted: bool,
+    open: f32,
     /// Samples in a millisecond.
     ms: f32,
     watch: Arc<Watch>,
@@ -49,11 +65,13 @@ impl Channel {
         canceller.cut_howls(true);
         // Most microphones on a stage are silent most of the time.
         canceller.may_sleep(true);
+        canceller.turns_over_at(BEFORE.fetch_add(1, Relaxed).wrapping_mul(APART));
         Ok(Self {
             steps: Steps::new(times * hop),
             canceller,
             pa: 0,
             muted: false,
+            open: 1.0,
             ms: rate / 1000.0,
             watch,
         })
@@ -100,6 +118,7 @@ impl Channel {
     /// A microphone that is muted behind the module still hears the hall, and it would be worked on for nobody. Muted here
     /// as well it is silent, and the module falls asleep.
     pub fn mute(&mut self, on: bool) {
+        self.watch.muted(on);
         self.muted = on;
     }
 
@@ -111,17 +130,25 @@ impl Channel {
         if let Some(meanwhile) = self.steps.next(sound.len()) {
             self.canceller.late(meanwhile);
         }
-        let (canceller, watch, heard, ms, muted) = (
+        let (canceller, watch, heard, open, ms) = (
             &mut self.canceller,
             &self.watch,
             &mut self.pa,
+            &mut self.open,
             self.ms,
-            self.muted,
         );
+        let wanted = f32::from(u8::from(!self.muted));
         self.steps.run(sound, pa, |step, pa| {
             let start = Instant::now();
-            if muted {
+            if *open == 0.0 && wanted == 0.0 {
+                // Whatever comes: nothing times no number is none.
                 step.fill(0.0);
+            } else if *open != 1.0 || wanted != 1.0 {
+                for s in step.iter_mut() {
+                    let most = 1.0 / (OPENS_MS * ms);
+                    *open += (wanted - *open).clamp(-most, most);
+                    *s *= *open;
+                }
             }
             let mic = energy(step);
             let played = energy(pa);
@@ -232,6 +259,7 @@ mod tests {
         slept(&mut channel, &sound[..64 * 1_600]);
         let (share, out) = slept(&mut channel, &sound);
         assert!(share > 0.99 && out == 0.0, "{share} and {out}");
+        assert!(watch.read().to_string().contains("; muted"));
         channel.mute(false);
         // In the middle of a word.
         let (share, out) = slept(&mut channel, &sound[64 * 256..64 * 512]);

@@ -116,7 +116,7 @@ impl Nearer {
             }
         }
         if !(self.taken.iter().chain(&self.due).sum::<f32>()).is_finite() {
-            self.pause();
+            self.lose();
         }
         self.steps += 1;
         let added = self.louder_db();
@@ -143,8 +143,15 @@ impl Nearer {
         least.max(0.0) * ((least - FROM_DB) / (ALL_DB - FROM_DB)).clamp(0.0, 1.0)
     }
 
-    /// After a break in the sound.
-    pub(crate) fn pause(&mut self) {
+    /// After a break in the sound. Gives the table when it is to be told anew.
+    pub(crate) fn pause(&mut self) -> Option<&[f32]> {
+        self.lose();
+        let louder = self.added > 0.0;
+        self.added = 0.0;
+        louder.then(|| self.tell())
+    }
+
+    fn lose(&mut self) {
         self.due_now.reset();
         self.begin();
     }

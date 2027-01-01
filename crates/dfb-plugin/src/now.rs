@@ -5,7 +5,7 @@ use crate::{
     beat::Beat,
     channel::SOUND,
     log::seconds,
-    watch::{Moment, Watch},
+    watch::{KNOWN, Moment, Watch},
 };
 use std::{
     fs, io,
@@ -15,8 +15,6 @@ use std::{
 };
 
 const EVERY: Duration = Duration::from_secs(1);
-/// The hall is known when it is believed so far.
-const KNOWN: f32 = 0.5;
 
 /// Where the file goes: `DFB_LOG_DIR`, or the place that every user of the computer can read, or beside the log.
 pub fn folder() -> Option<PathBuf> {
@@ -83,9 +81,10 @@ fn says(now: &Moment, at: f64) -> String {
         0.0
     };
     format!(
-        "{{\"at\": {at:.1}, \"state\": \"{state}\", \"takes_db\": {takes:.1}, \"howls\": {}, \"fault\": {}}}\n",
+        "{{\"at\": {at:.1}, \"state\": \"{state}\", \"takes_db\": {takes:.1}, \"howls\": {}, \"fault\": {}, \"muted\": {}}}\n",
         now.howls,
-        now.faults > 0
+        now.faults > 0,
+        now.muted
     )
 }
 
@@ -104,6 +103,7 @@ mod tests {
         howls: 0,
         faults: 0,
         off: false,
+        muted: false,
         microphone: 0,
     };
 
@@ -150,11 +150,15 @@ mod tests {
             faults: 1,
             ..MOMENT
         };
-        let line =
-            r#"{"at": 1798711200.1, "state": "knows", "takes_db": 3.0, "howls": 2, "fault": true}"#;
+        let line = r#"{"at": 1798711200.1, "state": "knows", "takes_db": 3.0, "howls": 2, "fault": true, "muted": false}"#;
         assert_eq!(says(&now, 1_798_711_200.12), format!("{line}\n"));
         let louder = Moment { out: 4.0, ..MOMENT };
         assert!(says(&louder, 0.0).contains("\"takes_db\": 0.0,"));
+        let muted = Moment {
+            muted: true,
+            ..MOMENT
+        };
+        assert!(says(&muted, 0.0).contains("\"muted\": true"));
     }
 
     /// The hiss of a converter is no PA that plays, and none of a microphone that is open.

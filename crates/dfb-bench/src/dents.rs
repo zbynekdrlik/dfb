@@ -1,6 +1,6 @@
-//! How often a part of the voice is missing for a moment. A processing that takes a little of everything makes a voice quieter,
-//! which a hand on the fader mends. One that takes much of a third octave, now here and now there, makes it a strange
-//! one, and neither the mean loudness nor what whistles beside the words says so.
+//! How often a part of the voice is missing for a moment. A processing that takes a little of everything makes a voice
+//! quieter, which a hand on the fader mends, and up to 3 dB of that are no dent. One that takes much of a third octave, now
+//! here and now there, makes it a strange one, and neither the mean loudness nor what whistles beside the words says so.
 
 use realfft::RealFftPlanner;
 
@@ -58,7 +58,7 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_that_is_quieter_as_a_whole_has_no_dents() {
+    fn a_voice_that_is_a_little_quieter_as_a_whole_has_no_dents() {
         let voice = noise(4 * RATE as usize, 3);
         let later: Vec<f32> = [&[0.0; 64][..], &voice].concat();
         let quieter: Vec<f32> = later.iter().map(|v| 0.75 * v).collect();

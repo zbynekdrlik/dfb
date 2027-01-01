@@ -1,7 +1,7 @@
 //! Notices when the hall stays unknown although it could be known: the microphone is open and the PA plays. The module
 //! then lets everything through, and nothing else tells that from a hall that is quiet.
 
-use crate::watch::Report;
+use crate::watch::{KNOWN, Report};
 
 /// So many looks in a row, a minute of them. In our hall ten seconds of speech are enough.
 const LOOKS: usize = 6;
@@ -9,7 +9,8 @@ const LOOKS: usize = 6;
 const AGAIN: usize = 30;
 /// The PA counts from this level on, against the microphone. Speech at the gain of a service has -15 dB there.
 const PLAYS_DB: f32 = -25.0;
-const KNOWN: f32 = 0.5;
+/// Who slept through more of a look than this had no open microphone.
+const ASLEEP: f32 = 0.5;
 
 #[derive(Default)]
 pub struct Unknown {
@@ -19,12 +20,15 @@ pub struct Unknown {
 impl Unknown {
     /// What there is to say after this look. One in which the hall could not be learned changes nothing.
     pub fn look(&mut self, now: &Report) -> Option<String> {
-        // There is one several times in a second as long as its thread lives.
-        let runs = now.search.is_some();
-        if now.search.as_ref().is_some_and(|s| s.believed >= KNOWN) {
+        if now.believed >= KNOWN {
             self.looks = 0;
             return None;
         }
+        if now.slept.is_some_and(|share| share > ASLEEP) {
+            return None;
+        }
+        // There is one several times in a second as long as somebody is heard and its thread lives.
+        let runs = now.search.is_some();
         let pa_db = now.pa_db.filter(|db| *db > PLAYS_DB)?;
         self.looks += 1;
         (self.looks >= LOOKS && (self.looks - LOOKS).is_multiple_of(AGAIN)).then(|| {

@@ -2,7 +2,7 @@
 
 `voice.dfnn` is the network of stage 2: 512 units, 48 kHz, steps of 64 samples (1.33 ms). It is used together with the canceller and the cuts of `dfb-core` (`Canceller::load`, then `cut_howls(true)`), in the benchmark as `live:models/voice.dfnn`.
 
-It was trained on public recordings only. No voice, room or instrument of our own is in it. Weights that learned from our people's voices do not belong here (see `AGENTS.md`).
+It was trained on public recordings only. No voice, room or instrument of our own is in it.
 
 ## How it was made
 

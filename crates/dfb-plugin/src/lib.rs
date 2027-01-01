@@ -130,7 +130,7 @@ impl Dfb {
     fn prepare(&mut self, rate: f32, most: usize, folder: Option<&Path>) {
         let watch = Arc::new(Watch::default());
         // First of all the old ones: a channel for another rate must not go on.
-        (self.log, self.search, self.channel) = (None, None, None);
+        (self.log, self.now, self.search, self.channel) = (None, None, None, None);
         (self.mono, self.pa) = (vec![0.0; most], vec![0.0; most]);
         let version = Self::VERSION;
         let (net, which) = weights::network(folder);
@@ -311,6 +311,25 @@ mod tests {
             assert!(sides.iter().all(|s| *s == mean), "{} sides", sides.len());
         }
         assert!(mean.iter().any(|s| s.abs() > 0.01), "nothing came out");
+    }
+
+    /// The mixer mutes the channel behind it. Then nothing goes out here either, whatever else is set.
+    #[test]
+    fn the_setting_mutes_it() {
+        let settings = Settings {
+            muted: BoolParam::new("Muted", true),
+            off: BoolParam::new("Bypass", true),
+            ..Settings::default()
+        };
+        let mut dfb = Dfb {
+            settings: Arc::new(settings),
+            ..Dfb::default()
+        };
+        dfb.prepare(48_000.0, 512, None);
+        let mut sides = [sound(24_064, 300.0)];
+        through(&mut dfb, &mut sides);
+        assert!(sides[0][4_800..].iter().all(|s| *s == 0.0));
+        assert!(dfb.watch.moment().muted);
     }
 
     /// Both sides of the PA reach the canceller as one, and what they are is in the log.

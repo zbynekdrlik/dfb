@@ -581,6 +581,8 @@ pub struct Canceller<G> {
     silent: usize,
     /// Whether it may sleep, since how many steps nobody is heard, and whether it sleeps now.
     may_sleep: bool,
+    /// Of every `TURNS_OVER` steps.
+    turns_over_at: usize,
     quiet: usize,
     asleep: bool,
     /// The prediction of the step before.
@@ -649,6 +651,7 @@ impl<G: PairGain> Canceller<G> {
             off: 0,
             silent: 0,
             may_sleep: false,
+            turns_over_at: 0,
             quiet: 0,
             asleep: false,
             back_before: vec![0.0; hop],
@@ -712,6 +715,12 @@ impl<G: PairGain> Canceller<G> {
     /// the PA plays is remembered meanwhile, and the first step with somebody in it is a whole one again.
     pub fn may_sleep(&mut self, on: bool) {
         self.may_sleep = on;
+    }
+
+    /// Which of the steps it sleeps through is a whole one all the same. Those that sleep beside each other should have
+    /// different ones, or the host has to wait for all of them in one step.
+    pub fn turns_over_at(&mut self, step: usize) {
+        self.turns_over_at = step % TURNS_OVER;
     }
 
     /// The gain of each frequency in the last step that was not slept through, without the cuts.
@@ -794,7 +803,7 @@ impl<G: PairGain> Canceller<G> {
             shift.reset();
         }
         self.ride.pause();
-        self.nearer.pause();
+        self.hall_is_as_learned();
         self.own.pause();
         // A look that is under way has lost its sound.
         self.learner.piece = PIECES;
@@ -815,6 +824,13 @@ impl<G: PairGain> Canceller<G> {
         (self.quiet, self.asleep) = (0, false);
         (self.played, self.heard, self.taken, self.wrong) = (0.0, 0.0, 0.0, 0.0);
         (self.begun, self.late) = (false, false);
+    }
+
+    /// Nobody knows any more whether somebody stands nearer to a loudspeaker than before.
+    fn hall_is_as_learned(&mut self) {
+        if let Some(table) = self.nearer.pause() {
+            self.stft.gain_mut().hall_fades(table);
+        }
     }
 
     /// Between what came in one step ago and what is left of it. When the network `failed`, the block is the
@@ -864,7 +880,12 @@ impl<G: PairGain> Canceller<G> {
             }
         }
         self.begun = true;
+        let slept = self.asleep;
         self.asleep = self.falls_asleep(block);
+        if self.asleep && !slept {
+            // Whoever takes the microphone next stands somewhere else.
+            self.hall_is_as_learned();
+        }
         if self.asleep {
             self.sleep(block);
             return Fault::None;
@@ -926,7 +947,7 @@ impl<G: PairGain> Canceller<G> {
         self.may_sleep
             && self.shift.is_none()
             && self.quiet >= SLEEPS_AFTER
-            && !self.quiet.is_multiple_of(TURNS_OVER)
+            && self.quiet % TURNS_OVER != self.turns_over_at
     }
 
     /// One step of a microphone that nobody hears: only what the PA plays is remembered, for that is still on its way
