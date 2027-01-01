@@ -19,8 +19,9 @@ SILENT, STEADY = 0.05, 0.06
 ENDS, ENDS_AT = 0.3, (0.05, 0.75)
 #: How often a recorded voice comes from each collection; those that are missing are left out.
 SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadito": 0.06, "emvd": 0.06}
-#: The same for our own voice, when the training is given one.
-OWN = 0.15
+#: The same for our own voices, when the training is given some. It was half of that while there were only 7 minutes of
+#: them; with an hour each of them is still heard less often.
+OWN = 0.3
 #: The collections that are speech and not singing.
 SPOKEN = ("vctk", "own")
 #: What stands behind the voice, and how often. `played` are recorded instruments.
