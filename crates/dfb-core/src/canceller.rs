@@ -2392,6 +2392,25 @@ mod tests {
         );
     }
 
+    /// Somebody stands in front of a loudspeaker and puts the microphone away. Whoever takes it next stands somewhere else.
+    #[test]
+    fn a_hall_that_came_nearer_is_forgotten_in_sleep() {
+        let mut c = Canceller::new(1024, 64, Unused);
+        c.may_sleep(true);
+        c.nearer
+            .learn(&vec![0.001; crate::DELAYS * crate::PLACES], 1.0);
+        let (taken, sent) = ([1.0; 513], [1.0; 513]);
+        for _ in 0..750 {
+            c.nearer.hear(&taken, &sent);
+        }
+        assert!(c.nearer_db() > 3.0, "{} dB", c.nearer_db());
+        for _ in 0..3 * 750 {
+            c.process_hop_with(&mut [0.0; 64], Some(&[0.0; 64]));
+        }
+        assert!(c.asleep());
+        assert_eq!(c.nearer_db(), 0.0);
+    }
+
     /// The PA was muted since the plug-in was loaded, and its sound is connected while somebody stands in front of a
     /// loudspeaker.
     #[test]

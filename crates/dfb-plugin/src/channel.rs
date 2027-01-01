@@ -237,6 +237,54 @@ mod tests {
         assert!(share == 0.0 && out > 0.01, "{share} and {out}");
     }
 
+    /// The mixer mutes and opens in the middle of a word, and the channel behind the module may be open at that moment.
+    #[test]
+    fn muting_and_opening_make_no_click() {
+        let (mut channel, _) = channel(48_000.0);
+        // Nothing of it is taken away, so that only the muting changes it.
+        channel.set(0.0, false, 0.0);
+        let tone = |n: usize| 0.1 * (std::f32::consts::TAU * 200.0 * n as f32 / 48_000.0).cos();
+        let mut out = Vec::new();
+        for k in 0..2_000 {
+            channel.mute((500..1_000).contains(&k));
+            let mut block: [f32; 64] = std::array::from_fn(|n| tone(k * 64 + n));
+            alone(&mut channel, &mut block);
+            out.extend(block);
+        }
+        let steepest = |steps: std::ops::Range<usize>| {
+            let pairs = out[steps.start * 64..steps.end * 64].windows(2);
+            pairs.map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+        };
+        let usual = steepest(200..490);
+        for (what, steps) in [("muting", 490..520), ("opening", 990..1_020)] {
+            let most = steepest(steps);
+            assert!(most < 1.5 * usual, "{what}: {most}, usually {usual}");
+        }
+        assert!(out[520 * 64..1_000 * 64].iter().all(|s| *s == 0.0));
+        assert!(steepest(1_020..2_000) > 0.9 * usual);
+    }
+
+    /// A dozen microphones are muted by one scene. Each works a whole step now and then while it sleeps, and if all did that
+    /// in the same one the host would come too late.
+    #[test]
+    fn those_that_sleep_beside_each_other_take_turns() {
+        let mut all: Vec<Channel> = (0..12).map(|_| channel(48_000.0).0).collect();
+        let (mut most, mut whole) = (0, 0);
+        for k in 0..2_600 {
+            let mut awake = 0;
+            for channel in &mut all {
+                alone(channel, &mut [0.0; 64]);
+                awake += usize::from(!channel.canceller.asleep());
+            }
+            if k >= 1_600 {
+                most = awake.max(most);
+                whole += awake;
+            }
+        }
+        assert!(whole >= 12 * 3, "{whole} whole steps of all");
+        assert_eq!(most, 1, "so many in one step");
+    }
+
     /// What the canceller has to be told of the host: that everything goes out later from an odd block on, and
     /// that a new start is a break, no other hall.
     #[test]

@@ -89,6 +89,31 @@ mod tests {
         assert_eq!(all, [10]);
     }
 
+    /// A microphone in its stand only hisses, and the PA plays songs: it sleeps, and no search runs while it does. That says
+    /// nothing of the hall.
+    #[test]
+    fn a_microphone_that_sleeps_is_no_open_one() {
+        use crate::channel::Channel;
+        use dfb_core::Network;
+        let watch = std::sync::Arc::new(Watch::default());
+        let net = Network::load(include_bytes!("../../../models/voice.dfnn")).unwrap();
+        let mut channel = Channel::new(48_000.0, net, watch.clone()).unwrap();
+        let mut search = channel.search();
+        let mut unknown = Unknown::default();
+        for k in 0..8 * 7_500 {
+            // -93 dBFS.
+            let mut hiss = std::array::from_fn::<f32, 64, _>(|n| [2e-5, -2e-5][n % 2]);
+            let song = std::array::from_fn::<f32, 64, _>(|n| 0.05 * ((n % 16) as f32 / 8.0 - 1.0));
+            channel.run(&mut hiss, &song);
+            if search.work() {
+                watch.searched(Duration::from_millis(20));
+            }
+            if k % 7_500 == 7_499 {
+                assert_eq!(unknown.look(&watch.read()), None);
+            }
+        }
+    }
+
     /// Its thread could not be started, or has ended. Then the hall stays unknown for sure.
     #[test]
     fn a_search_that_does_not_run_is_said_too() {
