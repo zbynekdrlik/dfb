@@ -23,7 +23,10 @@ SHARES = {"vctk": 0.5, "vocalset": 0.18, "lmssd": 0.12, "jingju": 0.08, "vocadit
 #: them; with an hour each of them is still heard less often.
 OWN = 0.3
 #: And for our own singers, where the folder holds some.
-OWN_SUNG = 0.1
+OWN_SUNG = 0.05
+#: Of all loops, where the canceller hears the PA in some: how many have one of our singers beside the instruments that
+#: the PA plays. In the hall a singer is never without them; left to chance that was one loop in a hundred.
+WITH_BAND = 0.08
 #: The collections that are speech and not singing.
 SPOKEN = ("vctk", "own")
 #: What stands behind the voice, and how often. `played` are recorded instruments.
@@ -329,9 +332,13 @@ class Material:
             return np.zeros(SAMPLES, np.float32)
         if kind < SILENT + STEADY:
             return steady_note(rng, SAMPLES).astype(np.float32)
-        people = self.people[self.kinds[rng.choice(len(self.kinds), p=share)]]
-        x = people[rng.integers(len(people))]
-        at = rng.integers(0, len(x) - SAMPLES)
+        return self._take(self.kinds[rng.choice(len(self.kinds), p=share)])
+
+    def _take(self, kind):
+        """A piece of somebody of this kind."""
+        people = self.people[kind]
+        x = people[self.rng.integers(len(people))]
+        at = self.rng.integers(0, len(x) - SAMPLES)
         return np.asarray(x[at : at + SAMPLES], np.float32) / 32767
 
     def shift(self, n):
@@ -373,6 +380,11 @@ class Material:
         canceller hears all that the PA plays. `feed` (n): how loud, for those that will go on in a loop where that
         is known already, else NaN."""
         voice = torch.tensor(np.stack([self._voice(sung) for _ in range(n)]), device=self.device)
+        singers = torch.zeros(n, dtype=torch.bool, device=self.device)
+        if fed and "own sung" in self.people:
+            singers = self.behind.uniform(n, 0, 1) < WITH_BAND
+            for k in singers.nonzero()[:, 0].tolist():
+                voice[k] = torch.tensor(self._take("own sung"), device=self.device)
         loud = (voice**2).mean(1).sqrt()
         level = self.behind.uniform(n, -55, -20)
         # A take in which somebody only breathes once is none.
@@ -380,12 +392,16 @@ class Material:
         chosen = self.rng.integers(0, len(self.rooms), n)
         halls = torch.tensor(np.stack([self.rooms[k] for k in chosen]), device=self.device)
         delay = self.behind.uniform(n, 192, 1200).long()
-        own = 10 ** (self.behind.uniform(n, *FEED_DB) / 20) * (self.behind.uniform(n, 0, 1) < fed)
+        own = 10 ** (self.behind.uniform(n, *FEED_DB) / 20) * ((self.behind.uniform(n, 0, 1) < fed) | singers)
         feed = own if feed is None else torch.where(feed.isnan(), own, feed)
         sooner = self.behind.uniform(n, *SOONER) * F.RATE
         after = (delay + first_sound(halls) - sooner).clamp(min=0)
         behind = self.behind.draw(n)
-        there = (self.behind.uniform(n, 0, 1) < THROUGH_HALL)[:, None]
+        # A loop that goes on without the sound of the PA has none for a singer either.
+        singers &= feed > 0
+        if singers.any():
+            behind[singers] = self.behind.played(int(singers.sum()))
+        there = ((self.behind.uniform(n, 0, 1) < THROUGH_HALL) | singers)[:, None]
         rows = there[:, 0] & (feed > 0)
         if rows.any():
             behind[rows] = self._band(behind[rows], sung)
