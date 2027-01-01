@@ -65,8 +65,8 @@ const OFF: f32 = 1e-10;
 const DEAF: f32 = 1e-5;
 const FAR_BELOW: f32 = 0.01;
 /// Quieter than this, -80 dBFS, there is nothing on a microphone that has to be worked on. After so many steps of it, 2 s,
-/// a canceller that may falls asleep. One step in `TURNS_OVER` is a whole one all the same: what is not used for hours is
-/// moved out of the memory, and comes back too late.
+/// a canceller that may falls asleep, and at once when it is switched off. One step in `TURNS_OVER` is a whole one all the
+/// same: what is not used for hours is moved out of the memory, and comes back too late.
 const NOBODY: f32 = 1e-8;
 const SLEEPS_AFTER: usize = 1_500;
 const TURNS_OVER: usize = 256;
@@ -579,11 +579,13 @@ pub struct Canceller<G> {
     off: usize,
     /// The same for the slow search, which is told of nothing below -100 dBFS.
     silent: usize,
-    /// Whether it may sleep, since how many steps nobody is heard, and whether it sleeps now.
+    /// Whether it may sleep, since how many steps nobody is heard, the count that its turns go by, and whether it sleeps
+    /// now.
     may_sleep: bool,
     /// Of every `TURNS_OVER` steps.
     turns_over_at: usize,
     quiet: usize,
+    idle: usize,
     asleep: bool,
     /// The prediction of the step before.
     back_before: Vec<f32>,
@@ -653,6 +655,7 @@ impl<G: PairGain> Canceller<G> {
             may_sleep: false,
             turns_over_at: 0,
             quiet: 0,
+            idle: 0,
             asleep: false,
             back_before: vec![0.0; hop],
             howls: None,
@@ -711,8 +714,9 @@ impl<G: PairGain> Canceller<G> {
         self.ride.down_db()
     }
 
-    /// Whether it may sleep while nobody is heard. It then costs next to nothing and lets the hiss through as it is. What
-    /// the PA plays is remembered meanwhile, and the first step with somebody in it is a whole one again.
+    /// Whether it may sleep while nobody is heard, and while nothing is to be taken away ([`Self::blend`] with the amount
+    /// 0). It then costs next to nothing and lets everything through as it is. What the PA plays is remembered meanwhile,
+    /// and the first step with something to do is a whole one again. Of the hall it learns nothing in its sleep.
     pub fn may_sleep(&mut self, on: bool) {
         self.may_sleep = on;
     }
@@ -821,7 +825,7 @@ impl<G: PairGain> Canceller<G> {
             h.fill(0.0);
         }
         (self.fresh, self.off, self.silent) = (0, 0, 0);
-        (self.quiet, self.asleep) = (0, false);
+        (self.quiet, self.idle, self.asleep) = (0, 0, false);
         (self.played, self.heard, self.taken, self.wrong) = (0.0, 0.0, 0.0, 0.0);
         (self.begun, self.late) = (false, false);
     }
@@ -935,7 +939,7 @@ impl<G: PairGain> Canceller<G> {
         if good { fault } else { Fault::Input }
     }
 
-    /// Whether this step has nothing on it and is not one that is worked on all the same.
+    /// Whether there is nothing to do in this step, and it is not one that is worked on all the same.
     fn falls_asleep(&mut self, block: &[f32]) -> bool {
         // What is no number is not quiet either, and gets its fault.
         self.quiet = if dot(block, block) < NOBODY * block.len() as f32 {
@@ -943,15 +947,20 @@ impl<G: PairGain> Canceller<G> {
         } else {
             0
         };
+        // On the way to another setting the steps are whole ones, for only those get there without a click.
+        let off = self.wanted[0] == 0.0
+            && self.blend == self.wanted
+            && block.iter().all(|v| is_sound(*v));
+        self.idle = if off { self.idle + 1 } else { self.quiet };
         // Moved sound has a past of its own.
         self.may_sleep
             && self.shift.is_none()
-            && self.quiet >= SLEEPS_AFTER
-            && self.quiet % TURNS_OVER != self.turns_over_at
+            && (off || self.quiet >= SLEEPS_AFTER)
+            && self.idle % TURNS_OVER != self.turns_over_at
     }
 
-    /// One step of a microphone that nobody hears: only what the PA plays is remembered, for that is still on its way
-    /// when somebody is heard again.
+    /// One step of a microphone that nobody hears or that is switched off: only what the PA plays is remembered, for that
+    /// is still on its way when there is something to do again.
     fn sleep(&mut self, block: &mut [f32]) {
         let hop = block.len();
         let newest = self.sent.len() - hop;
@@ -961,7 +970,7 @@ impl<G: PairGain> Canceller<G> {
         self.back.fill(0.0);
         self.back_before.fill(0.0);
         push(&mut self.clean, block);
-        let looks = self.quiet.is_multiple_of(STEPS);
+        let looks = self.idle.is_multiple_of(STEPS);
         self.stft.sleep(block, &self.sent[newest..], looks);
         // It goes out one step late, as always.
         self.blend = self.wanted;

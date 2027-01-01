@@ -167,44 +167,50 @@ fn switched_off_it_rests_beside_a_voice() {
     assert!(rested >= steps - steps / 200, "{rested} of {steps}");
 }
 
-/// Somebody speaks while it is switched off and on again. What it knew of the hall is still there, and soon nobody hears
-/// any more that it rested.
+/// Somebody speaks while it is switched off and on again. What it knew of the hall is still there, and it takes as much of
+/// the return away as one that worked all the time.
 #[test]
 fn switched_on_again_it_works_as_if_it_had_not_rested() {
     let (from, to, end) = (10 * SECOND, 17 * SECOND + 225, 21 * SECOND + 225);
     let [mut sleeper, mut other] = [true, false].map(canceller);
-    let (mut apart, mut all, mut believed) = (0.0f32, 0.0f32, 0.0);
+    let (mut left, mut voice, mut believed) = ([0.0f32; 2], 0.0f32, 0.0);
+    let mut before = [0.0; HOP];
     for k in 0..end {
         let amount = f32::from(u8::from(!(from..to).contains(&k)));
-        let [mut out, mut wanted] = [heard(k, false); 2];
-        for ((c, search), block) in [(&mut sleeper, &mut out), (&mut other, &mut wanted)] {
+        let mut blocks = [heard(k, false); 2];
+        for ((c, search), block) in [&mut sleeper, &mut other].into_iter().zip(&mut blocks) {
             c.blend(amount, 1.0);
             assert_eq!(c.process_hop_with(block, Some(&played(k))), Fault::None);
             search.work();
         }
-        if k == from {
+        // The search that was under way is still finished.
+        if k == from + SECOND {
+            assert!(sleeper.0.asleep());
             believed = sleeper.0.believes_hall();
         } else if k + 1 == to {
             assert_eq!(sleeper.0.believes_hall(), believed);
         }
-        if k >= to {
+        if k < from {
+            assert_eq!(blocks[0], blocks[1], "step {k}, before it ever rested");
+        } else if k >= to {
             // At once, in the middle of a word.
             assert!(!sleeper.0.asleep(), "step {k}");
+            for (left, block) in left.iter_mut().zip(&blocks) {
+                *left += (block.iter().zip(&before))
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f32>();
+            }
+            voice += before.iter().map(|v| v * v).sum::<f32>();
         }
-        if k >= to + SECOND {
-            apart += (out.iter().zip(&wanted))
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f32>();
-            all += wanted.iter().map(|w| w * w).sum::<f32>();
-        } else if k < from {
-            assert_eq!(out, wanted, "step {k}, before it ever rested");
-        }
+        // Without the music, one step late.
+        let alone = heard(k, false);
+        before = std::array::from_fn(|n| alone[n] - 0.3 * music((k * HOP + n).saturating_sub(960)));
     }
-    let db = 10.0 * (apart / all).log10();
-    println!("a second later {db:.1} dB apart");
+    let [rested, worked] = left.map(|e| 10.0 * (e / voice).log10());
+    println!("what is wrong with the voice: {rested:.1} dB after a rest, {worked:.1} dB without");
     assert!(
-        db < -25.0,
-        "{db} dB apart a second after it was switched on"
+        rested < worked + 1.0,
+        "{rested} dB, without a rest {worked}"
     );
 }
 

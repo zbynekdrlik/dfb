@@ -34,7 +34,7 @@ pub struct Watch {
     times: Vec<AtomicU32>,
     longest_ns: AtomicU64,
     over: AtomicU32,
-    /// Steps without anybody, which cost nothing.
+    /// Steps without anything to do, which cost nothing.
     slept: AtomicU32,
     sizes: Vec<AtomicU32>,
     faults: AtomicU32,
@@ -235,6 +235,7 @@ impl Watch {
         Report {
             microphone: Some(self.microphone.load(Relaxed)).filter(|n| *n > 0),
             muted: self.muted.load(Relaxed),
+            off: self.off.load(Relaxed),
             steps,
             median_ms: under(0.5),
             most_ms: under(0.999),
@@ -291,15 +292,16 @@ pub struct Moment {
 pub struct Report {
     /// Which one it is, when somebody said.
     pub microphone: Option<u32>,
-    /// Whether the mixer has muted it.
+    /// Whether the mixer has muted it, and whether it is switched off.
     pub muted: bool,
+    pub off: bool,
     pub steps: u64,
     pub median_ms: f32,
     pub most_ms: f32,
     pub longest_ms: f32,
     /// Steps that took longer than half of what a step lasts.
     pub over: u32,
-    /// The share of the steps that were slept through because nobody was heard.
+    /// The share of the steps that were slept through because nobody was heard or it was switched off.
     pub slept: Option<f32>,
     /// Size of a block and how often it came.
     pub sizes: Vec<(usize, u32)>,
@@ -367,6 +369,7 @@ impl fmt::Display for Report {
                 )
             }),
             self.muted.then(|| "muted".to_string()),
+            self.off.then(|| "off".to_string()),
             (self.slept).map(|share| format!("asleep {:.0} %", 100.0 * share)),
             (self.louder_db).map(|db| format!("hall up to {db:.1} dB louder than learned")),
             (self.down_db).map(|db| format!("turned down up to {db:.1} dB")),
