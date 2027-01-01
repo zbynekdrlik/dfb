@@ -233,7 +233,8 @@ mod tests {
         let (share, out) = slept(&mut channel, &sound);
         assert!(share > 0.99 && out == 0.0, "{share} and {out}");
         channel.mute(false);
-        let (share, out) = slept(&mut channel, &sound[..64 * 256]);
+        // In the middle of a word.
+        let (share, out) = slept(&mut channel, &sound[64 * 256..64 * 512]);
         assert!(share == 0.0 && out > 0.01, "{share} and {out}");
     }
 
