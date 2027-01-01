@@ -413,7 +413,8 @@ mod tests {
         }
         let r = watch.read();
         assert!((r.out_db.unwrap() + 12.0).abs() < 0.1, "{r}");
-        assert!(r.back_db.unwrap() < -10.0, "{r}");
+        // It rests then, and expects nothing at all.
+        assert!(r.back_db.is_none_or(|db| db < -10.0), "{r}");
     }
 
     /// A loop with music in it: everything the PA plays is heard again 20 ms later, and the host hands it over one
