@@ -43,7 +43,7 @@ impl Now {
         Self::every(EVERY, folder, watch)
     }
 
-    fn every(time: Duration, folder: &Path, watch: Arc<Watch>) -> io::Result<Self> {
+    pub(crate) fn every(time: Duration, folder: &Path, watch: Arc<Watch>) -> io::Result<Self> {
         fs::create_dir_all(folder)?;
         let folder = folder.to_path_buf();
         let beat = Beat::start("dfb now", time, move || {

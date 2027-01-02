@@ -103,6 +103,48 @@ mod tests {
         assert!(lines[at - 1].contains("howls 1000 Hz"), "{text}");
     }
 
+    /// Another account of the computer may not replace the file that this one made, and then the mixer shows for hours
+    /// what was true long ago. Here something else stands in the file's place.
+    #[test]
+    fn it_says_once_that_the_state_file_cannot_be_written() {
+        let folder = std::env::temp_dir().join(format!("dfb-state-{}", std::process::id()));
+        let (logs, states) = (folder.join("logs"), folder.join("states"));
+        let in_the_way = states.join("now.json");
+        fs::create_dir_all(in_the_way.join("something")).unwrap();
+        let watch = Arc::new(Watch::default());
+        let time = Duration::from_millis(5);
+        let log = Log::every(time, &logs, "about", watch.clone()).unwrap();
+        let now = crate::now::Now::every(time, &states, watch.clone()).unwrap();
+        let said = || {
+            let file = fs::read_dir(&logs).unwrap().next().unwrap().unwrap();
+            let text = fs::read_to_string(file.path()).unwrap();
+            text.matches("THE STATE IS NOT SHOWN").count()
+        };
+        let until = |done: &dyn Fn() -> bool| {
+            let began = std::time::Instant::now();
+            while !done() {
+                assert!(began.elapsed() < Duration::from_secs(20), "said {}", said());
+                watch.block(64);
+                watch.step(Duration::from_micros(200));
+                std::thread::sleep(time);
+            }
+        };
+        until(&|| said() == 1);
+        let later = std::time::Instant::now() + 60 * time;
+        until(&|| std::time::Instant::now() > later);
+        assert_eq!(said(), 1, "once is enough");
+        // It is written again, and then no more: that is something new.
+        fs::remove_dir_all(&in_the_way).unwrap();
+        until(&|| in_the_way.is_file());
+        fs::remove_file(&in_the_way).unwrap();
+        while fs::create_dir_all(in_the_way.join("something")).is_err() {
+            let _ = fs::remove_file(&in_the_way);
+        }
+        until(&|| said() == 2);
+        drop((now, log));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// The lines in between are all that is left when the host has crashed.
     #[test]
     fn it_writes_while_it_runs_and_a_last_line_at_the_end() {
