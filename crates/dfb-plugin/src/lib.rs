@@ -224,7 +224,7 @@ impl Plugin for Dfb {
         let live = config.process_mode != ProcessMode::Offline && self.channel.is_some();
         self.now = (live.then(now::folder).flatten()).and_then(|folder| {
             Now::start(&folder, self.watch.clone())
-                .map_err(|e| nice_error!("dfb: nothing to show in {}: {e}", folder.display()))
+                .map_err(|e| self.watch.trouble(now::not_shown(&folder, &e)))
                 .ok()
         });
         true

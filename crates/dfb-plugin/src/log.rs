@@ -40,7 +40,8 @@ impl Log {
             if !now.sizes.is_empty() {
                 // A full disk must not end the sound; the next line tries again.
                 let _ = line(&mut file, &now.to_string());
-                for warning in [again.look(&now), unknown.look(&now)].iter().flatten() {
+                let warnings = [again.look(&now), unknown.look(&now), watch.take_trouble()];
+                for warning in warnings.iter().flatten() {
                     let _ = line(&mut file, warning);
                 }
             }

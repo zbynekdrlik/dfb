@@ -15,6 +15,8 @@ use std::{
 };
 
 const EVERY: Duration = Duration::from_secs(1);
+/// So many times in a row it could not be written. Once alone somebody may just be reading it.
+const FAILS: u32 = 10;
 
 /// Where the file goes: `DFB_LOG_DIR`, or the place that every user of the computer can read, or beside the log.
 pub fn folder() -> Option<PathBuf> {
@@ -46,18 +48,31 @@ impl Now {
     pub(crate) fn every(time: Duration, folder: &Path, watch: Arc<Watch>) -> io::Result<Self> {
         fs::create_dir_all(folder)?;
         let folder = folder.to_path_buf();
+        let mut failed = 0;
         let beat = Beat::start("dfb now", time, move || {
             let moment = watch.moment();
             if moment.steps > 0 {
                 let name = file(moment.microphone);
-                let new = folder.join(format!("{name}.new"));
+                let (new, path) = (folder.join(format!("{name}.new")), folder.join(name));
                 // Under another name first, so that nobody reads half of it. When it fails the next one will do.
-                let _ = fs::write(&new, says(&moment, seconds()))
-                    .and_then(|()| fs::rename(&new, folder.join(name)));
+                let written = fs::write(&new, says(&moment, seconds()))
+                    .and_then(|()| fs::rename(&new, &path));
+                failed = if written.is_ok() { 0 } else { failed + 1 };
+                if let (FAILS, Err(e)) = (failed, written) {
+                    watch.trouble(not_shown(&path, &e));
+                }
             }
         })?;
         Ok(Self { _beat: beat })
     }
+}
+
+/// For the log. On Windows it is most often a file that another account made, which this one may not replace.
+pub fn not_shown(path: &Path, why: &io::Error) -> String {
+    format!(
+        "THE STATE IS NOT SHOWN, {} cannot be written: {why}",
+        path.display()
+    )
 }
 
 /// `off`: it is switched off. `waits`: the PA is silent, or the microphone is and the hall is not known yet. `looks`: both are heard and the hall is

@@ -3,7 +3,10 @@
 
 use std::{
     fmt,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -67,6 +70,8 @@ pub struct Watch {
     muted: AtomicBool,
     /// Which microphone it is, 0 when nobody said.
     microphone: AtomicU32,
+    /// What went wrong beside the sound and was not said yet. Never touched by the sound's own thread.
+    trouble: Mutex<Option<String>>,
 }
 
 impl Default for Watch {
@@ -97,6 +102,7 @@ impl Default for Watch {
             off: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             microphone: AtomicU32::new(0),
+            trouble: Mutex::new(None),
         }
     }
 }
@@ -120,6 +126,16 @@ impl Watch {
     /// Which microphone goes through here, 0 when nobody said.
     pub fn microphone(&self, number: u32) {
         self.microphone.store(number, Relaxed);
+    }
+
+    /// Something for the log, from a thread beside the sound.
+    pub fn trouble(&self, what: String) {
+        *self.trouble.lock().unwrap_or_else(PoisonError::into_inner) = Some(what);
+    }
+
+    /// What there is to say, once.
+    pub fn take_trouble(&self) -> Option<String> {
+        (self.trouble.lock().unwrap_or_else(PoisonError::into_inner)).take()
     }
 
     pub fn step(&self, took: Duration) {
